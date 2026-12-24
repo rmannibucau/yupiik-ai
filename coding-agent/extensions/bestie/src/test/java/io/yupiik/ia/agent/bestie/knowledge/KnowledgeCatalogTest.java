@@ -16,18 +16,22 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.learning.EvidenceRubric;
 import io.yupiik.ia.agent.bestie.learning.IncrementalAssessment;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
+import io.yupiik.ia.agent.core.event.EventSender;
+import io.yupiik.ia.agent.core.memory.MemoryReadEvent;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
-import io.yupiik.ia.agent.core.skills.CanonicalSkillRequest;
+import io.yupiik.ia.agent.core.memory.MemoryWriteEvent;
+import io.yupiik.ia.agent.core.shell.RuntimeAdmissionEvent;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
 import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillCatalogEvent;
+import io.yupiik.ia.agent.core.skills.SkillLoadEvent;
 import io.yupiik.ia.agent.core.skills.SkillLocator;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -36,6 +40,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
@@ -73,7 +78,9 @@ class KnowledgeCatalogTest {
                         return (runtime, bean) -> matches(bean.type(), JsonCodec.class)
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class
+                                || bean.type() == BestieExecutions.class
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class
                                 || bean.type() == BestieSkillRequests.class
                                 || bean.type() == SkillLocator.class
                                 || bean.type() == DefaultSkillLoader.class
@@ -83,8 +90,11 @@ class KnowledgeCatalogTest {
 
                     @Override
                     public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
-                        return (runtime, listener) -> listener.eventType() == CanonicalSkillRequest.Catalog.class
-                                || listener.eventType() == CanonicalSkillRequest.Load.class;
+                        return (runtime, listener) -> listener.eventType() == SkillCatalogEvent.class
+                                || listener.eventType() == SkillLoadEvent.class
+                                || listener.eventType() == MemoryReadEvent.class
+                                || listener.eventType() == MemoryWriteEvent.class
+                                || listener.eventType() == RuntimeAdmissionEvent.class;
                     }
                 })
                 .start();
@@ -217,37 +227,41 @@ class KnowledgeCatalogTest {
         importKnowledge(knowledge, records, "beta", BestieKnowledgeService.Kind.MEMORY, "Prefer beta tests.", policy);
         final var firstPin = knowledge.pin("pin-alpha", "alpha", "alpha", "", destination, Set.of(), 24000, now);
         final var secondPin = knowledge.pin("pin-beta", "beta", "beta", "", destination, Set.of(), 24000, now);
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                        configuration,
-                        knowledge,
-                        records,
-                        Clock.fixed(now, ZoneOffset.UTC),
-                        () -> BestieKnowledgeService.Mode.REVIEW);
+        final var configuration = mapper.instance()
+                .fromString(
+                        CodingAgentConfiguration.class,
+                        mapper.instance()
+                                .toString(Map.of(
+                                        "memory",
+                                        Map.of("projectMemoryRoot", ""),
+                                        "home",
+                                        temporary.resolve("local-home").toString())));
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.REVIEW);
                 final var executor = Executors.newFixedThreadPool(2)) {
             final var alpha = adapter.bind(firstPin, temporary, "alpha-session", "1", policy, null);
             final var beta = adapter.bind(secondPin, temporary.resolve("beta"), "beta-session", "2", policy, null);
-            final var alphaSelection = CanonicalKnowledgeAccess.Selection.canonicalRequired(alpha);
-            final var betaSelection = CanonicalKnowledgeAccess.Selection.canonicalRequired(beta);
-            assertEquals(List.of(firstSkill), locator.instance().skillNames(configuration, temporary, alphaSelection));
             assertEquals(
-                    List.of(secondSkill), locator.instance().skillNames(configuration, beta.workdir(), betaSelection));
+                    List.of(firstSkill),
+                    alpha.skills(temporary).stream()
+                            .map(BestieKnowledgeAdapter.Skill::id)
+                            .toList());
+            assertEquals(
+                    List.of(secondSkill),
+                    beta.skills(beta.workdir()).stream()
+                            .map(BestieKnowledgeAdapter.Skill::id)
+                            .toList());
             final var store = new MemoryStore(configuration);
-            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.resolve(configuration));
-            assertThrows(
-                    UnsupportedOperationException.class,
-                    () -> alphaSelection.child("child", "3", "unresolved-profile-policy"));
+            assertEquals("", store.readProject(temporary));
+            assertFalse(locator.instance().skillNames(configuration, temporary).contains(firstSkill));
+            final var child = alpha.child("child", "3", alpha.runtimePolicy());
+            assertEquals(firstPin, child.pin());
+            assertEquals(alpha.runtimePolicy(), child.runtimePolicy());
+            assertEquals("child", child.session());
+            assertEquals("3", child.turn());
             final var barrier = new CyclicBarrier(2);
             final var first = CompletableFuture.runAsync(
                             () -> {
                                 rendezvous(barrier);
-                                assertTrue(store.readProject(temporary, alphaSelection)
-                                        .contains("Prefer alpha tests."));
-                                assertTrue(assertDoesNotThrow(() -> locator.instance()
-                                                .skill(configuration, firstSkill, temporary, alphaSelection))
-                                        .contains("alpha tests"));
-                                assertNull(assertDoesNotThrow(() -> locator.instance()
-                                        .skill(configuration, secondSkill, temporary, alphaSelection)));
                                 for (var i = 0; i < 16; i++) {
                                     assertTrue(
                                             alpha.memory(false, alpha.workdir()).contains("Prefer alpha tests."));
@@ -277,13 +291,6 @@ class KnowledgeCatalogTest {
             final var second = CompletableFuture.runAsync(
                     () -> {
                         rendezvous(barrier);
-                        assertTrue(
-                                store.readProject(beta.workdir(), betaSelection).contains("Prefer beta tests."));
-                        assertTrue(assertDoesNotThrow(() -> locator.instance()
-                                        .skill(configuration, secondSkill, beta.workdir(), betaSelection))
-                                .contains("beta tests"));
-                        assertNull(assertDoesNotThrow(() ->
-                                locator.instance().skill(configuration, firstSkill, beta.workdir(), betaSelection)));
                         for (var i = 0; i < 16; i++) {
                             assertTrue(beta.memory(false, beta.workdir()).contains("Prefer beta tests."));
                             assertFalse(beta.memory(false, beta.workdir()).contains("alpha"));
@@ -311,16 +318,13 @@ class KnowledgeCatalogTest {
                 knowledge, records, "alpha", BestieKnowledgeService.Kind.MEMORY, "Prefer focused alpha tests.", narrow);
         final var pin = knowledge.pin("pin-alpha", "alpha", "alpha", "", destination, Set.of(), 24000, now);
         final var empty = knowledge.pin("pin-beta", "beta", "beta", "", destination, Set.of(), 24000, now);
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
+        final var configuration = mapper.instance()
+                .fromString(CodingAgentConfiguration.class, "{\"memory\":{\"projectMemoryRoot\":\"\"}}");
         final var instruction = new BestieKnowledgeService.HumanInstruction("human", "Prefer small changes.", "alpha");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                        configuration,
-                        knowledge,
-                        records,
-                        Clock.fixed(now, ZoneOffset.UTC),
-                        () -> BestieKnowledgeService.Mode.REVIEW);
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.REVIEW);
                 final var executor = Executors.newSingleThreadExecutor()) {
             final var retained = adapter.bind(pin, temporary, "alpha-session", "alpha-turn", policy, instruction);
+            final var store = new MemoryStore(configuration);
             // A tool callback uses only its explicit retained authority.
             assertEquals(
                     "saved",
@@ -328,7 +332,7 @@ class KnowledgeCatalogTest {
                             .get());
             final var beta = adapter.bind(empty, temporary.resolve("beta"), "beta-session", "beta-turn", policy, null);
             assertTrue(beta.memory(false, beta.workdir()).isEmpty());
-            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.resolve(configuration));
+            assertEquals("", store.readProject(temporary));
             assertEquals("proposed", retained.write(false, "Prefer focused regression checks.", temporary));
             final var saved = knowledge
                     .current()
@@ -348,7 +352,7 @@ class KnowledgeCatalogTest {
                     proposed.evidence().getFirst().independenceRoots());
             assertEquals("alpha-session", retained.exposure().session());
             assertEquals(1, retained.exposure().catalogVersions().size());
-            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.resolve(configuration));
+            assertEquals("", store.readProject(temporary));
         }
     }
 
@@ -359,20 +363,13 @@ class KnowledgeCatalogTest {
         final var pin = knowledge.pin("pin", "pin", "project", "", destination, Set.of(), 24000, now);
         final var instruction =
                 new BestieKnowledgeService.HumanInstruction("human", "Prefer focused tests.", "project");
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration,
-                knowledge,
-                records,
-                Clock.fixed(now, ZoneOffset.UTC),
-                () -> BestieKnowledgeService.Mode.OFF)) {
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.OFF)) {
             final var retained = adapter.bind(pin, temporary, "session", "first", policy, instruction);
-            final var runtime = CanonicalKnowledgeAccess.Selection.canonicalRequired(retained);
-            final var turn = runtime.turn("session", "first");
-            assertDoesNotThrow(() -> turn.check(runtime, "session"));
+            final var turn = retained.turn("session", "first");
+            assertDoesNotThrow(turn::checkActive);
             assertEquals("session", turn.session());
-            assertEquals("first", turn.id());
-            assertEquals("saved", turn.selection().access().write(false, instruction.text(), temporary));
+            assertEquals("first", turn.turn());
+            assertEquals("saved", turn.write(false, instruction.text(), temporary));
             assertTrue(knowledge
                     .current()
                     .get(BestieKnowledgeService.identity(
@@ -392,20 +389,11 @@ class KnowledgeCatalogTest {
                 List.of(new KnowledgePolicy.Binding("runtime", "1", List.of(destination), true, true, 500)));
         final var instruction =
                 new BestieKnowledgeService.HumanInstruction("human", "Prefer focused tests.", "project");
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration,
-                knowledge,
-                records,
-                Clock.fixed(now, ZoneOffset.UTC),
-                () -> BestieKnowledgeService.Mode.REVIEW)) {
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.REVIEW)) {
             final var retained = adapter.bind(pin, temporary, "session", "first", narrow, instruction);
-            final var runtime = CanonicalKnowledgeAccess.Selection.canonicalRequired(retained);
             importKnowledge(
                     knowledge, records, "project", BestieKnowledgeService.Kind.MEMORY, "Later guidance.", policy);
-            final var turn = runtime.turn("session", "second");
-            final var derived = assertInstanceOf(
-                    BestieKnowledgeAdapter.BoundAccess.class, turn.selection().access());
+            final var derived = retained.turn("session", "second");
             assertSame(pin, derived.pin());
             assertEquals(temporary, derived.workdir());
             assertSame(narrow, derived.runtimePolicy());
@@ -430,10 +418,7 @@ class KnowledgeCatalogTest {
             // Returning to the original identity cannot restore a stripped instruction.
             assertEquals("proposed", derived.turn("session", "first").write(false, instruction.text(), temporary));
             assertFalse(knowledge.current().get(proposed.id()).humanProtected());
-            assertThrows(IllegalArgumentException.class, () -> turn.check(runtime, "other-session"));
-            assertThrows(
-                    IllegalArgumentException.class,
-                    () -> turn.check(CanonicalKnowledgeAccess.Selection.canonicalRequired(retained), "session"));
+            assertThrows(IllegalArgumentException.class, () -> derived.turn("other-session", "first"));
         }
     }
 
@@ -442,32 +427,24 @@ class KnowledgeCatalogTest {
         final var records = new KnowledgeRecords(journal, mapper.instance());
         final var knowledge = new BestieKnowledgeService(records);
         final var pin = knowledge.pin("pin", "pin", "project", "", destination, Set.of(), 24000, now);
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration,
-                knowledge,
-                records,
-                Clock.fixed(now, ZoneOffset.UTC),
-                () -> BestieKnowledgeService.Mode.OFF)) {
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.OFF)) {
             final var retained = adapter.bind(pin, temporary, "session", "first", policy, null);
-            final var runtime = CanonicalKnowledgeAccess.Selection.canonicalRequired(retained);
-            assertThrows(IllegalArgumentException.class, () -> runtime.turn("other-session", "first"));
+            assertThrows(IllegalArgumentException.class, () -> retained.turn("other-session", "first"));
             assertThrows(IllegalArgumentException.class, () -> retained.turn(null, "first"));
             assertThrows(IllegalArgumentException.class, () -> retained.turn("session", null));
             assertThrows(IllegalArgumentException.class, () -> retained.turn("session", " "));
-            assertThrows(NullPointerException.class, () -> runtime.turn(null, "first"));
-            assertThrows(NullPointerException.class, () -> runtime.turn("session", null));
-            assertThrows(IllegalArgumentException.class, () -> runtime.turn("session", ""));
-            assertThrows(NullPointerException.class, () -> CanonicalKnowledgeAccess.Selection.canonicalRequired(null));
-            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.capture(configuration));
-            assertEquals(
-                    "rejected: inferred learning is off",
-                    runtime.turn("session", "first")
-                            .selection()
-                            .access()
-                            .write(false, "No human directive.", temporary));
+            assertThrows(IllegalArgumentException.class, () -> retained.turn("session", ""));
+            assertEquals("rejected: inferred learning is off", retained.write(false, "No human directive.", temporary));
             assertTrue(knowledge.current().isEmpty());
         }
+    }
+
+    @Test
+    void bestieListenersDoNotClaimNonBestieRuntimes() {
+        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
+        final var events = new EventSender(container);
+        assertDoesNotThrow(() -> events.emit(new RuntimeAdmissionEvent(configuration, "foreign")));
+        assertDoesNotThrow(() -> events.emit(new RuntimeAdmissionEvent(configuration, "local")));
     }
 
     @Test
@@ -479,13 +456,7 @@ class KnowledgeCatalogTest {
                 List.of(new KnowledgePolicy.Binding("parent", "1", List.of(destination), true, true, 500)));
         final var instruction =
                 new BestieKnowledgeService.HumanInstruction("human", "Prefer focused tests.", "project");
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                        configuration,
-                        knowledge,
-                        records,
-                        Clock.fixed(now, ZoneOffset.UTC),
-                        () -> BestieKnowledgeService.Mode.OFF);
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.OFF);
                 final var executor = Executors.newSingleThreadExecutor()) {
             final var parent = adapter.bind(pin, temporary, "parent", "1", narrow, instruction);
             final var child = parent.child("child", "2", policy);
@@ -511,27 +482,19 @@ class KnowledgeCatalogTest {
     }
 
     @Test
-    void missingExplicitContextStillDeniesLegacyToolsAndInvalidBindingsFailBeforePromptConstruction() {
+    void managedToolsDoNotExposeLocalPathsAndInvalidBindingsFailBeforePromptConstruction() {
         final var records = new KnowledgeRecords(journal, mapper.instance());
         final var knowledge = new BestieKnowledgeService(records);
         final var pin = knowledge.pin("pin", "pin", "project", "", destination, Set.of(), 24000, now);
         final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
         final var store = new MemoryStore(configuration);
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration,
-                knowledge,
-                records,
-                Clock.fixed(now, ZoneOffset.UTC),
-                () -> BestieKnowledgeService.Mode.REVIEW)) {
-            adapter.bind(pin, temporary, "session", "turn", policy, null);
-            assertThrows(IllegalArgumentException.class, store::readGlobal);
-            assertThrows(IllegalArgumentException.class, () -> store.readProject(temporary));
-            assertThrows(IllegalArgumentException.class, () -> store.canonicalWrite(false, "bypass", temporary));
-            assertThrows(
-                    IllegalArgumentException.class,
-                    () -> locator.instance().skillDirectories(configuration, temporary));
-            assertThrows(IllegalArgumentException.class, adapter::exposure);
-            assertThrows(IllegalArgumentException.class, () -> adapter.producingPolicy(policy));
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.REVIEW)) {
+            final var retained = adapter.bind(pin, temporary, "session", "turn", policy, null);
+            assertEquals("", retained.memory(true, temporary));
+            assertEquals("", retained.memory(false, temporary));
+            assertTrue(retained.skills(temporary).isEmpty());
+            assertNull(store.canonicalWrite(false, "bypass", temporary));
+            assertTrue(knowledge.current().isEmpty());
             assertThrows(NullPointerException.class, () -> adapter.bind(null, temporary, "s", "t", policy, null));
             assertThrows(NullPointerException.class, () -> adapter.bind(pin, temporary, "s", "t", null, null));
             assertThrows(
@@ -556,13 +519,7 @@ class KnowledgeCatalogTest {
         final var original = importKnowledge(
                 knowledge, records, "project", BestieKnowledgeService.Kind.MEMORY, "Prefer focused tests.", policy);
         final var pin = knowledge.pin("pin", "pin", "project", "", destination, Set.of(), 24000, now);
-        final var configuration = mapper.instance().fromString(CodingAgentConfiguration.class, "{}");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration,
-                knowledge,
-                records,
-                Clock.fixed(now, ZoneOffset.UTC),
-                () -> BestieKnowledgeService.Mode.REVIEW)) {
+        try (final var adapter = testAdapter(knowledge, records, BestieKnowledgeService.Mode.REVIEW)) {
             final var retained = adapter.bind(pin, temporary, "s", "t", policy, null);
             importKnowledge(
                     knowledge,
@@ -579,6 +536,14 @@ class KnowledgeCatalogTest {
                     BestieJournal.JournalException.class,
                     () -> retained.write(false, "Prefer small tests.", temporary));
         }
+    }
+
+    private BestieKnowledgeAdapter testAdapter(
+            final BestieKnowledgeService knowledge,
+            final KnowledgeRecords records,
+            final BestieKnowledgeService.Mode mode) {
+        return new BestieKnowledgeAdapter(
+                knowledge, records, Clock.fixed(now, ZoneOffset.UTC), () -> mode, Map::of, null, null);
     }
 
     private String importKnowledge(

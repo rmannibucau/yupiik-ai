@@ -19,13 +19,13 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -62,7 +62,7 @@ class BestieWorkerLauncherDiscoveryTest {
             assertSame(workers.instance(), allWorkers.instance().getFirst());
             assertNotEquals(WorkerLauncher.class, workers.instance().getClass(), "Must use Fusion's lazy subclass");
             assertEquals(WorkerLauncher.class, workers.instance().getClass().getSuperclass());
-            assertEquals(0, emitters.get(), "Lookup must not construct the injected Emitter");
+            assertEquals(0, emitters.get(), "Lookup must not construct the injected EventSender");
             assertEquals(0, profiles.get(), "Lookup must not construct the injected profile");
             assertEquals(0, commandReads.get());
             assertFalse(Files.exists(root.resolve("bestie/control")));
@@ -138,7 +138,7 @@ class BestieWorkerLauncherDiscoveryTest {
                             root.resolve("bestie/configuration.json"));
                 }))
                 .register(
-                        new ProvidedInstanceBean<>(DefaultScoped.class, Emitter.class, () -> {
+                        new ProvidedInstanceBean<>(DefaultScoped.class, EventSender.class, () -> {
                             emitters.incrementAndGet();
                             return TestBestieEmitter.DISCARD;
                         }) {

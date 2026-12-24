@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.container.FusionListener;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.main.CliLauncher;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
@@ -38,6 +37,7 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.CompactionCoordinator;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.CodexLoginService;
@@ -136,12 +136,8 @@ class AcpOwnedWorkIntegrationTest {
                     }
                 })
                 .start();
-        private final ShellRegistry shells = new ShellRegistry(new Emitter() {
-            @Override
-            public <T> void emit(final T event) {
-                bus.emit(event);
-            }
-        });
+        private final EventSender eventSender = new EventSender(bus);
+        private final ShellRegistry shells = new ShellRegistry(eventSender);
         private final ExecutorService tasks = Executors.newVirtualThreadPerTaskExecutor();
         private final HttpClient delegate = HttpClient.newHttpClient();
         private final FakeHttp http = new FakeHttp(delegate);
@@ -729,7 +725,7 @@ class AcpOwnedWorkIntegrationTest {
                         f.support.chat,
                         null,
                         f.support.providers,
-                        f.bus,
+                        f.eventSender,
                         a,
                         new BackoffSleeper() {
                             @Override

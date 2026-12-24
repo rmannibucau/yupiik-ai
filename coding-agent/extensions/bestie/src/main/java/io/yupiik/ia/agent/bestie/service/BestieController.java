@@ -11,6 +11,7 @@ import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningService;
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -18,27 +19,36 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 /** Explicit controller iteration over the single coordinator and its independent delivery projection.
  * Constructing or inspecting it does not acquire ownership, start workers, or deliver results.
  * The embedding foreground/serve lifecycle owns this object; coordinator tick acquires home ownership.
  */
 public final class BestieController implements AutoCloseable {
+    private static final Logger LOGGER = Logger.getLogger(BestieController.class.getName());
+    private static final Runnable NO_WORK = () -> {};
+    private static final long MAINTENANCE_RETRY_SECONDS = 60;
+
     private final BestieCoordinator coordinator;
     private final BestieRunDelivery delivery;
     private final int deliveryLimit;
     private final Function<Consumer<Instant>, LearningObservation> idleWork;
+    private final ServiceAdmissionGate maintenanceGate;
     private final Runnable storageMaintenance;
     private final Runnable startupMaintenance;
+    private final BooleanSupplier recoverPrivacy;
     private final Supplier<Instant> maintenanceDeadline;
     private final ServiceControlServer lifecycle;
     private final ServiceControlServer.LearningBatch manualLearning;
     private final ReentrantLock lock = new ReentrantLock();
+    private final AtomicInteger executionPending = new AtomicInteger();
     private String after;
     private List<String> deliveryRemaining = List.of();
     private final LinkedHashSet<String> deliveryConfirmations = new LinkedHashSet<>();
@@ -47,6 +57,13 @@ public final class BestieController implements AutoCloseable {
     private Instant executionDue = Instant.MIN;
     private Instant learningDue = Instant.MIN;
     private Instant maintenanceDue = Instant.MIN;
+    private Instant maintenanceRetry = Instant.MIN;
+    private boolean maintenanceChanged;
+    private boolean startupPending;
+    private boolean daemonStarted;
+    private boolean privacyPending = true;
+    private Runnable maintenanceWake = NO_WORK;
+    private volatile MaintenancePass maintenance;
     private CoordinatorModels.Snapshot daemonExecution;
     private volatile boolean closed;
     private boolean resourcesClosed;
@@ -61,7 +78,7 @@ public final class BestieController implements AutoCloseable {
             final BestieRunDelivery delivery,
             final int deliveryLimit,
             final Supplier<LearningObservation> idleWork) {
-        this(coordinator, delivery, deliveryLimit, idleWork, () -> {});
+        this(coordinator, delivery, deliveryLimit, idleWork, NO_WORK);
     }
 
     public BestieController(
@@ -137,7 +154,7 @@ public final class BestieController implements AutoCloseable {
                 lifecycle,
                 manualLearning,
                 maintenanceDeadline,
-                () -> {});
+                NO_WORK);
     }
 
     public BestieController(
@@ -150,6 +167,57 @@ public final class BestieController implements AutoCloseable {
             final ServiceControlServer.LearningBatch manualLearning,
             final Supplier<Instant> maintenanceDeadline,
             final Runnable startupMaintenance) {
+        this(
+                coordinator,
+                delivery,
+                deliveryLimit,
+                idleWork,
+                storageMaintenance,
+                lifecycle,
+                manualLearning,
+                maintenanceDeadline,
+                startupMaintenance,
+                () -> false);
+    }
+
+    public BestieController(
+            final BestieCoordinator coordinator,
+            final BestieRunDelivery delivery,
+            final int deliveryLimit,
+            final Function<Consumer<Instant>, LearningObservation> idleWork,
+            final Runnable storageMaintenance,
+            final ServiceControlServer lifecycle,
+            final ServiceControlServer.LearningBatch manualLearning,
+            final Supplier<Instant> maintenanceDeadline,
+            final Runnable startupMaintenance,
+            final BooleanSupplier recoverPrivacy) {
+        this(
+                coordinator,
+                delivery,
+                deliveryLimit,
+                idleWork,
+                lifecycle,
+                manualLearning,
+                recoverPrivacy,
+                pending -> new MaintenanceActions(storageMaintenance, maintenanceDeadline, startupMaintenance));
+    }
+
+    public record MaintenanceActions(Runnable routine, Supplier<Instant> deadline, Runnable startup) {}
+
+    public interface MaintenanceFactory {
+        MaintenanceActions create(BooleanSupplier executionPending);
+    }
+
+    public BestieController(
+            final BestieCoordinator coordinator,
+            final BestieRunDelivery delivery,
+            final int deliveryLimit,
+            final Function<Consumer<Instant>, LearningObservation> idleWork,
+            final ServiceControlServer lifecycle,
+            final ServiceControlServer.LearningBatch manualLearning,
+            final BooleanSupplier recoverPrivacy,
+            final MaintenanceFactory factory) {
+
         this.coordinator = Objects.requireNonNull(coordinator);
         this.delivery = Objects.requireNonNull(delivery);
         if (deliveryLimit < 1 || deliveryLimit > 128) {
@@ -157,15 +225,32 @@ public final class BestieController implements AutoCloseable {
         }
         this.deliveryLimit = deliveryLimit;
         this.idleWork = Objects.requireNonNull(idleWork);
-        this.storageMaintenance = Objects.requireNonNull(storageMaintenance);
-        this.startupMaintenance = Objects.requireNonNull(startupMaintenance);
-        this.maintenanceDeadline = Objects.requireNonNull(maintenanceDeadline);
+        final var actions = factory.create(this::yieldMaintenance);
+        this.maintenanceGate = coordinator.serviceGate().forMaintenance(this::yieldMaintenance);
+        this.storageMaintenance = Objects.requireNonNull(actions.routine());
+        this.startupMaintenance = Objects.requireNonNull(actions.startup());
+        this.recoverPrivacy = Objects.requireNonNull(recoverPrivacy);
+        this.maintenanceDeadline = Objects.requireNonNull(actions.deadline());
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.manualLearning = Objects.requireNonNull(manualLearning);
+        if (storageMaintenance == NO_WORK && startupMaintenance == NO_WORK) {
+            maintenanceDue = Instant.MAX;
+        }
+    }
+
+    private boolean yieldMaintenance() {
+        final var pass = maintenance;
+        return closed || executionPending.get() != 0 || (pass != null && pass.stop);
     }
 
     /** Explicit serve only; one-shot tick and inspection never activate the private listener. */
     public void startServing() {
+        startServing(NO_WORK);
+    }
+
+    /** Register a nonblocking wake signal for background completion, separate from durable change hints. */
+    public void startServing(final Runnable wake) {
+        Objects.requireNonNull(wake);
         lock.lock();
         try {
             if (closed) {
@@ -177,9 +262,11 @@ public final class BestieController implements AutoCloseable {
                 // Optional history maintenance can hold physical cleanup. Loading current
                 // authority is not optional, and must still fail closed before serving.
                 coordinator.snapshot();
-                startupMaintenance.run();
             }
             lifecycle.start(owner, this::quiesce, this::learn, this::localOwnerRecovery, this::restorationReady);
+            maintenanceWake = wake;
+            startupPending = startupMaintenance != NO_WORK;
+            daemonStarted = true;
         } finally {
             lock.unlock();
         }
@@ -190,7 +277,7 @@ public final class BestieController implements AutoCloseable {
             return false;
         }
         try {
-            return !closed && coordinator.serviceRestorationReady();
+            return !closed && !maintenanceRunning() && coordinator.serviceRestorationReady();
         } finally {
             lock.unlock();
         }
@@ -204,6 +291,9 @@ public final class BestieController implements AutoCloseable {
         try {
             if (closed) {
                 throw new IOException("Controller closing");
+            }
+            if (maintenanceRunning()) {
+                throw new IOException("Controller maintenance remains pending");
             }
             return coordinator.localOwnerRecovery(expected, payload);
         } finally {
@@ -232,7 +322,8 @@ public final class BestieController implements AutoCloseable {
             if (closed || !coordinator.serviceGate().state().fenced()) {
                 throw new IllegalStateException("Controller drain requires a live fenced owner");
             }
-            // All iteration-owned synchronous work has returned. Subsequent ticks see the fence.
+            joinMaintenance();
+            // All iteration-owned work has returned. Subsequent ticks see the fence.
         } finally {
             lock.unlock();
         }
@@ -257,30 +348,84 @@ public final class BestieController implements AutoCloseable {
      * Delivery failure cannot alter execution outcome, release claims, or discard budget debt.
      */
     public Iteration tick() {
-        return tick(null);
+        executionPending.incrementAndGet();
+        lock.lock();
+        try {
+            final Iteration result;
+            try {
+                if (closed) {
+                    throw new IllegalStateException("Controller closed");
+                }
+                if (coordinator.serviceGate().state().fenced()) {
+                    return new Iteration(coordinator.snapshot(), Map.of(), new LearningObservation("draining", 0, 0));
+                }
+                privacyPending = recoverPrivacy.getAsBoolean();
+                final var snapshot = coordinator.tick();
+                result = new Iteration(snapshot, deliverForeground(snapshot), observeLearning());
+            } finally {
+                executionPending.decrementAndGet();
+            }
+            // A standalone one-shot has no daemon to drive follow-up. Keep its bounded
+            // maintenance attempt, but only after execution, delivery and learning.
+            if (!daemonStarted && !closed && storageMaintenance != NO_WORK) {
+                try {
+                    storageMaintenance.run();
+                } catch (final RuntimeException unavailable) {
+                    logMaintenanceDeferred();
+                }
+            }
+            return result;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Earliest known wall-clock deadline, or MIN when the daemon must keep its normal cadence. */
     public Instant daemonTick(final Instant now, final boolean changed, final boolean fallback) {
+        executionPending.incrementAndGet();
         lock.lock();
+        try {
+            if (!dispatchDaemon(now, changed, fallback)) {
+                return Instant.MAX;
+            }
+            final var next = new WakeDeadline();
+            next.accept(executionDue);
+            next.accept(advanceMaintenance(now, changed));
+            next.accept(deliveryDeadline());
+            next.accept(learningDue);
+            if (privacyPending) {
+                next.accept(Instant.MIN);
+            }
+            return next.next;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean dispatchDaemon(final Instant now, final boolean changed, final boolean fallback) {
         try {
             if (closed) {
                 throw new IllegalStateException("Controller closed");
             }
+            daemonStarted = true;
             final var executionReady = changed || !now.isBefore(executionDue);
-            final var maintenanceReady = changed || !now.isBefore(maintenanceDue);
             final var deliveryReady = !now.isBefore(deliveryDeadline());
+            final var learningReady = !now.isBefore(learningDue);
             if (fallback && !executionReady) {
                 coordinator.recheckDaemonClosures();
             }
-            if (executionReady || maintenanceReady || deliveryReady || !now.isBefore(learningDue)) {
-                if (coordinator.serviceGate().state().fenced()) {
-                    return Instant.MAX; // A durable change to the fence wakes the daemon again.
-                }
-                if (maintenanceReady) {
-                    storageMaintenance.run();
-                    maintenanceDue = maintenanceDeadline.get();
-                }
+            final var maintenanceReady =
+                    !maintenanceRunning() && (maintenance != null || !now.isBefore(maintenanceDue) || startupPending);
+            if ((executionReady || deliveryReady || learningReady || maintenanceReady || privacyPending)
+                    && coordinator.serviceGate().state().fenced()) {
+                return false; // A durable change to the fence wakes the daemon again.
+            }
+            if (changed || privacyPending) {
+                // Report purge recovery is explicit owner work, not routine retention.
+                // Preserve its fail-closed behavior before dispatch.
+                privacyPending = recoverPrivacy.getAsBoolean();
+            }
+            if (executionReady || deliveryReady || learningReady) {
                 boolean runsChanged = false;
                 if (executionReady) {
                     final var deadline = new WakeDeadline();
@@ -292,7 +437,7 @@ public final class BestieController implements AutoCloseable {
                 if (changed || runsChanged || deliveryReady) {
                     deliverDaemon(now, changed || runsChanged);
                 }
-                if (changed || runsChanged || !now.isBefore(learningDue)) {
+                if (changed || runsChanged || learningReady) {
                     final var deadline = new WakeDeadline();
                     try {
                         final var learning = Objects.requireNonNull(idleWork.apply(deadline));
@@ -305,44 +450,134 @@ public final class BestieController implements AutoCloseable {
                     }
                 }
             }
-            final var next = new WakeDeadline();
-            next.accept(executionDue);
-            next.accept(maintenanceDue);
-            next.accept(deliveryDeadline());
-            next.accept(learningDue);
-            return next.next;
+            return true;
         } finally {
-            lock.unlock();
+            executionPending.decrementAndGet();
         }
     }
 
-    private Iteration tick(final WakeDeadline deadlines) {
-        lock.lock();
+    private LearningObservation observeLearning() {
         try {
-            if (closed) {
-                throw new IllegalStateException("Controller closed");
+            return Objects.requireNonNull(idleWork.apply(null));
+        } catch (final RuntimeException unavailable) {
+            // A failed independent batch cannot rewrite execution or replay its effects.
+            return new LearningObservation("unavailable", 0, 0);
+        }
+    }
+
+    private Instant advanceMaintenance(final Instant now, final boolean changed) {
+        if (closed || (storageMaintenance == NO_WORK && !startupPending)) {
+            return Instant.MAX;
+        }
+        maintenanceChanged |= changed;
+        if (maintenance != null) {
+            if (!maintenance.done) {
+                return Instant.MAX; // Completion wakes serve; do not keep an overdue in-flight deadline.
             }
-            if (coordinator.serviceGate().state().fenced()) {
-                return new Iteration(coordinator.snapshot(), Map.of(), new LearningObservation("draining", 0, 0));
+            if (maintenance.deadline == null) {
+                maintenanceRetry = now.plusSeconds(MAINTENANCE_RETRY_SECONDS);
+                maintenanceDue = maintenanceRetry;
+            } else {
+                maintenanceRetry = Instant.MIN;
+                maintenanceDue = maintenance.deadline;
             }
-            // Failure prevents new affected dispatch, without changing committed outcomes,
-            // delivery receipts, cancellation uncertainty or outstanding accounting debt.
-            storageMaintenance.run();
-            if (deadlines != null) {
-                deadlines.accept(maintenanceDeadline.get());
+            startupPending = maintenance.startupPending;
+            maintenance = null;
+            // Publish the next deadline on completion, but let the normal daemon cadence
+            // start any immediately due follow-up rather than chaining completion wakes.
+            return now.isBefore(maintenanceRetry)
+                    ? maintenanceRetry
+                    : maintenanceChanged ? Instant.MIN : maintenanceDue;
+        }
+        if (now.isBefore(maintenanceRetry)) {
+            return maintenanceRetry;
+        }
+        if (!maintenanceChanged && now.isBefore(maintenanceDue)) {
+            return maintenanceDue;
+        }
+        maintenanceChanged = false;
+        try {
+            maintenance = new MaintenancePass(startupPending, maintenanceWake);
+            maintenance.thread.start();
+            return Instant.MAX;
+        } catch (final RuntimeException unavailable) {
+            logMaintenanceDeferred();
+            maintenance = null;
+            maintenanceDue = maintenanceRetry = now.plusSeconds(MAINTENANCE_RETRY_SECONDS);
+            return maintenanceDue;
+        }
+    }
+
+    private boolean maintenanceRunning() {
+        return maintenance != null && !maintenance.done;
+    }
+
+    private void joinMaintenance() {
+        if (!maintenanceRunning()) {
+            return;
+        }
+        maintenance.stop = true;
+        try {
+            if (Thread.currentThread() == maintenance.thread || !maintenance.thread.join(Duration.ofSeconds(1))) {
+                throw new IllegalStateException("Controller maintenance remains pending; ownership retained");
             }
-            final var snapshot = deadlines == null ? coordinator.tick() : coordinator.tick(deadlines);
-            final var results = deliverForeground(snapshot);
-            final LearningObservation learning;
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Controller maintenance join interrupted; ownership retained", interrupted);
+        }
+    }
+
+    private static void logMaintenanceDeferred() {
+        LOGGER.warning("RETENTION_HELD: optional controller maintenance deferred");
+    }
+
+    private final class MaintenancePass implements Runnable {
+        private final Thread thread;
+        private final Runnable wake;
+        private boolean startupPending;
+        private Instant deadline;
+        private volatile boolean done;
+        private volatile boolean stop;
+
+        private MaintenancePass(final boolean startupPending, final Runnable wake) {
+            this.startupPending = startupPending;
+            this.wake = wake;
+            thread = Thread.ofPlatform()
+                    .name("bestie-controller-maintenance")
+                    .daemon()
+                    .uncaughtExceptionHandler((ignored, failure) -> logMaintenanceDeferred())
+                    .unstarted(this);
+        }
+
+        @Override
+        public void run() {
             try {
-                learning = Objects.requireNonNull(idleWork.apply(deadlines));
+                if (stopping() || maintenanceGate.state().fenced()) {
+                    return;
+                }
+                if (startupPending) {
+                    startupMaintenance.run();
+                    startupPending = false;
+                }
+                if (!stopping()) {
+                    storageMaintenance.run();
+                    deadline = Objects.requireNonNull(maintenanceDeadline.get());
+                }
+
             } catch (final RuntimeException unavailable) {
-                // A failed independent batch cannot rewrite execution or replay its effects.
-                return new Iteration(snapshot, results, new LearningObservation("unavailable", 0, 0));
+                if (!stopping()) {
+                    logMaintenanceDeferred();
+                }
+            } finally {
+                done = true;
+                if (!closed) {
+                    wake.run();
+                }
             }
-            return new Iteration(snapshot, results, learning);
-        } finally {
-            lock.unlock();
+        }
+
+        private boolean stopping() {
+            return closed || stop;
         }
     }
 
@@ -439,6 +674,7 @@ public final class BestieController implements AutoCloseable {
         joinIteration();
         try {
             if (!resourcesClosed) {
+                joinMaintenance();
                 coordinator.close();
                 resourcesClosed = true;
             }

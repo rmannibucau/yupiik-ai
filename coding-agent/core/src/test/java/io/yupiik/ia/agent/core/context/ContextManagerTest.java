@@ -28,6 +28,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -1487,14 +1488,14 @@ class ContextManagerTest {
                             chat,
                             tracker,
                             providerManager(cfg),
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {
                                     if (event instanceof AgentEvent agentEvent) {
                                         events.add(agentEvent);
                                     }
                                 }
-                            },
+                            }),
                             "s1",
                             new BackoffSleeper(),
                             (cfg).resolveWorkingDir()));
@@ -1545,14 +1546,14 @@ class ContextManagerTest {
                             chat,
                             tracker,
                             providerManager(cfg),
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {
                                     if (event instanceof AgentEvent agentEvent) {
                                         events.add(agentEvent);
                                     }
                                 }
-                            },
+                            }),
                             "s1",
                             new BackoffSleeper(),
                             (cfg).resolveWorkingDir()));
@@ -1613,14 +1614,14 @@ class ContextManagerTest {
                             chat,
                             tracker,
                             providerManager(cfg),
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {
                                     if (event instanceof AgentEvent agentEvent) {
                                         ordered.add(agentEvent);
                                     }
                                 }
-                            },
+                            }),
                             "s1",
                             new BackoffSleeper(),
                             (cfg).resolveWorkingDir()));
@@ -1657,7 +1658,7 @@ class ContextManagerTest {
                             effective -> {
                                 published.add(effective);
                                 // in production the tokensPublished hook routes through
-                                // SessionUsageReporter.pushUsageContext -> the same Emitter feeding
+                                // SessionUsageReporter.pushUsageContext -> the same EventSender feeding
                                 // `ordered`: mirror that so the ordering assertion below is meaningful
                                 ordered.add(new AgentEvent.UsageUpdated(
                                         Usage.EMPTY,

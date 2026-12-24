@@ -19,6 +19,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.tools.SandboxIntegration;
@@ -93,10 +94,10 @@ class ClientMcpSandboxIntegrationTest {
                 assertEquals("client-mcp:docs", ((SandboxIntegration) tool).sandboxIntegrationId());
                 final var service = new ToolExecutionService(
                         config,
-                        new Emitter() {
+                        new EventSender(new Emitter() {
                             @Override
                             public <T> void emit(final T event) {}
-                        },
+                        }),
                         List.of());
                 final var result = service.execute(tool, Map.of(), ToolContext.empty(root, sandbox));
                 assertFalse(result.success());

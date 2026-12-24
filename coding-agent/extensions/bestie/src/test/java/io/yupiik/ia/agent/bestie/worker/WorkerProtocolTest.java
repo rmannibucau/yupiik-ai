@@ -15,8 +15,8 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -65,7 +65,8 @@ class WorkerProtocolTest {
                                         && bean.type().getTypeName().contains("io.yupiik.ia.agent.bestie.")
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class
                                 || bean instanceof ProvidedInstanceBean<?>;
             }
 

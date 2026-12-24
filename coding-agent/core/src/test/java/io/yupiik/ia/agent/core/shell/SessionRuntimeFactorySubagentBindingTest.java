@@ -24,8 +24,8 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
@@ -59,13 +59,13 @@ class SessionRuntimeFactorySubagentBindingTest {
     @TempDir
     Path scratchRoot;
 
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {}
-    };
+    });
 
     @ParameterizedTest
-    @ValueSource(strings = {"task", "task-final-admission", "task-distinct-pin", "task-unwired", "canonical"})
+    @ValueSource(strings = {"task", "task-final-admission", "task-foreign-session", "task-unwired"})
     void bindsExactRootInstancesBeforePublication(final String path, final JsonMapper mapper) throws Exception {
         try (final var container =
                         ConfiguringContainer.of().register(new Module()).start();
@@ -84,13 +84,9 @@ class SessionRuntimeFactorySubagentBindingTest {
                 }
             };
             final var factory = factory(configuration, mapper, client, service);
-            final var selection = selection();
             final SessionRuntime runtime;
             final ChatClient effectiveClient;
-            if ("canonical".equals(path)) {
-                runtime = factory.create("session", "session", root, false, selection);
-                effectiveClient = client;
-            } else if ("task-unwired".equals(path)) {
+            if ("task-unwired".equals(path)) {
                 runtime = factory.createTask("session", "session", List.of(), configuration.sandbox(), policy());
                 effectiveClient = client;
             } else {
@@ -106,25 +102,27 @@ class SessionRuntimeFactorySubagentBindingTest {
                         null,
                         null,
                         root,
-                        "task-distinct-pin".equals(path)
-                                ? new CanonicalKnowledgeAccess.Selection(true, selection.access())
-                                : selection);
+                        "task-foreign-session".equals(path) ? "other" : null);
+                final var wiring = new SessionRuntimeFactory.TaskRuntimeWiring(
+                        selectedClient,
+                        prompt,
+                        new AgentProvider(configuration),
+                        () -> {},
+                        null,
+                        null,
+                        "task-final-admission".equals(path) ? () -> {} : null);
+                final var taskPolicy = policy();
+                if ("task-foreign-session".equals(path)) {
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> factory.createTask(
+                                    "session", "session", List.of(), configuration.sandbox(), taskPolicy, wiring));
+                    return;
+                }
                 runtime = factory.createTask(
-                        "session",
-                        "session",
-                        List.of(),
-                        configuration.sandbox(),
-                        policy(),
-                        new SessionRuntimeFactory.TaskRuntimeWiring(
-                                selectedClient,
-                                prompt,
-                                new AgentProvider(configuration),
-                                () -> {},
-                                selection,
-                                null,
-                                null,
-                                "task-final-admission".equals(path) ? () -> {} : null));
+                        "session", "session", List.of(), configuration.sandbox(), taskPolicy, wiring);
                 effectiveClient = selectedClient;
+                assertEquals("session", prompt.sessionId());
                 assertNotSame(
                         service,
                         reserved.get(),
@@ -132,23 +130,18 @@ class SessionRuntimeFactorySubagentBindingTest {
             }
             try {
                 final var effectiveService = reserved.get() == null ? service : reserved.get();
-                final var pin = runtime.knowledgeSelection();
                 // A valid second install must be rejected: a missing factory install would accept it.
                 assertThrows(
                         IllegalStateException.class,
                         () -> runtime.loop()
                                 .subagentExecution(new SubagentExecution(
-                                        effectiveClient, effectiveService, runtime.usage(), pin, runtime.sandbox())));
-                // Every identity is checked before the one-shot guard, including equal-but-distinct pins.
+                                        effectiveClient, effectiveService, runtime.usage(), runtime.sandbox())));
+                // Root dependencies are checked before the one-shot guard.
                 assertThrows(
                         IllegalArgumentException.class,
                         () -> runtime.loop()
                                 .subagentExecution(new SubagentExecution(
-                                        new ChatClient() {},
-                                        effectiveService,
-                                        runtime.usage(),
-                                        pin,
-                                        runtime.sandbox())));
+                                        new ChatClient() {}, effectiveService, runtime.usage(), runtime.sandbox())));
                 assertThrows(
                         IllegalArgumentException.class,
                         () -> runtime.loop()
@@ -156,7 +149,6 @@ class SessionRuntimeFactorySubagentBindingTest {
                                         effectiveClient,
                                         new ToolExecutionService(configuration, NOOP, List.of()),
                                         runtime.usage(),
-                                        pin,
                                         runtime.sandbox())));
                 assertThrows(
                         IllegalArgumentException.class,
@@ -165,7 +157,6 @@ class SessionRuntimeFactorySubagentBindingTest {
                                         effectiveClient,
                                         effectiveService,
                                         new UsageTracker(null, null, null, Clock.systemUTC()),
-                                        pin,
                                         runtime.sandbox())));
                 assertThrows(
                         IllegalArgumentException.class,
@@ -174,21 +165,9 @@ class SessionRuntimeFactorySubagentBindingTest {
                                         effectiveClient,
                                         effectiveService,
                                         runtime.usage(),
-                                        new CanonicalKnowledgeAccess.Selection(pin.canonicalRequired(), pin.access()),
-                                        runtime.sandbox())));
-                assertThrows(
-                        IllegalArgumentException.class,
-                        () -> runtime.loop()
-                                .subagentExecution(new SubagentExecution(
-                                        effectiveClient,
-                                        effectiveService,
-                                        runtime.usage(),
-                                        pin,
                                         new DisabledSandbox(root))));
                 assertTrue(runtime.loop().availableToolNames().isEmpty(), "Binding cannot widen an empty tool ceiling");
-                if (!"canonical".equals(path)) {
-                    assertEquals(Set.of(), runtime.sandbox().taskPolicy().tools());
-                }
+                assertEquals(Set.of(), runtime.sandbox().taskPolicy().tools());
             } finally {
                 runtime.close();
             }
@@ -197,8 +176,7 @@ class SessionRuntimeFactorySubagentBindingTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"conversation", "local-plan", "local-build"})
-    void foregroundStillCannotAcquireDelegationFromCanonicalWiring(final String path, final JsonMapper mapper)
-            throws Exception {
+    void foregroundDoesNotImplicitlyBindDelegation(final String path, final JsonMapper mapper) throws Exception {
         try (final var container =
                         ConfiguringContainer.of().register(new Module()).start();
                 final var configurationInstance = container.lookup(CodingAgentConfiguration.class)) {
@@ -215,13 +193,11 @@ class SessionRuntimeFactorySubagentBindingTest {
                 }
             };
             final var factory = factory(configuration, mapper, client, service);
-            final var selection = selection();
             final var runtime = "conversation".equals(path)
-                    ? factory.createForegroundConversation("session", root, client, selection, "persona")
+                    ? factory.createForegroundConversation("session", root, client, "persona")
                     : factory.createForegroundLocal(
                             "session",
                             client,
-                            selection,
                             "persona",
                             List.of(),
                             policy("local-build".equals(path) ? AgentMode.BUILD : AgentMode.PLAN),
@@ -232,12 +208,8 @@ class SessionRuntimeFactorySubagentBindingTest {
                 // A first explicit install succeeds only if the factory left foreground unbound.
                 // This test-only handoff does not add tools to its empty ceiling.
                 runtime.loop()
-                        .subagentExecution(new SubagentExecution(
-                                client,
-                                reserved.get(),
-                                runtime.usage(),
-                                runtime.knowledgeSelection(),
-                                runtime.sandbox()));
+                        .subagentExecution(
+                                new SubagentExecution(client, reserved.get(), runtime.usage(), runtime.sandbox()));
                 assertTrue(runtime.loop().availableToolNames().isEmpty());
             } finally {
                 runtime.close();
@@ -246,7 +218,7 @@ class SessionRuntimeFactorySubagentBindingTest {
     }
 
     @Test
-    void ordinaryLegacyRuntimeRemainsOptIn(final JsonMapper mapper) {
+    void ordinaryRuntimeRemainsOptIn(final JsonMapper mapper) {
         try (final var container =
                         ConfiguringContainer.of().register(new Module()).start();
                 final var configurationInstance = container.lookup(CodingAgentConfiguration.class)) {
@@ -256,8 +228,7 @@ class SessionRuntimeFactorySubagentBindingTest {
             final var runtime = factory(configuration, mapper, client, service).create("session", root, false);
             try {
                 runtime.loop()
-                        .subagentExecution(new SubagentExecution(
-                                client, service, runtime.usage(), runtime.knowledgeSelection(), runtime.sandbox()));
+                        .subagentExecution(new SubagentExecution(client, service, runtime.usage(), runtime.sandbox()));
             } finally {
                 runtime.close();
             }
@@ -279,28 +250,6 @@ class SessionRuntimeFactorySubagentBindingTest {
                 List.of(),
                 List.of(),
                 false);
-    }
-
-    private static CanonicalKnowledgeAccess.Selection selection() {
-        return CanonicalKnowledgeAccess.Selection.canonicalRequired(new CanonicalKnowledgeAccess.Access() {
-            @Override
-            public boolean requiresExplicitTurn() {
-                return true;
-            }
-
-            @Override
-            public void checkActive() {}
-
-            @Override
-            public String memory(final boolean global, final Path workdir) {
-                return "";
-            }
-
-            @Override
-            public String write(final boolean global, final String fact, final Path workdir) {
-                return "denied";
-            }
-        });
     }
 
     private static SessionRuntimeFactory factory(

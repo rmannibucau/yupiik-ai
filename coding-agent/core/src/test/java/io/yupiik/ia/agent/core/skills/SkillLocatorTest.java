@@ -18,19 +18,23 @@ package io.yupiik.ia.agent.core.skills;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
+import io.yupiik.ia.agent.core.event.EventSender;
+import io.yupiik.ia.agent.core.skills.SkillLocator.SkillDescriptor;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -92,11 +96,97 @@ class SkillLocatorTest {
         }
 
         @Test
+        void mergesCatalogContributionsBeforeDefaultLoaders(@Fusion final CodingAgentConfiguration configuration)
+                throws IOException {
+            final var scope = "session";
+            final var contributed = new SkillDescriptor("shared", "Listener metadata");
+            final var other = new SkillDescriptor("contributed", "Additional metadata");
+            final var locator = new SkillLocator(
+                    List.of(loader(Map.of("shared", "Default metadata", "local", "Local metadata"))), emitter(event -> {
+                        if (event instanceof SkillCatalogEvent catalog) {
+                            assertSame(scope, catalog.sessionId());
+                            assertEquals(temp, catalog.workdir());
+                            catalog.contribute(contributed);
+                            catalog.contribute(List.of(other, new SkillDescriptor("shared", "Duplicate metadata")));
+                        }
+                    }));
+            assertEquals(
+                    List.of(contributed, other, new SkillDescriptor("local", "Local metadata")),
+                    locator.catalog(configuration, temp, scope));
+        }
+
+        @Test
+        void acceptsAuthoritativeResponsesIncludingAnAbsentResource(
+                @Fusion final CodingAgentConfiguration configuration) throws IOException {
+            final var scope = "session";
+            final var locator = new SkillLocator(
+                    List.of(loader(Map.of("shared", "fallback body"), Map.of("shared", "fallback resource"))),
+                    emitter(event -> {
+                        switch (event) {
+                            case SkillCatalogEvent catalog -> catalog.respond(List.of());
+                            case SkillLoadEvent load -> {
+                                assertSame(scope, load.sessionId());
+                                assertEquals(temp, load.workdir());
+                                assertEquals("shared", load.name());
+                                if (load.resource() == null) {
+                                    load.respond("listener body");
+                                } else {
+                                    assertEquals("companion.md", load.resource());
+                                    load.respond(null);
+                                }
+                            }
+                            default -> throw new AssertionError(event);
+                        }
+                    }));
+            assertEquals(List.of(), locator.catalog(configuration, temp, scope));
+            assertEquals("listener body", locator.skill(configuration, "shared", temp, scope));
+            assertNull(locator.skillResource(configuration, "shared", "companion.md", temp, scope));
+        }
+
+        @Test
+        void vetoPreventsLoaderAndFilesystemRecovery(@Fusion final CodingAgentConfiguration configuration)
+                throws IOException {
+            final var scope = "session";
+            final var root = temp.resolve("veto-project");
+            final var file = skill(root.resolve(".yca/skills"), "blocked", "Filesystem metadata");
+            final var defaults = List.of(
+                    new DefaultSkillLoader(new FrontmatterParser()),
+                    loader(Map.of("with-resource", "Extension body"), Map.of("with-resource", "Extension resource")));
+            final var noop = new SkillLocator(defaults, emitter(event -> {}));
+            final var locator = new SkillLocator(defaults, emitter(event -> {
+                switch (event) {
+                    case SkillCatalogEvent catalog -> {
+                        catalog.contribute(new SkillDescriptor("contributed", "Listener metadata"));
+                        catalog.veto();
+                    }
+                    case SkillLoadEvent load -> {
+                        load.veto();
+                        load.respond("Listener content");
+                    }
+                    default -> throw new AssertionError(event);
+                }
+            }));
+            assertEquals(
+                    List.of(new SkillDescriptor("blocked", "Filesystem metadata")),
+                    noop.filesystemSkills(configuration, root, scope));
+            assertEquals(Files.readString(file), noop.skill(configuration, "blocked", root, scope));
+            assertEquals(
+                    "Extension resource",
+                    noop.skillResource(configuration, "with-resource", "companion.md", root, scope));
+            assertEquals(List.of(), locator.catalog(configuration, root, scope));
+            assertEquals(List.of(), locator.filesystemSkills(configuration, root, scope));
+            assertEquals(List.of(), locator.skillDirectories(configuration, root, scope));
+            assertNull(locator.find(configuration, "blocked", root, scope));
+            assertNull(locator.skill(configuration, "blocked", root, scope));
+            assertNull(locator.skillResource(configuration, "with-resource", "companion.md", root, scope));
+        }
+
+        @Test
         void combinesLoadersInOrder(final @Fusion CodingAgentConfiguration configuration) throws IOException {
             final var root = temp.resolve("loader-project");
             final var locator = new SkillLocator(List.of(
                     loader(Map.of("duplicate", "first")), loader(Map.of("duplicate", "second", "extra", "other"))));
-            final var selection = CanonicalKnowledgeAccess.Selection.legacy();
+            final var selection = "session";
             final var expected = List.of("duplicate", "extra");
             final var catalog = locator.catalog(configuration, root, selection);
             assertEquals(
@@ -136,7 +226,7 @@ class SkillLocatorTest {
             };
             final var present = loader(Map.of("present", "body", "unavailable", "shadow"));
             final var locator = new SkillLocator(List.of(loader, present));
-            final var selection = CanonicalKnowledgeAccess.Selection.legacy();
+            final var selection = "session";
             assertEquals("body", locator.skill(configuration, "present", temp, selection));
             assertNull(locator.skill(configuration, "missing", temp, selection));
             assertThrows(IOException.class, () -> locator.skill(configuration, "unavailable", temp, selection));
@@ -152,7 +242,7 @@ class SkillLocatorTest {
             final var second = loader(
                     Map.of("shared", "second body", "unique", "another body"),
                     Map.of("shared", "shadow resource", "unique", "unique resource"));
-            final var selection = CanonicalKnowledgeAccess.Selection.legacy();
+            final var selection = "session";
             final var locator = new SkillLocator(List.of(first, second));
             assertEquals("first body", locator.skill(configuration, "shared", root, selection));
             assertNull(locator.skillResource(configuration, "shared", "companion.md", root, selection));
@@ -302,6 +392,15 @@ class SkillLocatorTest {
                                     || path.equals(temp.resolve("home/.agents/skills")))
                             .toList());
         }
+    }
+
+    private static EventSender emitter(final Consumer<Object> listener) {
+        return new EventSender(new Emitter() {
+            @Override
+            public <T> void emit(final T event) {
+                listener.accept(event);
+            }
+        });
     }
 
     private static SkillLoader loader(final Map<String, String> skills) {

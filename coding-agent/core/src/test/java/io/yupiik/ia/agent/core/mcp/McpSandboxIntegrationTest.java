@@ -15,6 +15,7 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -49,10 +50,10 @@ class McpSandboxIntegrationTest {
             assertEquals("mcp:docs.api", first.sandboxIntegrationId());
             final var service = new ToolExecutionService(
                     config,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {}
-                    },
+                    }),
                     List.of());
             try (final var sandbox = new SessionSandbox(
                     config.sandbox(), root, root, new PermissionService(root) {}, root.resolve("scratch"))) {

@@ -16,13 +16,13 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import java.nio.file.Files;
@@ -296,7 +296,8 @@ class RunStatusTest {
                                             && bean.type().getTypeName().contains("io.yupiik.ia.agent.bestie.")
                                     || bean.type() == JsonMapper.class
                                     || bean.type() == Configuration.class
-                                    || bean.type() == Emitter.class
+                                    || bean.type() == RuntimeContainer.class
+                                    || bean.type() == EventSender.class
                                     || bean instanceof ProvidedInstanceBean<?>;
                 }
 

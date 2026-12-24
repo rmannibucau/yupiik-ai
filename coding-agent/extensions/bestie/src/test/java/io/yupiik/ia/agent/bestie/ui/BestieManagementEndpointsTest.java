@@ -157,7 +157,7 @@ class BestieManagementEndpointsTest {
                     null,
                     capabilities::permits,
                     capabilities::revoke,
-                    () -> home);
+                    () -> gate);
             final var security = new BestieWebSecurity(capabilities, endpoint.endpoints(), support.mapper());
             final var port = new AtomicInteger();
             final var dispatcher =
@@ -229,6 +229,8 @@ class BestieManagementEndpointsTest {
                 final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"));
                 final var client = HttpClient.newHttpClient()) {
             final var homeLookups = new AtomicInteger();
+            final var gate =
+                    new ServiceAdmissionGate(home, new BestieJournal(home.resolve("state/journal")), support.mapper());
             final var endpoint = new BestieManagementEndpoints(
                     new BestieManagement(Map.of()),
                     new BestieManagement.Owner("owner"),
@@ -238,7 +240,7 @@ class BestieManagementEndpointsTest {
                     capabilities::revoke,
                     () -> {
                         homeLookups.incrementAndGet();
-                        return home;
+                        return gate;
                     });
             final var security = new BestieWebSecurity(capabilities, endpoint.endpoints(), support.mapper());
             final var port = new AtomicInteger();
@@ -325,8 +327,6 @@ class BestieManagementEndpointsTest {
                 assertEquals(2, homeLookups.get());
                 assertEquals(revision, support.journal().snapshot().revision());
 
-                final var gate = new ServiceAdmissionGate(
-                        home, new BestieJournal(home.resolve("state/journal")), support.mapper());
                 final var handled = new AtomicInteger();
                 try (final var controller = new ServiceControlServer(gate, () -> {}, () -> true)) {
                     controller.start(

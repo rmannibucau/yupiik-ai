@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent.CompactionPass;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
@@ -33,6 +32,7 @@ import io.yupiik.ia.agent.core.context.ContextMeasurement;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.HookResult;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
 import io.yupiik.ia.agent.core.events.ModelSwitchingEvent;
@@ -46,12 +46,13 @@ import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.notifications.NotificationService;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
+import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
@@ -184,7 +185,7 @@ public class AgentLoop {
     final SystemPromptBuilder systemPromptBuilder;
     final MemoryExtractor memoryExtractor;
     final StatusReporter statusReporter;
-    final Emitter emitter;
+    final EventSender emitter;
     final JsonMapper mapper;
     final StructuralCodeGraph structuralCodeGraph;
     final ProviderManager providerManager;
@@ -243,6 +244,12 @@ public class AgentLoop {
     volatile boolean closed;
 
     private SubagentExecution ownedSubagentExecution;
+
+    void committed(final SessionEntry entry) {
+        if (ownedSubagentExecution != null) {
+            ownedSubagentExecution.committed(entry);
+        }
+    }
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     /** True when the last persistContext failed: the on-disk session lags the in-memory one until the next retry. */
@@ -508,7 +515,7 @@ public class AgentLoop {
             final SystemPromptBuilder systemPromptBuilder,
             final MemoryExtractor memoryExtractor,
             final StatusReporter statusReporter,
-            final Emitter emitter,
+            final EventSender emitter,
             final JsonMapper mapper,
             final StructuralCodeGraph structuralCodeGraph,
             final ProviderManager providerManager,
@@ -573,7 +580,7 @@ public class AgentLoop {
             final SystemPromptBuilder systemPromptBuilder,
             final MemoryExtractor memoryExtractor,
             final StatusReporter statusReporter,
-            final Emitter emitter,
+            final EventSender emitter,
             final JsonMapper mapper,
             final StructuralCodeGraph structuralCodeGraph,
             final ProviderManager providerManager,
@@ -655,7 +662,7 @@ public class AgentLoop {
             final SystemPromptBuilder systemPromptBuilder,
             final MemoryExtractor memoryExtractor,
             final StatusReporter statusReporter,
-            final Emitter emitter,
+            final EventSender emitter,
             final JsonMapper mapper,
             final StructuralCodeGraph structuralCodeGraph,
             final ProviderManager providerManager,
@@ -730,7 +737,7 @@ public class AgentLoop {
             final SystemPromptBuilder systemPromptBuilder,
             final MemoryExtractor memoryExtractor,
             final StatusReporter statusReporter,
-            final Emitter emitter,
+            final EventSender emitter,
             final JsonMapper mapper,
             final StructuralCodeGraph structuralCodeGraph,
             final ProviderManager providerManager,
@@ -770,10 +777,7 @@ public class AgentLoop {
         if (systemPromptBuilder != null) {
             systemPromptBuilder.attachScratch(sandbox.tempDir());
         }
-        this.memoryExtractor = systemPromptBuilder != null
-                        && systemPromptBuilder.knowledgeSelection().canonicalRequired()
-                ? null
-                : memoryExtractor;
+        this.memoryExtractor = memoryExtractor;
         this.statusReporter = statusReporter;
         this.emitter = emitter;
         this.mapper = mapper;
@@ -832,9 +836,6 @@ public class AgentLoop {
                 this::chatSettings,
                 () -> this.closed,
                 sandbox,
-                systemPromptBuilder == null
-                        ? CanonicalKnowledgeAccess.capture(configuration)
-                        : systemPromptBuilder.knowledgeSelection(),
                 artifactOutput);
         this.todoContinuation = todoContinuation == null
                 ? new TodoContinuation(
@@ -907,10 +908,6 @@ public class AgentLoop {
             final ChatSettings value, final BooleanSupplier cancelled, final Consumer<String> onRejection) {
         Objects.requireNonNull(cancelled, "cancelled");
         final var alt = value == null ? ChatSettings.EMPTY : value;
-        if (systemPromptBuilder != null
-                && systemPromptBuilder.knowledgeSelection().canonicalRequired()) {
-            systemPromptBuilder.knowledgeSelection().access().checkRoute(alt);
-        }
         final ChatSettings current;
         lifecycleLock.lock();
         try {
@@ -949,6 +946,12 @@ public class AgentLoop {
                 }
                 return false;
             }
+            // Validate only a surviving proposal. Route listeners run outside the lifecycle lock,
+            // and the commit check below still applies if they block or close the session.
+            if (closed || cancelled.getAsBoolean()) {
+                return false;
+            }
+            emitter.emit(new ProviderRouteEvent(sessionId, null, alt));
         }
         // Hooks can block or re-enter close(). Commit only while the session is still alive;
         // attaching the local usage selection is part of the same short state transition.
@@ -1335,8 +1338,7 @@ public class AgentLoop {
             if (executingTurns.get() != 0 || closed) {
                 throw new IllegalStateException("Child execution must be installed before running the loop");
             }
-            execution.checkBinding(
-                    chatClient, toolExecutionService, usageTracker, systemPromptBuilder.knowledgeSelection(), sandbox);
+            execution.checkBinding(chatClient, toolExecutionService, usageTracker, sandbox);
             toolExecution.subagentExecution(execution);
             ownedSubagentExecution = execution;
         } finally {
@@ -2304,7 +2306,7 @@ public class AgentLoop {
         return turnExecutor.resume(agentName, sessionId, history, cancelled, queuedPrompt, explicitModel);
     }
 
-    /** Explicit foreground authority; does not replace the runtime prompt/content pin. */
+    /** Explicit foreground turn identifier, resolved by session event listeners. */
     public String run(
             final String prompt,
             final String agentName,
@@ -2313,8 +2315,8 @@ public class AgentLoop {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
-        return turnExecutor.run(prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turn);
+            final String turnId) {
+        return turnExecutor.run(prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turnId);
     }
 
     /** Background task result with a content-free failure classification. */
@@ -2323,8 +2325,8 @@ public class AgentLoop {
             final String agentName,
             final String sessionId,
             final BooleanSupplier cancelled,
-            final CanonicalKnowledgeAccess.Turn turn) {
-        return turnExecutor.runResult(prompt, prompt, agentName, sessionId, null, cancelled, null, null, turn);
+            final String turnId) {
+        return turnExecutor.runResult(prompt, prompt, agentName, sessionId, null, cancelled, null, null, turnId);
     }
 
     /** A resume is a new foreground request and needs its own explicit turn identity. */
@@ -2335,7 +2337,7 @@ public class AgentLoop {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final String turnId) {
         return turnExecutor.doRun(
                 lastUserPrompt(history),
                 null,
@@ -2345,6 +2347,6 @@ public class AgentLoop {
                 cancelled,
                 queuedPrompt,
                 explicitModel,
-                turn);
+                turnId);
     }
 }

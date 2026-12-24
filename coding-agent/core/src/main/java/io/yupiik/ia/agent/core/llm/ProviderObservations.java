@@ -15,8 +15,8 @@
  */
 package io.yupiik.ia.agent.core.llm;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.llm.client.LlmHttpFailureException;
 import io.yupiik.llm.client.LlmRequestObserver;
 import io.yupiik.llm.client.PauseEvent;
@@ -43,7 +43,7 @@ public final class ProviderObservations {
     }
 
     public static <T> T call(
-            final Emitter emitter,
+            final EventSender emitter,
             final ChatCompletionRequest request,
             final String providerId,
             final ProviderRequestObservation.Kind kind,
@@ -147,7 +147,7 @@ public final class ProviderObservations {
     }
 
     public static final class Request {
-        private final Emitter emitter;
+        private final EventSender emitter;
         private final String requestId;
         private final String turnId;
         private final String sessionId;
@@ -165,7 +165,7 @@ public final class ProviderObservations {
         private ProviderRequestObservation.Failure failure;
 
         private Request(
-                final Emitter emitter,
+                final EventSender emitter,
                 final String requestId,
                 final String turnId,
                 final String sessionId,

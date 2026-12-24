@@ -37,6 +37,7 @@ import io.yupiik.ia.agent.core.codegraph.index.CodeGraphIndex;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.ModelSwitchingEvent;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
@@ -159,7 +160,7 @@ class WebSessionManagerPromptTest {
                         null,
                         null,
                         this.mapper,
-                        new Emitter() {
+                        new EventSender(new Emitter() {
                             @Override
                             public <T> void emit(final T event) {
                                 if (event instanceof final SessionStartedEvent start) {
@@ -169,7 +170,7 @@ class WebSessionManagerPromptTest {
                                     switchEvent.result().forbid("test hook veto");
                                 }
                             }
-                        },
+                        }),
                         Clock.systemUTC(),
                         new PrecisionDurationMarkerProvider(),
                         new BackoffSleeper(),

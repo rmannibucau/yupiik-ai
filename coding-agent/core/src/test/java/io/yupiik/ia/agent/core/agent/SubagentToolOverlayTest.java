@@ -38,6 +38,7 @@ import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.ToolUsePreEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -119,7 +120,7 @@ class SubagentToolOverlayTest {
         private final List<AgentLoop> loops = new ArrayList<>();
         private final Map<String, ToolRegistry> overlays;
         private final ToolExecutionService execution;
-        private final Emitter emitter = new Emitter() {
+        private final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof final ToolUsePreEvent gate) {
@@ -130,7 +131,7 @@ class SubagentToolOverlayTest {
                     }
                 }
             }
-        };
+        });
         private final StructuralCodeGraph graph = new StructuralCodeGraph() {
             @Override
             public void ensureReadyAsync(final Path workdir) {}

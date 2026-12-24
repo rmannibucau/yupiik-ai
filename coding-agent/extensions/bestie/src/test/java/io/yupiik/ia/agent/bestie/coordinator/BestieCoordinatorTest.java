@@ -16,7 +16,6 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieControllerProducer;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
@@ -29,6 +28,7 @@ import io.yupiik.ia.agent.bestie.git.BestieGitPublicationLedger;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
+import io.yupiik.ia.agent.bestie.learning.BestieLearningService;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.location.BestieViewerLifecycle;
 import io.yupiik.ia.agent.bestie.observability.BestieEvents;
@@ -62,6 +62,7 @@ import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
@@ -1282,6 +1283,86 @@ class BestieCoordinatorTest {
     }
 
     @Test
+    void pausedMaintenanceDoesNotBlockNewDispatchOrStartAnotherPass() throws Exception {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "complete", 1, false, 3, workers);
+                final var executor = Executors.newSingleThreadExecutor()) {
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var entered = new CountDownLatch(1);
+            final var release = new CountDownLatch(1);
+            final var completed = new CountDownLatch(1);
+            final var passes = new AtomicInteger();
+            try (final var controller = new BestieController(
+                    h.coordinator,
+                    new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD),
+                    8,
+                    () -> new BestieController.LearningObservation("disabled", 0, 0),
+                    () -> {
+                        passes.incrementAndGet();
+                        entered.countDown();
+                        try {
+                            release.await();
+                        } catch (final InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                        throw new IllegalStateException("test maintenance failure");
+                    })) {
+                try {
+                    controller.startServing(completed::countDown);
+                    executor.submit(() -> controller.daemonTick(h.clock.instant(), true, false))
+                            .get(5, TimeUnit.SECONDS);
+                    assertTrue(entered.await(5, TimeUnit.SECONDS));
+                    final var run =
+                            h.coordinator.runNow("owner", "dispatch-during-maintenance", "audit", "task-v1", Map.of());
+                    executor.submit(() -> controller.daemonTick(h.clock.instant(), true, false))
+                            .get(5, TimeUnit.SECONDS);
+                    executor.submit(() -> controller.daemonTick(h.clock.instant(), true, false))
+                            .get(5, TimeUnit.SECONDS);
+                    assertEquals(1, workers.attempts().size());
+                    assertEquals(run.id(), workers.attempts().getFirst().runId());
+                    assertEquals(1, passes.get());
+                    assertEquals(1, completed.getCount(), "Maintenance is still paused after dispatch");
+                } finally {
+                    release.countDown();
+                }
+                assertTrue(completed.await(5, TimeUnit.SECONDS));
+                controller.daemonTick(h.clock.instant(), true, false);
+                assertEquals(1, passes.get(), "Failure backs off even when a change is pending");
+            }
+        }
+    }
+
+    @Test
+    void startupMaintenanceRunsAfterFirstDispatch() throws Exception {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "complete", 1, false, 3, workers)) {
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var observedDispatch = new CompletableFuture<List<String>>();
+            final var lifecycle = new BestieControllerProducer().serviceControlServer(h.coordinator);
+            try (final var controller = new BestieController(
+                    h.coordinator,
+                    new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD),
+                    8,
+                    ignored -> new BestieController.LearningObservation("disabled", 0, 0),
+                    () -> {},
+                    lifecycle,
+                    current -> new BestieLearningService.Tick(0, 0, List.of()),
+                    () -> Instant.MAX,
+                    () -> observedDispatch.complete(workers.attempts().stream()
+                            .map(attempt -> attempt.runId())
+                            .toList()))) {
+                final var run = h.coordinator.runNow("owner", "dispatch-before-startup", "audit", "task-v1", Map.of());
+                controller.startServing();
+                assertFalse(observedDispatch.isDone(), "Listener startup does not run optional maintenance");
+                controller.daemonTick(h.clock.instant(), true, false);
+                assertEquals(List.of(run.id()), observedDispatch.get(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
     void explicitServeLifecycleStopsTheSingleControllerWithoutLaunchingQueuedCancelledWork() throws Exception {
         try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "complete")) {
             final var inbox = new InboxService(
@@ -1643,7 +1724,7 @@ class BestieCoordinatorTest {
     }
 
     @Test
-    void controllerMaintenanceFailurePreventsDispatchWithoutRewritingCommittedAdmission() throws Exception {
+    void controllerMaintenanceFailureDoesNotPreventOrReplayDispatch() throws Exception {
         try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "complete")) {
             final var inbox = new InboxService(
                     h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
@@ -1659,14 +1740,9 @@ class BestieCoordinatorTest {
                         }
                     })) {
                 final var run = h.coordinator.runNow("cli", "maintenance-failed", "audit", "task-v1", Map.of());
-                final var revision = h.journal.snapshot().revision();
-                assertThrows(IllegalStateException.class, controller::tick);
-                assertEquals(revision, h.journal.snapshot().revision());
-                assertEquals(RunStatus.QUEUED, h.coordinator.task(run.id()).status());
-                assertNull(h.ledger.state(run.id()));
-                assertFalse(Files.exists(h.root.resolve("control")));
-                failed.set(false);
                 controller.tick();
+                assertEquals(1, h.ledger.state(run.id()).invocations());
+                failed.set(false);
                 h.workers.onExit().get(15, TimeUnit.SECONDS);
                 controller.tick();
                 assertEquals(RunStatus.SUCCEEDED, h.coordinator.task(run.id()).status());
@@ -3918,7 +3994,8 @@ class BestieCoordinatorTest {
                                                             .contains("io.yupiik.ia.agent.core.configuration."))
                                     || bean.type() == JsonMapper.class
                                     || bean.type() == Configuration.class
-                                    || bean.type() == Emitter.class
+                                    || bean.type() == RuntimeContainer.class
+                                    || bean.type() == EventSender.class
                                     || bean instanceof ProvidedInstanceBean<?>;
                 }
 

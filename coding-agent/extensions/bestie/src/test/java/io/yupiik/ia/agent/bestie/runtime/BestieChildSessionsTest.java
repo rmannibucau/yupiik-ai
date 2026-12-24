@@ -5,6 +5,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -14,7 +15,6 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
@@ -28,8 +28,8 @@ import io.yupiik.ia.agent.core.agent.SubagentExecution;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.*;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
@@ -70,13 +70,13 @@ class BestieChildSessionsTest {
                 .register(new FusionModule() {
                     @Override
                     public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
-                        return (runtime, listener) -> false;
+                        return (runtime, listener) -> listener.eventType() == SubagentSessionOpeningEvent.class;
                     }
                 })
                 .start()) {
             // The directly scoped service is discovered without a producer.
             assertTrue(container.getBeans().getBeans().containsKey(BestieChildSessions.class));
-            assertTrue(SubagentSessionHook.class.isAssignableFrom(BestieChildSessions.class));
+            assertTrue(new EventSender(container).hasListeners(SubagentSessionOpeningEvent.class));
         }
     }
 
@@ -103,7 +103,8 @@ class BestieChildSessionsTest {
                                                 .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class
                                         || bean instanceof ProvidedInstanceBean<?>;
                             }
 
@@ -135,7 +136,8 @@ class BestieChildSessionsTest {
                     true,
                     true,
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
-            final var records = new KnowledgeRecords(new BestieJournal(root.resolve("state/journal")), mapper);
+            final var journal = new BestieJournal(root.resolve("state/journal"));
+            final var records = new KnowledgeRecords(journal, mapper);
             final var sources = new LearningSources(records, mapper);
             final var knowledge = new BestieKnowledgeService(records);
             final var store = new FileSessionStore(configuration, mapper, clock);
@@ -182,7 +184,8 @@ class BestieChildSessionsTest {
                             mapper,
                             new BestieRuntimeConfiguration(
                                     configuration.storageHome(), configuration.memory(), configuration.skills())),
-                    childProfile);
+                    childProfile,
+                    new BestieExecutions());
             final var pin = knowledge.pin(
                     KnowledgeRecords.transaction(),
                     "root-pin",
@@ -194,14 +197,18 @@ class BestieChildSessionsTest {
                     clock.instant());
             final var calls = new AtomicInteger();
             final var observed = new ConcurrentHashMap<String, SubagentSessionHook.Origin>();
-            final SubagentSessionHook observer = origin -> {
-                observed.put(origin.session(), origin);
-                return hook.open(origin);
-            };
-            final Emitter emitter = new Emitter() {
-                @Override
-                public <T> void emit(final T event) {}
-            };
+            final var authorities = new ConcurrentHashMap<String, BestieChildSessions.ChildState>();
+            final var emitter = BestieExecutionTestSupport.forwardTo(event -> {
+                if (event instanceof SubagentSessionOpeningEvent opening) {
+                    assertTrue(opening.qualified());
+                    final var origin = opening.origin();
+                    observed.put(origin.session(), origin);
+                    final var authority =
+                            authorities.get(origin.parentSession()).child(origin.session(), origin.turn());
+                    authorities.put(origin.session(), authority);
+                    opening.addHistory(hook.open(origin, authority));
+                }
+            });
             final var client = new ChatClient() {
                 @Override
                 public Message stream(
@@ -213,8 +220,7 @@ class BestieChildSessionsTest {
                     return new Message("assistant", "same repeated claim", null, null, null, null);
                 }
             };
-            try (final var adapter = new BestieKnowledgeAdapter(
-                            configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
                     final var deliveryBus = new SubagentDeliveryBus();
                     final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 final var bound = adapter.bind(
@@ -224,19 +230,20 @@ class BestieChildSessionsTest {
                         "human",
                         policy,
                         new BestieKnowledgeService.HumanInstruction("human", "same repeated claim", root.toString()));
-                final var selection = CanonicalKnowledgeAccess.Selection.canonicalRequired(BestieChildSessions.child(
+                final var selection = BestieChildSessions.child(
                         bound,
                         parent,
                         "delegation",
                         bound::checkActive,
                         routes,
-                        new ServiceAdmissionGate(root, new BestieJournal(root.resolve("state/journal")), mapper)));
+                        new ServiceAdmissionGate(root, journal, mapper));
+                authorities.put(parent, selection);
                 final var registry = new SubagentRegistry(configuration, providers);
                 final var executions = new ToolExecutionService(configuration, emitter, List.of());
                 final var runner = new SubagentRunner(
                         new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         deliveryBus,
-                        List.of(observer),
+                        List.of(),
                         client,
                         ToolRegistry.isolated(List.of()),
                         executions,
@@ -275,7 +282,13 @@ class BestieChildSessionsTest {
                         null,
                         null,
                         null,
-                        context(first.childSessionId(), root, settings, firstOrigin.knowledge(), client, executions),
+                        context(
+                                first.childSessionId(),
+                                root,
+                                settings,
+                                authorities.get(firstOrigin.session()),
+                                client,
+                                executions),
                         () -> false);
                 nested.awaitResult();
                 assertTrue(nested.result().success(), nested.result().error());
@@ -312,26 +325,29 @@ class BestieChildSessionsTest {
                 }
                 assertTrue(knowledge.current().isEmpty(), "Delegation cannot inherit protected human remembering");
                 // Closing/cancellation must not make an observer reusable or resurrect deleted sessions.
-                final var extraAccess = selection.child("extra-child", "extra-turn", null);
+                final var extraAccess = selection.child("extra-child", "extra-turn");
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> extraAccess.access().checkRoute(new ChatSettings("p", "other-model", null, null)));
+                        () -> extraAccess.checkRoute(new ChatSettings("p", "other-model", null, null)));
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> hook.open(new SubagentSessionHook.Origin(
-                                parent,
-                                "extra-child",
-                                "extra-turn",
-                                root,
-                                new ChatSettings("p", "other-model", null, null),
-                                extraAccess)));
+                        () -> hook.open(
+                                new SubagentSessionHook.Origin(
+                                        parent,
+                                        "extra-child",
+                                        "extra-turn",
+                                        root,
+                                        new ChatSettings("p", "other-model", null, null),
+                                        null),
+                                extraAccess));
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> hook.open(new SubagentSessionHook.Origin(
-                                parent, "fake", "fake", root, settings, CanonicalKnowledgeAccess.Selection.legacy())));
-                final var extra = new SubagentSessionHook.Origin(
-                        parent, "extra-child", "extra-turn", root, settings, extraAccess);
-                final var history = hook.open(extra);
+                        () -> hook.open(
+                                new SubagentSessionHook.Origin(parent, "fake", "fake", root, settings, null),
+                                extraAccess));
+                final var extra =
+                        new SubagentSessionHook.Origin(parent, "extra-child", "extra-turn", root, settings, null);
+                final var history = hook.open(extra, extraAccess);
                 final var durable = sources.all().getLast();
                 store.delete(durable.session());
                 assertThrows(
@@ -341,9 +357,10 @@ class BestieChildSessionsTest {
                 history.close();
                 history.close();
                 assertFalse(Files.exists(store.path(durable.session())));
-                final var replacedAccess = selection.child("replaced-child", "replaced-turn", null);
-                try (final var replaced = hook.open(new SubagentSessionHook.Origin(
-                        parent, "replaced-child", "replaced-turn", root, settings, replacedAccess))) {
+                final var replacedAccess = selection.child("replaced-child", "replaced-turn");
+                try (final var replaced = hook.open(
+                        new SubagentSessionHook.Origin(parent, "replaced-child", "replaced-turn", root, settings, null),
+                        replacedAccess)) {
                     final var own = sources.all().getLast();
                     replaced.append(SessionEntry.of(
                             clock.millis(),
@@ -374,29 +391,33 @@ class BestieChildSessionsTest {
                     assertEquals(before, records.revision());
                     assertEquals(0, Files.size(ownPath));
                 }
-                final var liveFirst = firstOrigin.knowledge().child("live-first", "live-first-turn", null);
-                final var liveNested = observed.get(nested.childSessionId())
-                        .knowledge()
-                        .child("live-nested", "live-nested-turn", null);
-                final var liveSibling = observed.get(sibling.childSessionId())
-                        .knowledge()
-                        .child("live-sibling", "live-sibling-turn", null);
-                try (final var firstHistory = hook.open(new SubagentSessionHook.Origin(
-                                first.childSessionId(), "live-first", "live-first-turn", root, settings, liveFirst));
-                        final var nestedHistory = hook.open(new SubagentSessionHook.Origin(
-                                nested.childSessionId(),
-                                "live-nested",
-                                "live-nested-turn",
-                                root,
-                                settings,
-                                liveNested));
-                        final var siblingHistory = hook.open(new SubagentSessionHook.Origin(
-                                sibling.childSessionId(),
-                                "live-sibling",
-                                "live-sibling-turn",
-                                root,
-                                settings,
-                                liveSibling))) {
+                final var liveFirst = authorities.get(firstOrigin.session()).child("live-first", "live-first-turn");
+                final var liveNested =
+                        authorities.get(nested.childSessionId()).child("live-nested", "live-nested-turn");
+                final var liveSibling =
+                        authorities.get(sibling.childSessionId()).child("live-sibling", "live-sibling-turn");
+                try (final var firstHistory = hook.open(
+                                new SubagentSessionHook.Origin(
+                                        first.childSessionId(), "live-first", "live-first-turn", root, settings, null),
+                                liveFirst);
+                        final var nestedHistory = hook.open(
+                                new SubagentSessionHook.Origin(
+                                        nested.childSessionId(),
+                                        "live-nested",
+                                        "live-nested-turn",
+                                        root,
+                                        settings,
+                                        null),
+                                liveNested);
+                        final var siblingHistory = hook.open(
+                                new SubagentSessionHook.Origin(
+                                        sibling.childSessionId(),
+                                        "live-sibling",
+                                        "live-sibling-turn",
+                                        root,
+                                        settings,
+                                        null),
+                                liveSibling)) {
                     final var target = mutation.startsWith("root")
                             ? sources.get(parentSource)
                             : children.stream()
@@ -441,7 +462,7 @@ class BestieChildSessionsTest {
                 Files.writeString(
                         root.resolve("configuration.json"), "{\"bestie\":{\"learning\":{\"enabled\":false}}}");
                 if (!tracking || mutation.startsWith("root")) {
-                    assertThrows(IllegalArgumentException.class, () -> hook.open(extra));
+                    assertThrows(IllegalArgumentException.class, () -> hook.open(extra, extraAccess));
                 }
                 assertNotNull(sources.get(parentSource));
             }
@@ -452,7 +473,7 @@ class BestieChildSessionsTest {
             final String session,
             final Path root,
             final ChatSettings settings,
-            final CanonicalKnowledgeAccess.Selection selection,
+            final BestieChildSessions.ChildState selection,
             final ChatClient client,
             final ToolExecutionService executions) {
         final var usage = new UsageTracker(null, null, null, Clock.systemUTC());
@@ -477,7 +498,8 @@ class BestieChildSessionsTest {
                 null,
                 null,
                 null,
-                selection);
-        return context.withSubagentExecution(new SubagentExecution(client, executions, usage, selection, sandbox));
+                selection.access().turn(),
+                null);
+        return context.withSubagentExecution(new SubagentExecution(client, executions, usage, sandbox));
     }
 }

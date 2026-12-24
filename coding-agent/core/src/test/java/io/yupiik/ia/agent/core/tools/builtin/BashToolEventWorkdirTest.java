@@ -25,6 +25,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -57,14 +58,14 @@ class BashToolEventWorkdirTest {
             final var a = Files.createDirectories(tmp.resolve("a"));
             final var b = Files.createDirectories(tmp.resolve("b"));
             final var streams = new CopyOnWriteArrayList<AgentEvent.ToolStream>();
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (event instanceof AgentEvent.ToolStream stream) {
                         streams.add(stream);
                     }
                 }
-            };
+            });
             final var processes = new ProcessService();
             final var tool = new BashTool(emitter, processes, configuration, null);
             try {

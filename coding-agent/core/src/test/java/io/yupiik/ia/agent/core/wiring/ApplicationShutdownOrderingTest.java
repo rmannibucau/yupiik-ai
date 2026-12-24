@@ -25,8 +25,8 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.mcp.WebSearchManager;
@@ -141,7 +141,7 @@ class ApplicationShutdownOrderingTest {
                 final var targets = new ArrayList<Type>();
                 targets.addAll(List.of(
                         Configuration.class,
-                        Emitter.class,
+                        EventSender.class,
                         RuntimeContainer.class,
                         ExecutorService.class,
                         ScheduledExecutorService.class));

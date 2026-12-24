@@ -15,7 +15,6 @@ import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding;
 import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding.InvocationIdentity;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
-import io.yupiik.ia.agent.bestie.knowledge.BestieSkillAccess;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
@@ -23,7 +22,6 @@ import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ToolCall;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
@@ -68,6 +66,7 @@ public final class BestieTaskSessions {
     private final JsonMapper mapper;
     private final Clock clock;
     private final SetupResolver setups;
+    private final BestieExecutions executions;
     private final PersistentContentSecrets secrets;
 
     public BestieTaskSessions(
@@ -79,7 +78,8 @@ public final class BestieTaskSessions {
             final JsonMapper mapper,
             final Clock clock,
             final SetupResolver setups,
-            final SecretRedactor redactor) {
+            final SecretRedactor redactor,
+            final BestieExecutions executions) {
         this.records = Objects.requireNonNull(records);
         this.knowledge = Objects.requireNonNull(knowledge);
         this.sources = Objects.requireNonNull(sources);
@@ -88,6 +88,7 @@ public final class BestieTaskSessions {
         this.mapper = Objects.requireNonNull(mapper);
         this.clock = Objects.requireNonNull(clock);
         this.setups = Objects.requireNonNull(setups);
+        this.executions = Objects.requireNonNull(executions);
         this.secrets = new PersistentContentSecrets(
                 Objects.requireNonNull(Objects.requireNonNull(redactor).registry()));
         require(
@@ -108,7 +109,7 @@ public final class BestieTaskSessions {
 
     public Session open(
             final RunSpec spec,
-            final BestieKnowledgeAdapter.BoundAccess parent,
+            final BestieKnowledgeAdapter.Snapshot parent,
             final ChatSettings settings,
             final BooleanSupplier active) {
         return gate.admitted(() -> {
@@ -185,7 +186,9 @@ public final class BestieTaskSessions {
                         id,
                         new BestieTaskSessionTiming(proof, now.toString(), null, null, expiry.toString()));
                 storeTitle(id, spec, now);
-                return new Session(id, source, access, settings, active, channel, proof, spec, setup);
+                final var session = new Session(id, source, access, settings, active, channel, proof, spec, setup);
+                session.registration = executions.registerTask(session);
+                return session;
             } catch (final IOException | RuntimeException | Error failure) {
                 if (channel != null) {
                     try {
@@ -288,14 +291,11 @@ public final class BestieTaskSessions {
     }
 
     public final class Session
-            implements AutoCloseable,
-                    BestieSkillAccess,
-                    SessionEvidence,
-                    SessionInvocationEvidence,
-                    ServiceAdmissionGate.Bound {
+            implements AutoCloseable, SessionEvidence, SessionInvocationEvidence, ServiceAdmissionGate.Bound {
         private final String id;
+        private BestieExecutions.Registration registration;
         private final String source;
-        private final BestieKnowledgeAdapter.BoundAccess access;
+        private final BestieKnowledgeAdapter.Snapshot access;
         private final ChatSettings settings;
         private final BooleanSupplier active;
         private final FileChannel channel;
@@ -309,7 +309,7 @@ public final class BestieTaskSessions {
         private Session(
                 final String id,
                 final String source,
-                final BestieKnowledgeAdapter.BoundAccess access,
+                final BestieKnowledgeAdapter.Snapshot access,
                 final ChatSettings settings,
                 final BooleanSupplier active,
                 final FileChannel channel,
@@ -383,7 +383,7 @@ public final class BestieTaskSessions {
             });
         }
 
-        public BestieKnowledgeAdapter.BoundAccess access() {
+        public BestieKnowledgeAdapter.Snapshot access() {
             return access;
         }
 
@@ -397,19 +397,12 @@ public final class BestieTaskSessions {
             return resources;
         }
 
-        @Override
-        public boolean requiresExplicitTurn() {
-            return true;
-        }
-
-        @Override
-        public CanonicalKnowledgeAccess.Access turn(final String session, final String turn) {
+        public Session turn(final String session, final String turn) {
             require(id.equals(session) && "invocation".equals(turn), "Task evidence identity mismatch");
             checkActive();
             return this;
         }
 
-        @Override
         public void checkActive() {
             gate.admitted(() -> {
                 require(!closed && active.getAsBoolean(), "Task evidence authority closed");
@@ -464,7 +457,6 @@ public final class BestieTaskSessions {
             });
         }
 
-        @Override
         public void checkRoute(final ChatSettings selected) {
             // Child routing retains an explicit $provider/model reference in settings. Accept only
             // that exact spelling of this pinned route, never an alias or another provider.
@@ -477,8 +469,7 @@ public final class BestieTaskSessions {
             checkActive();
         }
 
-        @Override
-        public CanonicalKnowledgeAccess.Access child(final String session, final String turn, final String policy) {
+        public BestieChildSessions.ChildState child(final String session, final String turn) {
             return BestieChildSessions.child(
                     access,
                     session,
@@ -574,36 +565,6 @@ public final class BestieTaskSessions {
             });
         }
 
-        @Override
-        public String memory(final boolean global, final Path workdir) {
-            checkActive();
-            return access.memory(global, workdir);
-        }
-
-        @Override
-        public String write(final boolean global, final String fact, final Path workdir) {
-            checkActive();
-            return access.write(global, fact, workdir);
-        }
-
-        @Override
-        public List<BestieSkillAccess.Skill> skills(final Path workdir) {
-            checkActive();
-            return access.skills(workdir);
-        }
-
-        @Override
-        public String skill(final String skill, final Path workdir) {
-            checkActive();
-            return access.skill(skill, workdir);
-        }
-
-        @Override
-        public String skillResource(final String id, final String resource, final Path workdir) {
-            checkActive();
-            return access.skillResource(id, resource, workdir);
-        }
-
         /** Stop append authority immediately without publishing a closure/termination receipt. */
         public void fence() {
             try (final var ignored = gate.exclusive()) {
@@ -650,6 +611,7 @@ public final class BestieTaskSessions {
                     }
                     published = true;
                 }
+                registration.close();
             } catch (final IOException failure) {
                 throw new UncheckedIOException(failure);
             }

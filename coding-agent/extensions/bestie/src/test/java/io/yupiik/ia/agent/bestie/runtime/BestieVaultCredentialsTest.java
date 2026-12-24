@@ -14,10 +14,10 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.secrets.VaultUnlock;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -242,7 +242,8 @@ class BestieVaultCredentialsTest {
                                 bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                     }
 
                     @Override

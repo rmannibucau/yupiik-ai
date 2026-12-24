@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
@@ -29,18 +28,16 @@ import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.SubagentUsageTracker;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
-import io.yupiik.ia.agent.core.session.SessionEvidence;
-import io.yupiik.ia.agent.core.session.SessionInvocationEvidence;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
 import io.yupiik.ia.agent.core.skills.SkillLocator;
@@ -82,7 +79,7 @@ public class SubagentRunner {
     protected final CodingAgentConfiguration configuration;
     protected final ContextWindowCache contextWindowCache;
     protected final MemoryStore memoryStore;
-    protected final Emitter emitter;
+    protected final EventSender emitter;
     protected final JsonMapper mapper;
     protected final StructuralCodeGraph structuralCodeGraph;
     protected final ProviderManager providerManager;
@@ -108,7 +105,7 @@ public class SubagentRunner {
             final CodingAgentConfiguration configuration,
             final ContextWindowCache contextWindowCache,
             final MemoryStore memoryStore,
-            final Emitter emitter,
+            final EventSender emitter,
             final JsonMapper mapper,
             final StructuralCodeGraph structuralCodeGraph,
             final ProviderManager providerManager,
@@ -232,28 +229,19 @@ public class SubagentRunner {
                         workdir,
                         clock.millis(),
                         identityOf(state)),
-                parentContext.knowledgeSelection(),
+                parentContext.turnId(),
                 state.childSessionId());
         if (!subagentRegistry.beginWork(state, invocation)) {
             return;
         }
         var submitted = false;
         try {
-            final var parentKnowledge = parentContext.knowledgeSelection().canonicalRequired()
-                    ? parentContext.knowledgeSelection()
-                    : CanonicalKnowledgeAccess.capture(configuration);
             final var execution = parentContext.subagentExecution();
-            if (parentKnowledge.canonicalRequired() && execution == null) {
-                throw new IllegalStateException("Canonical children require explicit qualified child execution");
-            }
             final var histories = retained.histories;
             final var child = execution == null
                     ? null
                     : execution.prepareChild(
                             parentContext, state, entry -> retained.session.append(state.childSessionId(), entry));
-            final var childKnowledge = child == null
-                    ? parentKnowledge.child(state.childSessionId(), state.id(), state.profile())
-                    : child.knowledge();
             try {
                 executor.execute(() -> {
                     try {
@@ -264,7 +252,6 @@ public class SubagentRunner {
                                     parentSnapshotStore,
                                     parentContext,
                                     parentCancelled,
-                                    childKnowledge,
                                     child,
                                     histories,
                                     retained);
@@ -310,11 +297,13 @@ public class SubagentRunner {
             final long invocation,
             final SubagentRegistry.SubagentResult outcome,
             final ToolContext parentContext) {
-        if (parentContext.knowledgeSelection().access() instanceof SessionInvocationEvidence evidence) {
-            evidence.publishInvocation(() -> publishOwned(state, invocation, outcome, parentContext));
-        } else {
-            publishOwned(state, invocation, outcome, parentContext);
+        if (state.isCancelled()) {
+            return;
         }
+        final var publication =
+                new SubagentInvocationHistory.Publication(state.parentSessionId(), parentContext.turnId());
+        emitter.emit(publication);
+        publication.publish(() -> publishOwned(state, invocation, outcome, parentContext));
     }
 
     private void publishOwned(
@@ -349,7 +338,7 @@ public class SubagentRunner {
                         parentContext.projectDir(),
                         clock.millis(),
                         identity),
-                parentContext.knowledgeSelection(),
+                parentContext.turnId(),
                 state.childSessionId());
         if (!result.budgetExhausted()) {
             emitter.emit(new AgentEvent.SubagentCompleted(
@@ -493,7 +482,7 @@ public class SubagentRunner {
                                 parent.projectDir(),
                                 clock.millis(),
                                 identityOf(state)),
-                        parent.knowledgeSelection(),
+                        parent.turnId(),
                         state.childSessionId());
                 if (!parent.isCancelled() && !parent.isCallCancelled()) {
                     deliveryBus.deliver(
@@ -526,14 +515,12 @@ public class SubagentRunner {
             final SnapshotStore parentSnapshotStore,
             final ToolContext parentContext,
             final BooleanSupplier cancelled,
-            final CanonicalKnowledgeAccess.Selection childKnowledge,
             final SubagentExecution.Child child,
             final List<SubagentSessionHook.History> histories,
             final RetainedChild retained) {
         try {
             // Only this child's bounded history is replayed; parent provenance is never inherited.
-            return runChild(
-                    state, parentSnapshotStore, parentContext, cancelled, childKnowledge, child, histories, retained);
+            return runChild(state, parentSnapshotStore, parentContext, cancelled, child, histories, retained);
         } finally {
             try {
                 retained.boundHistory();
@@ -552,7 +539,6 @@ public class SubagentRunner {
             final SnapshotStore parentSnapshotStore,
             final ToolContext parentContext,
             final BooleanSupplier cancelled,
-            final CanonicalKnowledgeAccess.Selection childKnowledge,
             final SubagentExecution.Child child,
             final List<SubagentSessionHook.History> histories,
             final RetainedChild retained) {
@@ -653,7 +639,7 @@ public class SubagentRunner {
                 mavenRepositoryKnowledge,
                 secretRedactor,
                 parentWorkdir,
-                childKnowledge);
+                subagentSessionId);
         subagentSystemPromptBuilder.attachSession(subagentSessionId);
 
         final var subagentContextView = new ContextView(configuration.compression());
@@ -699,7 +685,7 @@ public class SubagentRunner {
                     parentSnapshotStore, // snapshot store can be shared (per-session isolation)
                     subagentTodoStore,
                     executor,
-                    state.parentSessionId(),
+                    subagentSessionId,
                     state.id(),
                     subagentName,
                     parentContext.feedback(),
@@ -742,18 +728,23 @@ public class SubagentRunner {
                                                                 parentContext.settings()));
                 retained.model = effectiveModel;
                 final var subagentSettings = effectiveModel.settings();
-                childKnowledge.checkActive();
-                if (childKnowledge.canonicalRequired()) {
-                    childKnowledge.access().checkRoute(subagentSettings);
+                final var origin = new SubagentSessionHook.Origin(
+                        state.parentSessionId(),
+                        subagentSessionId,
+                        state.id(),
+                        parentWorkdir,
+                        subagentSettings,
+                        parentContext.turnId());
+                final var opened = new SubagentSessionOpeningEvent(origin, child != null, histories::add);
+                try {
+                    emitter.emit(opened);
+                } catch (final RuntimeException denial) {
+                    // No model work was started. Retire the child only if teardown below succeeds.
+                    return SubagentRegistry.SubagentResult.error(
+                            "Subagent admission failed: " + denial.getMessage(), "");
                 }
                 for (final var hook : sessionHooks) {
-                    histories.add(Objects.requireNonNull(hook.open(new SubagentSessionHook.Origin(
-                            state.parentSessionId(),
-                            subagentSessionId,
-                            state.id(),
-                            parentWorkdir,
-                            subagentSettings,
-                            childKnowledge))));
+                    histories.add(Objects.requireNonNull(hook.open(origin)));
                 }
                 agentLoop.subagentScope(
                         state.spec().subagentScope() != null
@@ -792,26 +783,8 @@ public class SubagentRunner {
                         : "Continue and finish the original task using your retained history and todos. "
                                 + "Do not repeat completed work. Original task: " + state.task();
                 final BooleanSupplier subagentCancelled = () -> cancelled.getAsBoolean() || state.isCancelled();
-                final var childTurn = childKnowledge.canonicalRequired()
-                                && childKnowledge.access().requiresExplicitTurn()
-                        ? childKnowledge.turn(subagentSessionId, state.id() + ":" + state.invocation())
-                        : null;
-                final var result = childTurn == null
-                        ? agentLoop.run(input, state.profile(), subagentSessionId, history, subagentCancelled)
-                        : agentLoop.run(
-                                input,
-                                state.profile(),
-                                subagentSessionId,
-                                history,
-                                subagentCancelled,
-                                null,
-                                null,
-                                childTurn);
-                if (childTurn != null
-                        && childTurn.selection().access() instanceof SessionEvidence evidence
-                        && !evidence.toolResources().drained()) {
-                    throw new IllegalStateException("Child turn resources have not terminated");
-                }
+                final var result = agentLoop.run(
+                        input, state.profile(), subagentSessionId, history, subagentCancelled, null, null, state.id());
 
                 final var messages = subagentSessionStore.load(subagentSessionId);
                 final var systemPrompt = subagentSystemPromptBuilder.build(state.task(), profile);

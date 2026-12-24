@@ -10,7 +10,6 @@ import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords.require;
 
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
-import io.yupiik.ia.agent.bestie.knowledge.BestieSkillAccess;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
@@ -19,7 +18,6 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
@@ -59,6 +57,7 @@ public final class BestieForegroundSessions {
     private final BestieForegroundOwnership.TerminationVerifier termination;
     private final Clock clock;
     private final BestieForegroundRoutes routes;
+    private final BestieExecutions executions;
 
     public BestieForegroundSessions(
             final KnowledgeRecords records,
@@ -70,7 +69,8 @@ public final class BestieForegroundSessions {
             final SessionStore store,
             final BestieForegroundOwnership.TerminationVerifier termination,
             final Clock clock,
-            final BestieForegroundRoutes routes) {
+            final BestieForegroundRoutes routes,
+            final BestieExecutions executions) {
         this.records = Objects.requireNonNull(records);
         this.knowledge = Objects.requireNonNull(knowledge);
         this.sources = Objects.requireNonNull(sources);
@@ -81,12 +81,12 @@ public final class BestieForegroundSessions {
         this.termination = Objects.requireNonNull(termination);
         this.clock = Objects.requireNonNull(clock);
         this.routes = Objects.requireNonNull(routes);
+        this.executions = Objects.requireNonNull(executions);
     }
 
     @FunctionalInterface
     public interface RuntimeFactory {
-        SessionRuntime create(
-                String session, long generation, Selection selection, CanonicalKnowledgeAccess.Selection knowledge);
+        SessionRuntime create(String session, long generation, Selection selection, Session.ForegroundState authority);
     }
 
     /** Null setup tracks lifecycle only. Non-null setup and remembering must come from trusted human input. */
@@ -198,7 +198,8 @@ public final class BestieForegroundSessions {
         private final ReentrantLock lock = new ReentrantLock();
         private Selection selected;
         private SessionRuntime runtime;
-        private CanonicalKnowledgeAccess.Selection authority;
+        private ForegroundState authority;
+        private BestieExecutions.Registration registration;
         private AtomicBoolean live;
         private String initialTurn;
         private volatile Turn active;
@@ -239,13 +240,9 @@ public final class BestieForegroundSessions {
                 validateRoute(selected);
                 require(selected.settings().equals(runtime.chatSettings()), "Foreground route was changed in place");
                 final var turn = initialTurn == null ? UUID.randomUUID().toString() : initialTurn;
-                final var explicit = authority.turn(id, turn);
+                final var explicit = authority.forTurn(turn);
                 owner.beginTurn();
-                active = new Turn(
-                        this,
-                        runtime,
-                        explicit,
-                        ((ForegroundAccess) explicit.selection().access()).access);
+                active = new Turn(this, runtime, turn, explicit.access);
                 active.history = List.copyOf(store.load(id));
                 termination.ownTurn(id, owner.generation(), active.resources);
                 initialTurn = null; // identities cannot be replayed to regain protected remembering
@@ -256,7 +253,7 @@ public final class BestieForegroundSessions {
         }
 
         /** Explicit auxiliary request, never an ordinary turn queue or a replacement of the root pin. */
-        public SideQuestion beginSideQuestion(final SubagentSessionHook children) {
+        public SideQuestion beginSideQuestion(final BestieChildSessions children) {
             lock.lock();
             try (final var ignored = owner.admission()) {
                 require(!closed && side == null, "Foreground side question is closed or busy");
@@ -282,15 +279,19 @@ public final class BestieForegroundSessions {
                 SessionEvidence.requirePairedHistory(history);
                 final var childId = "btw-" + UUID.randomUUID();
                 final var childTurn = UUID.randomUUID().toString();
-                final var child = authority.child(childId, childTurn, "foreground-btw-read-only");
+                final var main = active;
+                final var mainTurn = main == null ? null : main.id();
+                final var child = authority.child(childId, childTurn);
                 if (active == null) {
                     owner.beginTurn();
                 }
                 final var resources = new TurnToolResources();
                 termination.ownTurn(id, owner.generation(), resources);
                 try {
-                    final var evidence = children.open(new SubagentSessionHook.Origin(
-                            id, childId, childTurn, selected.workdir(), selected.settings(), child));
+                    final var evidence = children.open(
+                            new SubagentSessionHook.Origin(
+                                    id, childId, childTurn, selected.workdir(), selected.settings(), mainTurn),
+                            child);
                     final var drained = new AtomicBoolean();
                     resources.own(new TurnToolResources.Resource() {
                         @Override
@@ -382,7 +383,7 @@ public final class BestieForegroundSessions {
                 owner.serviceGate().requireOpen();
                 requireTurn(turn);
                 requireSource(source, id, selected);
-                turn.knowledge().check(authority, id);
+                authority.turn(id, turn.id());
                 validateRoute(selected);
                 final var protocol = SessionEvidence.protocolEntry(entry);
                 require(
@@ -454,10 +455,10 @@ public final class BestieForegroundSessions {
                     drainRegistered = true;
                 }
             } catch (final RuntimeException | Error failure) {
-                termination.retire(id, owner.generation());
                 if (live != null) {
                     live.set(false);
                 }
+                termination.retire(id, owner.generation());
                 if (runtime != null) {
                     try {
                         runtime.close();
@@ -465,6 +466,7 @@ public final class BestieForegroundSessions {
                         failure.addSuppressed(cleanup);
                     }
                 }
+                unregister();
                 try {
                     owner.finishTurn(termination);
                 } catch (final RuntimeException | Error uncertainty) {
@@ -494,8 +496,7 @@ public final class BestieForegroundSessions {
             final var access = adapter.bind(pin, selection.workdir(), id, initialTurn, policy, remember);
             access.checkActive();
             live = new AtomicBoolean(true);
-            final var next =
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(new ForegroundAccess(access, selection, live));
+            final var next = new ForegroundState(access, selection, live);
             // The durable session binding is committed before any runtime or prompt cache is constructed.
             records.commit(
                     KnowledgeRecords.transaction(),
@@ -561,12 +562,13 @@ public final class BestieForegroundSessions {
                                     deadline.toString()));
                 }
             }
-            final var created = runtimes.create(id, owner.generation(), selection, next);
-            if (created.knowledgeSelection() != next || !created.workdir().equals(selection.workdir())) {
-                created.close();
-                throw new IllegalStateException("Foreground runtime did not retain its exact knowledge authority");
-            }
+            this.registration = executions.registerForeground(next);
+            SessionRuntime created = null;
             try {
+                created = runtimes.create(id, owner.generation(), selection, next);
+                require(
+                        created.workdir().equals(selection.workdir()),
+                        "Foreground runtime changed the selected workdir");
                 created.loop().skipConfiguredAgentModel(true);
                 require(
                         created.updateChatSettings(selection.settings(), () -> false),
@@ -574,7 +576,15 @@ public final class BestieForegroundSessions {
                 require(selection.settings().equals(created.chatSettings()), "Foreground route was not installed");
                 BestieForegroundPresets.persist(store, id, selection.settings(), selection.profile());
             } catch (final RuntimeException | Error failure) {
-                created.close();
+                if (created != null) {
+                    try {
+                        created.close();
+                    } catch (final RuntimeException | Error cleanup) {
+                        failure.addSuppressed(cleanup);
+                        throw failure;
+                    }
+                }
+                unregister();
                 throw failure;
             }
             selected = selection;
@@ -583,22 +593,22 @@ public final class BestieForegroundSessions {
         }
 
         /** Adds foreground eligibility/lifetime fencing without owning another backend. */
-        private final class ForegroundAccess
-                implements BestieSkillAccess, ServiceAdmissionGate.Bound, SessionEvidence, SessionInvocationEvidence {
-            private final BestieKnowledgeAdapter.BoundAccess access;
+        public final class ForegroundState
+                implements ServiceAdmissionGate.Bound, SessionEvidence, SessionInvocationEvidence {
+            private final BestieKnowledgeAdapter.Snapshot access;
             private final Selection selection;
             private final AtomicBoolean valid;
             private final String turn;
 
-            private ForegroundAccess(
-                    final BestieKnowledgeAdapter.BoundAccess access,
+            private ForegroundState(
+                    final BestieKnowledgeAdapter.Snapshot access,
                     final Selection selection,
                     final AtomicBoolean valid) {
                 this(access, selection, valid, null);
             }
 
-            private ForegroundAccess(
-                    final BestieKnowledgeAdapter.BoundAccess access,
+            private ForegroundState(
+                    final BestieKnowledgeAdapter.Snapshot access,
                     final Selection selection,
                     final AtomicBoolean valid,
                     final String turn) {
@@ -613,12 +623,19 @@ public final class BestieForegroundSessions {
                 return owner.serviceGate();
             }
 
-            @Override
-            public boolean requiresExplicitTurn() {
-                return true;
+            public BestieKnowledgeAdapter.Snapshot access() {
+                return access;
             }
 
-            @Override
+            boolean supersedes(final ForegroundState previous) {
+                // A higher generation can attach only after durable closure or reconciliation.
+                return !previous.valid.get() && owner.generation() > previous.generation();
+            }
+
+            private long generation() {
+                return owner.generation();
+            }
+
             public void checkRoute(final ChatSettings settings) {
                 checkActive();
                 require(selection.settings().equals(settings), "Foreground route requires runtime replacement");
@@ -626,17 +643,10 @@ public final class BestieForegroundSessions {
             }
 
             @Override
-            public Consumer<SessionEntry> conversationAppender(final String session) {
-                return evidenceAppender(session);
-            }
-
-            @Override
             public TurnToolResources toolResources() {
                 checkActive();
                 final var retained = active;
-                require(
-                        retained != null && retained.knowledge().id().equals(turn),
-                        "Tool resources require their active turn");
+                require(retained != null && retained.id().equals(turn), "Tool resources require their active turn");
                 return retained.resources;
             }
 
@@ -658,7 +668,7 @@ public final class BestieForegroundSessions {
                             id.equals(event.sessionId()) && selected.workdir().equals(event.workdir()),
                             "Invocation requires its active foreground owner");
                     final var retained = active;
-                    require(retained != null && retained.knowledge().id().equals(turn), "Invocation turn ended");
+                    require(retained != null && retained.id().equals(turn), "Invocation turn ended");
                     final var entry = SubagentInvocationHistory.entry(clock.millis(), event);
                     sources.invocation(entry, source, id, childSession, access.producingPolicy(), access.exposure());
                     final var timing = records.latest(
@@ -689,73 +699,58 @@ public final class BestieForegroundSessions {
                 checkActive();
                 final var retained = active;
                 require(
-                        retained != null && retained.knowledge().id().equals(turn) && id.equals(session),
+                        retained != null && retained.id().equals(turn) && id.equals(session),
                         "Conversation append requires its active foreground turn");
                 return entry -> appendEvidence(retained, entry);
             }
 
-            @Override
             public void checkActive() {
                 require(valid.get(), "Foreground runtime has been replaced or closed");
                 if (turn != null) {
                     final var activeTurn = active;
-                    require(
-                            activeTurn != null && activeTurn.knowledge().id().equals(turn),
-                            "Foreground turn has ended");
+                    require(activeTurn != null && activeTurn.id().equals(turn), "Foreground turn has ended");
                 }
                 requireSource(source, id, selection);
                 access.checkActive();
             }
 
-            @Override
-            public CanonicalKnowledgeAccess.Access turn(final String session, final String turn) {
+            private ForegroundState forTurn(final String turn) {
                 checkActive();
-                return new ForegroundAccess(access.turn(session, turn), selection, valid, turn);
+                return new ForegroundState(access.turn(id, turn), selection, valid, turn);
             }
 
-            @Override
-            public CanonicalKnowledgeAccess.Access child(final String session, final String turn, final String policy) {
+            public ForegroundState turn(final String session, final String turn) {
+                final var retained = active;
+                require(
+                        id.equals(session) && retained != null && retained.id().equals(turn),
+                        "Foreground requires its active explicit turn");
+                final var state = forTurn(turn);
+                state.checkActive();
+                return state;
+            }
+
+            public ForegroundState knowledgeState() {
+                final var retained = active;
+                return retained == null ? this : turn(id, retained.id());
+            }
+
+            public BestieChildSessions.ChildState child(final String session, final String turn) {
                 checkActive();
                 return BestieChildSessions.child(access, session, turn, this::checkActive, routes, owner.serviceGate());
             }
 
-            @Override
-            public String memory(final boolean global, final Path workdir) {
-                checkActive();
-                return access.memory(global, workdir);
-            }
-
-            @Override
             public String write(final boolean global, final String fact, final Path workdir) {
                 checkActive();
                 // Runtime close may wait for this worker. Never wait for its lifecycle lock here.
                 require(lock.tryLock(), "Foreground session lifecycle is busy");
                 try {
                     require(
-                            active != null && active.knowledge().id().equals(access.turn()),
+                            active != null && active.id().equals(access.turn()),
                             "Canonical writes require the active explicit foreground turn");
                     return access.write(global, fact, workdir);
                 } finally {
                     lock.unlock();
                 }
-            }
-
-            @Override
-            public List<BestieSkillAccess.Skill> skills(final Path workdir) {
-                checkActive();
-                return access.skills(workdir);
-            }
-
-            @Override
-            public String skill(final String skill, final Path workdir) {
-                checkActive();
-                return access.skill(skill, workdir);
-            }
-
-            @Override
-            public String skillResource(final String id, final String resource, final Path workdir) {
-                checkActive();
-                return access.skillResource(id, resource, workdir);
             }
         }
 
@@ -782,6 +777,14 @@ public final class BestieForegroundSessions {
                     termination.allResourcesTerminated(id, owner.generation()),
                     "Foreground runtime resources remain unconfirmed");
             active = null;
+            unregister();
+        }
+
+        private void unregister() {
+            if (registration != null) {
+                registration.close();
+                registration = null;
+            }
         }
 
         @Override
@@ -837,23 +840,23 @@ public final class BestieForegroundSessions {
         }
     }
 
-    /** Immutable explicit authority. Pass knowledge() to TurnRunner.TurnRequest, with no queued prompt. */
+    /** Immutable explicit authority. Pass id() to TurnRunner.TurnRequest, with no queued prompt. */
     public static final class Turn {
         private List<Message> history;
         private final Session session;
         private final SessionRuntime runtime;
-        private final CanonicalKnowledgeAccess.Turn knowledge;
-        private final BestieKnowledgeAdapter.BoundAccess access;
+        private final String id;
+        private final BestieKnowledgeAdapter.Snapshot access;
         private final TurnToolResources resources = new TurnToolResources();
 
         private Turn(
                 final Session session,
                 final SessionRuntime runtime,
-                final CanonicalKnowledgeAccess.Turn knowledge,
-                final BestieKnowledgeAdapter.BoundAccess access) {
+                final String id,
+                final BestieKnowledgeAdapter.Snapshot access) {
             this.session = session;
             this.runtime = runtime;
-            this.knowledge = knowledge;
+            this.id = id;
             this.access = access;
         }
 
@@ -865,8 +868,12 @@ public final class BestieForegroundSessions {
             return runtime;
         }
 
-        public CanonicalKnowledgeAccess.Turn knowledge() {
-            return knowledge;
+        public String sessionId() {
+            return session.id();
+        }
+
+        public String id() {
+            return id;
         }
 
         public BestieKnowledgeService.Pin pin() {
@@ -877,7 +884,7 @@ public final class BestieForegroundSessions {
     /** Owner-created, non-forgeable auxiliary capability with its independent evidence descriptor. */
     public static final class SideQuestion {
         private final SessionRuntime runtime;
-        private final CanonicalKnowledgeAccess.Selection knowledge;
+        private final BestieChildSessions.ChildState knowledge;
         private final String id;
         private final List<Message> history;
         private final SubagentSessionHook.History evidence;
@@ -886,7 +893,7 @@ public final class BestieForegroundSessions {
 
         private SideQuestion(
                 final SessionRuntime runtime,
-                final CanonicalKnowledgeAccess.Selection knowledge,
+                final BestieChildSessions.ChildState knowledge,
                 final String id,
                 final List<Message> history,
                 final SubagentSessionHook.History evidence,
@@ -905,7 +912,7 @@ public final class BestieForegroundSessions {
             return runtime;
         }
 
-        public CanonicalKnowledgeAccess.Selection knowledge() {
+        public BestieChildSessions.ChildState knowledge() {
             return knowledge;
         }
 

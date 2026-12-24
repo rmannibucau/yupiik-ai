@@ -15,11 +15,11 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSchedule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.lang.reflect.ParameterizedType;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -46,7 +46,8 @@ class BestieSettingsValidationTest {
                         (bean.type() instanceof ParameterizedType type && type.getRawType() == JsonCodec.class)
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class
                                 || bean.type() == BestieConfiguration.class
                                 || bean instanceof ProvidedInstanceBean<?>;
             }

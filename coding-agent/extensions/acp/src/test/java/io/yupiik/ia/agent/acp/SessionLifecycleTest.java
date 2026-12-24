@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.MemoryExtractor;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -163,10 +164,10 @@ class SessionLifecycleTest {
                 }
             };
             final var shells = suppliedShells == null
-                    ? new ShellRegistry(new Emitter() {
+                    ? new ShellRegistry(new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {}
-                    })
+                    }))
                     : suppliedShells;
             final var factory = new SessionRuntimeFactory() {
                 @Override
@@ -552,10 +553,10 @@ class SessionLifecycleTest {
             final var entered = new CountDownLatch(1);
             final var release = new CountDownLatch(1);
             final var shells =
-                    new ShellRegistry(new Emitter() {
+                    new ShellRegistry(new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {}
-                    }) {
+                    })) {
                         @Override
                         public void register(final String id, final ShellEnv env) {
                             super.register(id, env);

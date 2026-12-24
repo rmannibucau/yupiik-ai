@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.core.llm;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.framework.handlebars.HandlebarsCompiler;
@@ -33,6 +32,7 @@ import io.yupiik.ia.agent.core.context.ContextMeasurement;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.security.VaultService;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer.SessionCapableClient;
@@ -120,7 +120,7 @@ public class ChatClient implements AutoCloseable {
     private final ReentrantLock taskTransportOwnership = new ReentrantLock();
     private volatile boolean taskTransportClosed;
     private final Set<SingleAttemptTaskTransport> taskAttempts = ConcurrentHashMap.newKeySet();
-    private Emitter observationEmitter;
+    private EventSender observationEmitter;
 
     /**
      * Creates an independently owned ordinary client with the application's injected collaborators.
@@ -250,7 +250,7 @@ public class ChatClient implements AutoCloseable {
             final CodexAuthTemplateHelper codexAuthTemplateHelper,
             final List<CustomDynamicHeaderTemplateHelper> customDynamicHeaderTemplateHelpers,
             final ProviderConcurrencyGates concurrencyGates,
-            final Emitter observationEmitter) {
+            final EventSender observationEmitter) {
         this.configuration = configuration;
         this.observationEmitter = observationEmitter;
         this.mapper = mapper;

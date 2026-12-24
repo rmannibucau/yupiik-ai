@@ -25,6 +25,7 @@ import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.UserPromptSubmitEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -220,7 +221,7 @@ class SessionTitleWiringTest {
                     return Message.assistant("done", null);
                 }
             };
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (rejectPrompt && event instanceof UserPromptSubmitEvent submit) {
@@ -230,7 +231,7 @@ class SessionTitleWiringTest {
                         events.add(agentEvent);
                     }
                 }
-            };
+            });
             final var usage = new UsageTracker(providers, null, null, Clock.systemUTC());
             executor = Executors.newSingleThreadExecutor();
             loop = new AgentLoop(

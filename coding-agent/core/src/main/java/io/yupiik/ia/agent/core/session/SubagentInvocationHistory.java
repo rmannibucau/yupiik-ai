@@ -9,12 +9,12 @@
  */
 package io.yupiik.ia.agent.core.session;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
+import io.yupiik.fusion.framework.build.api.order.Order;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.shell.SubagentLifecycle;
 import java.math.BigDecimal;
 import java.nio.file.Path;
@@ -22,34 +22,89 @@ import java.time.Clock;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
 
 /** Display-only history. Never writes protocol messages or creates ambient histories for isolated children. */
 @ApplicationScoped
 public class SubagentInvocationHistory {
     private static final String EVENT = "subagent-invocation-changed";
+    /** Lets the owning session serialize result visibility and marker persistence with its teardown. */
+    public static final class Publication {
+        private final String sessionId;
+        private final String turnId;
+        private Consumer<Runnable> owner = Runnable::run;
+
+        public Publication(final String sessionId, final String turnId) {
+            this.sessionId = sessionId;
+            this.turnId = turnId;
+        }
+
+        public String sessionId() {
+            return sessionId;
+        }
+
+        public String turnId() {
+            return turnId;
+        }
+
+        public void respond(final Consumer<Runnable> owner) {
+            this.owner = Objects.requireNonNull(owner);
+        }
+
+        public void publish(final Runnable publication) {
+            owner.accept(publication);
+        }
+    }
 
     /** Persistence authority travels explicitly from the executing turn, never in display JSON. */
-    public record Persistence(
-            AgentEvent.SubagentInvocationChanged event,
-            CanonicalKnowledgeAccess.Selection selection,
-            String childSession) {}
+    public static final class Persistence {
+        private final AgentEvent.SubagentInvocationChanged event;
+        private final String turnId;
+        private final String childSession;
+        private boolean handled;
+
+        public Persistence(
+                final AgentEvent.SubagentInvocationChanged event, final String turnId, final String childSession) {
+            this.event = event;
+            this.turnId = turnId;
+            this.childSession = childSession;
+        }
+
+        public AgentEvent.SubagentInvocationChanged event() {
+            return event;
+        }
+
+        public String turnId() {
+            return turnId;
+        }
+
+        public String childSession() {
+            return childSession;
+        }
+
+        public boolean handled() {
+            return handled;
+        }
+
+        public void handled(final boolean value) {
+            handled = value;
+        }
+    }
 
     public static void emit(
-            final Emitter emitter,
+            final EventSender emitter,
             final AgentEvent.SubagentInvocationChanged event,
-            final CanonicalKnowledgeAccess.Selection selection,
+            final String turnId,
             final String childSession) {
-        emitter.emit(new Persistence(event, selection, childSession));
+        final var persistence = new Persistence(event, turnId, childSession);
+        emitter.emit(persistence);
         emitter.emit(event);
     }
 
-    public void onPersistence(@OnEvent final Persistence persistence, final SessionStore store, final Clock clock) {
-        if (persistence.selection().access() instanceof SessionInvocationEvidence evidence) {
-            persistence.selection().checkActive();
-            evidence.appendInvocation(persistence.event(), persistence.childSession());
-        } else if (persistence.selection().canonicalRequired()) {
-            throw new IllegalStateException("Canonical invocation lacks explicit persistence authority");
-        } else {
+    public void onPersistence(
+            @OnEvent @Order(1000) final Persistence persistence, final SessionStore store, final Clock clock) {
+        if (!persistence.handled()) {
             onInvocation(persistence.event(), store, clock);
         }
     }

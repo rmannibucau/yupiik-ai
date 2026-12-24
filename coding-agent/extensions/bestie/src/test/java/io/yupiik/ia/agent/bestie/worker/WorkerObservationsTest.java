@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.YcaEvent;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
@@ -280,7 +281,7 @@ class WorkerObservationsTest {
     @Test
     void correlationObserverFailureDoesNotSuppressCoreFactOrEscapeDelivery() {
         final var delivered = new ArrayList<Object>();
-        final var emitter = new Emitter() {
+        final var emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof WorkerObservations.Received) {
@@ -288,7 +289,7 @@ class WorkerObservationsTest {
                 }
                 delivered.add(event);
             }
-        };
+        });
         final var fact = new SessionCreated(SESSION);
         assertDoesNotThrow(() ->
                 WorkerObservationReceiver.emit(emitter, new WorkerObservations.Received(CORRELATION, SESSION, fact)));

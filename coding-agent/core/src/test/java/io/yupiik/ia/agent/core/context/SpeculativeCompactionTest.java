@@ -24,6 +24,7 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.CompactionStartingEvent;
 import io.yupiik.ia.agent.core.llm.*;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
@@ -49,7 +50,10 @@ class SpeculativeCompactionTest {
     }
 
     private Fixture fixture(
-            final CodingAgentConfiguration cfg, final JsonMapper mapper, final ChatClient chat, final Emitter emitter) {
+            final CodingAgentConfiguration cfg,
+            final JsonMapper mapper,
+            final ChatClient chat,
+            final EventSender emitter) {
         final var pm = new ProviderManager(cfg, mapper);
         final var usage = new UsageTracker(pm, chat, null, Clock.systemUTC());
         final var coordinator = new CompactionCoordinator(
@@ -223,12 +227,12 @@ class SpeculativeCompactionTest {
             final var release = new CountDownLatch(1);
             final var calls = new AtomicInteger();
             final var events = new CopyOnWriteArrayList<Object>();
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     events.add(event);
                 }
-            };
+            });
             final var client = new ChatClient() {
                 @Override
                 public ChatResult chat(
@@ -269,14 +273,14 @@ class SpeculativeCompactionTest {
             final var gates = new AtomicInteger();
             final var vetoAt = new AtomicInteger(1);
             final var calls = new AtomicInteger();
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (event instanceof CompactionStartingEvent hook && gates.incrementAndGet() == vetoAt.get()) {
                         hook.result().forbid("no");
                     }
                 }
-            };
+            });
             try (final var f = fixture(configuration, mapper, chat(calls), emitter)) {
                 assertFalse(f.manager.maybeLaunchSpeculation(history(), 0, () -> false, null));
                 assertEquals(0, calls.get());

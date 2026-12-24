@@ -9,9 +9,9 @@ package io.yupiik.ia.agent.bestie.cli;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
+import io.yupiik.ia.agent.bestie.runtime.BestieChildSessions;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundResources;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundSessions;
-import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
@@ -34,7 +34,7 @@ public final class BestieForegroundFrontend {
     private final SessionStore store;
     private final BestieForegroundResources resources;
     private final BtwAnswerer answerer;
-    private final SubagentSessionHook children;
+    private final BestieChildSessions children;
     private final JsonMapper mapper;
 
     public BestieForegroundFrontend(
@@ -43,7 +43,7 @@ public final class BestieForegroundFrontend {
             final SessionStore store,
             final BestieForegroundResources resources,
             final BtwAnswerer answerer,
-            final SubagentSessionHook children) {
+            final BestieChildSessions children) {
         this(sessions, turns, store, resources, answerer, children, null);
     }
 
@@ -53,7 +53,7 @@ public final class BestieForegroundFrontend {
             final SessionStore store,
             final BestieForegroundResources resources,
             final BtwAnswerer answerer,
-            final SubagentSessionHook children,
+            final BestieChildSessions children,
             final JsonMapper mapper) {
         this.sessions = Objects.requireNonNull(sessions);
         this.turns = Objects.requireNonNull(turns);
@@ -154,7 +154,7 @@ public final class BestieForegroundFrontend {
                                     () -> history,
                                     () -> closed || cancelled.getAsBoolean(),
                                     null,
-                                    turn.knowledge()))
+                                    turn.id()))
                             .whenComplete((sent, failure) -> complete(turn, sent, failure, result, history.size()));
                     return result.minimalCompletionStage();
                 } catch (final RuntimeException | Error failure) {

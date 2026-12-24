@@ -21,6 +21,7 @@ import io.yupiik.ia.agent.core.agent.TodoPromptResolver;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SecretRedactionMode;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -155,10 +156,10 @@ class SubagentSecretLifecycleTest {
             }
         };
         final var providers = new ProviderManager(configuration, mapper);
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         final var registry = new SubagentRegistry(configuration, providers);
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var runner = new SubagentRunner(

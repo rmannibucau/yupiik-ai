@@ -33,6 +33,7 @@ import io.yupiik.ia.agent.core.context.CompactionResult;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.CompactionStartingEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -90,7 +91,7 @@ class AgentCompactionLifecycleTest {
                         final var cancelled = new AtomicBoolean();
                         final var needed = new AtomicBoolean(true);
                         final var config = withWorkingDir(baseline, workdir.toString());
-                        final var emitter = new Emitter() {
+                        final var emitter = new EventSender(new Emitter() {
                             @Override
                             public <T> void emit(final T event) {
                                 events.add(event);
@@ -98,7 +99,7 @@ class AgentCompactionLifecycleTest {
                                     hook.result().forbid("test veto");
                                 }
                             }
-                        };
+                        });
                         final var client = new ChatClient() {
                             @Override
                             public ChatResult chat(

@@ -19,7 +19,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
@@ -51,10 +51,10 @@ class TaskToolEvidenceTest {
 
     @Test
     void unconfinedAndSubclassBashKeepDebtDespiteSuccessfulOutput() throws Exception {
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         for (final var bash : List.of(new BashTool(emitter, null), new BashTool(emitter, null) {
             @Override
             public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
@@ -428,7 +428,7 @@ class TaskToolEvidenceTest {
                 null,
                 null,
                 null,
-                CanonicalKnowledgeAccess.Selection.legacy(),
+                null,
                 null,
                 null,
                 evidence);
@@ -438,12 +438,12 @@ class TaskToolEvidenceTest {
             final CodingAgentConfiguration configuration, final Consumer<Object> observer) {
         return new ToolExecutionService(
                 configuration,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         observer.accept(event);
                     }
-                },
+                }),
                 List.of());
     }
 

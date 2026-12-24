@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.knowledge;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
@@ -13,7 +14,6 @@ import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.runtime.BestieOwnedSessionPurge;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
@@ -46,9 +46,8 @@ class BestieKnowledgeLineageTest {
                     Set.of(original.itemId()),
                     24000,
                     support.clock().instant());
-            final var runtime = support.mapper().fromString(CodingAgentConfiguration.class, "{}");
-            try (final var adapter = new BestieKnowledgeAdapter(
-                    runtime, knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.REVIEW)) {
+            try (final var adapter =
+                    testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.REVIEW)) {
                 final var bound =
                         adapter.bind(pin, directory.toAbsolutePath().normalize(), "session", "turn", policy, null);
                 final var inferredText = "Prefer separate deterministic regression cases.";

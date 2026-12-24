@@ -31,6 +31,7 @@ import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -564,7 +565,7 @@ class SubagentIntegrationTest {
                 cfg,
                 null,
                 null,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         synchronized (events) {
@@ -573,7 +574,7 @@ class SubagentIntegrationTest {
                             }
                         }
                     }
-                },
+                }),
                 mapper,
                 new StructuralCodeGraph() {
                     @Override

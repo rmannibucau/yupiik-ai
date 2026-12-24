@@ -14,11 +14,11 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.lang.reflect.ParameterizedType;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -46,7 +46,8 @@ public final class UiTestSupport implements AutoCloseable {
                                                     && parameterized.getRawType() == JsonCodec.class
                                             || bean.type() == JsonMapper.class
                                             || bean.type() == Configuration.class
-                                            || bean.type() == Emitter.class
+                                            || bean.type() == RuntimeContainer.class
+                                            || bean.type() == EventSender.class
                                             || bean instanceof ProvidedInstanceBean<?>;
                         }
 

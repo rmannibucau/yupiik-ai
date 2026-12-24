@@ -22,8 +22,8 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
@@ -63,10 +63,10 @@ class SessionRuntimeFactoryForegroundControlTest {
     private Path scratchRoot;
 
     private final ChatClient client = new ChatClient() {};
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {}
-    };
+    });
 
     @Test
     void existingEntryPointsRejectArbitraryControls(final JsonMapper mapper) throws Exception {
@@ -75,12 +75,10 @@ class SessionRuntimeFactoryForegroundControlTest {
             final var policy = policy(AgentMode.BUILD, Set.of("confirmed_task"), List.of(), false);
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> factory.createForegroundLocal(
-                            "session", client, selection(), "", tools, policy, () -> {}, null));
+                    () -> factory.createForegroundLocal("session", client, "", tools, policy, () -> {}, null));
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> factory.createForegroundDelegating(
-                            "session", client, selection(), "", tools, policy, () -> {}, null));
+                    () -> factory.createForegroundDelegating("session", client, "", tools, policy, () -> {}, null));
         });
     }
 
@@ -195,7 +193,6 @@ class SessionRuntimeFactoryForegroundControlTest {
                 final var runtime = factory.createForegroundManaged(
                         "session",
                         client,
-                        selection(),
                         "persona",
                         tools,
                         controls,
@@ -219,14 +216,7 @@ class SessionRuntimeFactoryForegroundControlTest {
                 }
             }
             final var runtime = factory.createForegroundLocal(
-                    "next",
-                    client,
-                    selection(),
-                    "",
-                    List.of(),
-                    policy(AgentMode.BUILD, Set.of(), List.of(), false),
-                    () -> {},
-                    null);
+                    "next", client, "", List.of(), policy(AgentMode.BUILD, Set.of(), List.of(), false), () -> {}, null);
             try {
                 assertEquals(Set.of(), runtime.loop().availableToolNames(), "No ambient controller registration");
             } finally {
@@ -242,7 +232,7 @@ class SessionRuntimeFactoryForegroundControlTest {
             final TaskSandboxPolicy policy,
             final boolean delegating) {
         return factory.createForegroundManaged(
-                "session", client, selection(), "", tools, controls, policy, () -> {}, null, delegating);
+                "session", client, "", tools, controls, policy, () -> {}, null, delegating);
     }
 
     private TaskSandboxPolicy policy(
@@ -294,28 +284,6 @@ class SessionRuntimeFactoryForegroundControlTest {
                     null);
             scenario.run(factory, configuration);
         }
-    }
-
-    private static CanonicalKnowledgeAccess.Selection selection() {
-        return CanonicalKnowledgeAccess.Selection.canonicalRequired(new CanonicalKnowledgeAccess.Access() {
-            @Override
-            public boolean requiresExplicitTurn() {
-                return true;
-            }
-
-            @Override
-            public void checkActive() {}
-
-            @Override
-            public String memory(final boolean global, final Path workdir) {
-                return "";
-            }
-
-            @Override
-            public String write(final boolean global, final String fact, final Path workdir) {
-                return "denied";
-            }
-        });
     }
 
     private record Control(String name) implements EmbeddedTool {

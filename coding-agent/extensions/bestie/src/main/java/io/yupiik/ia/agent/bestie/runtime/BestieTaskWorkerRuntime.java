@@ -14,7 +14,6 @@ import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerRuntime;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
-import io.yupiik.ia.agent.core.session.SessionEvidence;
 import java.util.Map;
 import java.util.Objects;
 
@@ -40,18 +39,13 @@ public final class BestieTaskWorkerRuntime implements WorkerRuntime {
                 control.onCancellation(scope::cancel);
                 requireActive(control);
                 final var runtime = scope.runtime();
-                final var authority = runtime.knowledgeSelection();
-                if (!authority.canonicalRequired() || !(authority.access() instanceof SessionEvidence)) {
-                    throw new IllegalStateException("Task runtime lacks evidence authority");
-                }
-                final var turn = authority.turn(scope.sessionId(), "invocation");
                 final var answer = runtime.loop()
                         .runTask(
                                 scope.prompt(previous),
                                 spec.task().agent(),
                                 scope.sessionId(),
                                 control::cancelled,
-                                turn);
+                                "invocation");
                 // Revocation and scope cleanup can both prevent the completion from reaching the owner.
                 control.observeTurn(answer);
                 requireActive(control);

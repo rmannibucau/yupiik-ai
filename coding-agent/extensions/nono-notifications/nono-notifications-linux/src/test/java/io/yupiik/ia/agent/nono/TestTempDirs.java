@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Creates and deletes the temporary directories of the nono tests.
@@ -43,7 +45,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * and removed as soon as the last directory is cleaned, so a green run leaves no registered hook.
  */
 public final class TestTempDirs {
-    private static final System.Logger LOGGER = System.getLogger(TestTempDirs.class.getName());
+    private static final Logger LOGGER = Logger.getLogger(TestTempDirs.class.getName());
     private static final FileAttribute<Set<PosixFilePermission>> PRIVATE =
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
     private static final ReentrantLock LOCK = new ReentrantLock();
@@ -118,13 +120,11 @@ public final class TestTempDirs {
             locked = LOCK.tryLock(30, TimeUnit.SECONDS);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            LOGGER.log(System.Logger.Level.WARNING, "Interrupted while waiting to delete the temporary directories");
+            LOGGER.warning("Interrupted while waiting to delete the temporary directories");
             return;
         }
         if (!locked) {
-            LOGGER.log(
-                    System.Logger.Level.WARNING,
-                    "Can't delete the pending temporary directories, cleanup lock still held");
+            LOGGER.warning("Can't delete the pending temporary directories, cleanup lock still held");
             return;
         }
         try {
@@ -133,8 +133,7 @@ public final class TestTempDirs {
                     deleteTree(directory);
                     PENDING.remove(directory);
                 } catch (final Throwable e) { // one failure must not skip the remaining directories
-                    LOGGER.log(
-                            System.Logger.Level.WARNING, "Can't delete the temporary directory '" + directory + "'", e);
+                    LOGGER.log(Level.WARNING, "Can't delete the temporary directory '" + directory + "'", e);
                 }
             }
             // running from the hook: it cannot be removed from the JVM anymore

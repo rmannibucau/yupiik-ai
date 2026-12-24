@@ -27,6 +27,7 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.ToolUsePreEvent;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Tool;
@@ -187,7 +188,7 @@ class CallerToolProjectionTest {
                 children.retain(child.id(), 1, resumes::incrementAndGet, () -> {});
                 children.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted(null, "cap"));
                 final var base = ToolRegistry.isolated(List.of(new CheckSubagentsTool(children, mapper)));
-                final var emitter = new Emitter() {
+                final var emitter = new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof final ToolUsePreEvent gate) {
@@ -195,7 +196,7 @@ class CallerToolProjectionTest {
                             gate.result().forbid("resume denied");
                         }
                     }
-                };
+                });
                 final var execution = new ToolExecutionService(configuration, emitter, List.of());
                 final var loop = loop(configuration, mapper, providers, base, execution, emitter);
                 try {
@@ -227,7 +228,7 @@ class CallerToolProjectionTest {
             final ProviderManager providers,
             final ToolRegistry registry,
             final ToolExecutionService execution,
-            final Emitter emitter) {
+            final EventSender emitter) {
         return new AgentLoop(
                 new SubagentDeliveryBus(),
                 null,
@@ -257,11 +258,11 @@ class CallerToolProjectionTest {
                 new DisabledSandbox(root));
     }
 
-    private static Emitter noopEmitter() {
-        return new Emitter() {
+    private static EventSender noopEmitter() {
+        return new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
     }
 
     private static EmbeddedTool sessionTool() {

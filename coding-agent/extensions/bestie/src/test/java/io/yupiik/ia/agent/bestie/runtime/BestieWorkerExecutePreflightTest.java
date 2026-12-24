@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -15,7 +16,6 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
@@ -33,6 +33,7 @@ import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
@@ -190,7 +191,8 @@ class BestieWorkerExecutePreflightTest {
                                             .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                     || bean.type() == JsonMapper.class
                                     || bean.type() == Configuration.class
-                                    || bean.type() == Emitter.class;
+                                    || bean.type() == RuntimeContainer.class
+                                    || bean.type() == EventSender.class;
                         }
 
                         @Override
@@ -224,8 +226,7 @@ class BestieWorkerExecutePreflightTest {
             final var knowledge = new BestieKnowledgeService(records);
             knowledgePin =
                     knowledge.pin("knowledge", "worker", "project", "", destination, Set.of(), 24000, Instant.now());
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.REVIEW);
+            adapter = testAdapter(knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.REVIEW);
             store = new FileSessionStore(configuration, mapper, Clock.systemUTC());
             final var taskSessions = new BestieTaskSessions(
                     records,
@@ -238,7 +239,8 @@ class BestieWorkerExecutePreflightTest {
                     (run, route) -> null,
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             workers = new BestieWorkerComposition(
                     new SessionRuntimeFactory() {},
                     client,

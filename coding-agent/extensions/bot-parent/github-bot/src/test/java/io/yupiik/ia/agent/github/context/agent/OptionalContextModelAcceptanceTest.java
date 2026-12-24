@@ -24,13 +24,13 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -161,7 +161,7 @@ class OptionalContextModelAcceptanceTest {
                             return JsonCodec.class.isAssignableFrom(type)
                                     || JsonMapper.class.isAssignableFrom(type)
                                     || Configuration.class.isAssignableFrom(type)
-                                    || Emitter.class.isAssignableFrom(type)
+                                    || EventSender.class.isAssignableFrom(type)
                                     || RuntimeContainer.class.isAssignableFrom(type);
                         };
                     }

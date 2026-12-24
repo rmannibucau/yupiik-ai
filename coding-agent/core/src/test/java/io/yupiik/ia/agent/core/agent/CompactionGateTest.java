@@ -32,6 +32,7 @@ import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.context.CompactionResult;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -465,14 +466,14 @@ class CompactionGateTest {
             final ExecutorService executor,
             final PrecisionDurationMarkerProvider precision) {
         final var resolvedPrecision = precision == null ? new PrecisionDurationMarkerProvider() : precision;
-        final var emitter = new Emitter() {
+        final var emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof AgentEvent agentEvent) {
                     events.add(agentEvent);
                 }
             }
-        };
+        });
         final var providers = new ProviderManager(config, mapper);
         final var loop = new AgentLoop(
                 new SubagentDeliveryBus(),

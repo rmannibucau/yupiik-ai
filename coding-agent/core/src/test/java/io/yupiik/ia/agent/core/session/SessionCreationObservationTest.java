@@ -24,6 +24,7 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -44,7 +45,7 @@ class SessionCreationObservationTest {
             @Fusion final CodingAgentConfiguration configuration, final JsonMapper mapper) {
         final var events = new ArrayList<Object>();
         final var store = new FileSessionStore(configuration, mapper, Clock.systemUTC());
-        store.onStart(null, events::add);
+        store.onStart(null, new EventSender(events::add));
         final var ordinary = store.create();
         final var owned = store.createOwned();
         assertNotEquals(ordinary, owned);

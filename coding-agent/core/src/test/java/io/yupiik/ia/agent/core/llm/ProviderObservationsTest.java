@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.llm.client.LlmRequestObserver;
 import io.yupiik.llm.client.PauseEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.End;
@@ -48,7 +49,7 @@ class ProviderObservationsTest {
         assertSame(
                 expected,
                 ProviderObservations.call(
-                        events::add,
+                        new EventSender(events::add),
                         REQUEST,
                         "provider",
                         ProviderRequestObservation.Kind.MAIN,
@@ -78,7 +79,7 @@ class ProviderObservationsTest {
     @Test
     void auxiliaryFragmentedUsageIsReplacedNotSummedAndCorrelatedToChildTurn() {
         final var events = new ArrayList<Object>();
-        TurnObservation.run(events::add, "session", "child", false, turnOwner -> {
+        TurnObservation.run(new EventSender(events::add), "session", "child", false, turnOwner -> {
             try {
                 ProviderObservations.call(
                         null,
@@ -118,7 +119,7 @@ class ProviderObservationsTest {
                 assertThrows(
                         IOException.class,
                         () -> ProviderObservations.call(
-                                events::add,
+                                new EventSender(events::add),
                                 REQUEST,
                                 "provider",
                                 ProviderRequestObservation.Kind.AUXILIARY,
@@ -132,7 +133,7 @@ class ProviderObservationsTest {
         assertThrows(
                 IOException.class,
                 () -> ProviderObservations.call(
-                        events::add,
+                        new EventSender(events::add),
                         REQUEST,
                         "provider",
                         ProviderRequestObservation.Kind.AUXILIARY,
@@ -152,12 +153,12 @@ class ProviderObservationsTest {
         assertSame(
                 response,
                 ProviderObservations.call(
-                        new Emitter() {
+                        new EventSender(new Emitter() {
                             @Override
                             public <T> void emit(final T event) {
                                 throw new IllegalStateException();
                             }
-                        },
+                        }),
                         REQUEST,
                         "provider",
                         ProviderRequestObservation.Kind.AUXILIARY,
@@ -169,12 +170,13 @@ class ProviderObservationsTest {
     void nestedChildHasIndependentRequestAndUsageOwnership() throws Exception {
         final var events = new ArrayList<Object>();
         final var response = new ChatResult(Message.assistant("reply", null), new Usage(3, 2, 5));
+        final var sender = new EventSender(events::add);
         ProviderObservations.call(
-                events::add, REQUEST, "provider", ProviderRequestObservation.Kind.MAIN, () -> false, observation -> {
-                    TurnObservation.run(events::add, "session", "child", false, turnOwner -> {
+                sender, REQUEST, "provider", ProviderRequestObservation.Kind.MAIN, () -> false, observation -> {
+                    TurnObservation.run(sender, "session", "child", false, turnOwner -> {
                         try {
                             ProviderObservations.call(
-                                    events::add,
+                                    sender,
                                     REQUEST.withContext(
                                             new ChatCompletionRequest.Context(turnOwner.correlation(), null)),
                                     "provider",
@@ -205,7 +207,7 @@ class ProviderObservationsTest {
     void executorStreamCallbacksRetainUsageFirstOutputAndMeasuredWaits() throws Exception {
         final var events = new ArrayList<Object>();
         ProviderObservations.call(
-                events::add,
+                new EventSender(events::add),
                 REQUEST,
                 "provider",
                 ProviderRequestObservation.Kind.AUXILIARY,

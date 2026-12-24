@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.cli.CliAwaiter;
@@ -67,11 +68,13 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.agent.SubagentRunner;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
+import io.yupiik.ia.agent.core.agent.SubagentSessionOpeningEvent;
 import io.yupiik.ia.agent.core.agent.TodoPromptResolver;
 import io.yupiik.ia.agent.core.cli.prompt.Prompt;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -82,16 +85,20 @@ import io.yupiik.ia.agent.core.llm.ProviderConcurrencyGates;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.ToolExecutionPrepare;
+import io.yupiik.ia.agent.core.session.BeforeTurnEvent;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
+import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
+import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
+import io.yupiik.ia.agent.core.session.TurnEvidenceEvent;
+import io.yupiik.ia.agent.core.shell.RuntimeAdmissionEvent;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.ShellFrontend;
@@ -186,11 +193,14 @@ class BestieForegroundSessionsTest {
     private RuntimeContainer container;
     private Instance<JsonMapper> mapperHandle;
     private JsonMapper mapper;
+    private BestieJournal foregroundJournal;
+    private EventSender foregroundEvents;
     private KnowledgeRecords records;
     private BestieKnowledgeService knowledge;
     private LearningSources sources;
     private BestieKnowledgeAdapter adapter;
     private FileSessionStore store;
+    private final BestieExecutions executions = new BestieExecutions();
     private BestieForegroundSessions bridge;
     private BestieForegroundOwnership ownership;
     private ChatClient client;
@@ -220,7 +230,8 @@ class BestieForegroundSessionsTest {
                                 bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class
                                         || bean instanceof ProvidedInstanceBean<?>;
                     }
 
@@ -265,13 +276,12 @@ class BestieForegroundSessionsTest {
                 true,
                 true,
                 Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
-        final var journal = new BestieJournal(temporary.resolve("state/journal"));
-        records = new KnowledgeRecords(journal, mapper);
+        foregroundJournal = new BestieJournal(temporary.resolve("state/journal"));
+        records = new KnowledgeRecords(foregroundJournal, mapper);
         knowledge = new BestieKnowledgeService(records);
         sources = new LearningSources(records, mapper);
-        ownership = new BestieForegroundOwnership(temporary, journal, mapper);
-        adapter = new BestieKnowledgeAdapter(
-                configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+        ownership = new BestieForegroundOwnership(temporary, foregroundJournal, mapper);
+        adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
         store = new FileSessionStore(configuration, mapper, clock) {
             @Override
             public void append(final String id, final SessionEntry entry) {
@@ -325,14 +335,14 @@ class BestieForegroundSessionsTest {
                         ToolRegistry.isolated(List.of()),
                         new ToolExecutionService(
                                 configuration,
-                                new Emitter() {
+                                new EventSender(new Emitter() {
                                     @Override
                                     public <T> void emit(final T event) {
                                         if (event instanceof ToolExecutionPrepare) {
                                             toolPreparation.run();
                                         }
                                     }
-                                },
+                                }),
                                 List.of()),
                         configuration,
                         null,
@@ -345,10 +355,7 @@ class BestieForegroundSessionsTest {
                         null,
                         null,
                         mapper,
-                        new Emitter() {
-                            @Override
-                            public <T> void emit(final T event) {}
-                        },
+                        executionEvents(),
                         clock,
                         new PrecisionDurationMarkerProvider(),
                         new BackoffSleeper(),
@@ -360,29 +367,26 @@ class BestieForegroundSessionsTest {
                         null) {
                     @Override
                     public SessionRuntime create(
-                            final String key,
-                            final String id,
-                            final Path workdir,
-                            final Boolean sandbox,
-                            final CanonicalKnowledgeAccess.Selection selection) {
+                            final String key, final String id, final Path workdir, final Boolean sandbox) {
                         constructions.incrementAndGet();
-                        selection.checkActive();
+                        executions.foreground(id).checkActive();
                         final var pinId = (String) records.latest("foreground-runtime", id, Map.class)
                                 .orElseThrow()
                                 .get("pin");
                         assertEquals(pinId, knowledge.loadPin(pinId).id());
-                        assertThrows(IllegalArgumentException.class, () -> selection.turn("other-session", "turn"));
+                        assertThrows(
+                                IllegalArgumentException.class,
+                                () -> executions.foreground(id).turn("other-session", "turn"));
                         if (constructionFails) {
                             throw new IllegalStateException("construction failed");
                         }
-                        return super.create(key, id, ToolRegistry.isolated(testTools), workdir, sandbox, selection);
+                        return super.create(key, id, ToolRegistry.isolated(testTools), workdir, sandbox);
                     }
 
                     @Override
                     public SessionRuntime createForegroundLocal(
                             final String id,
                             final ChatClient client,
-                            final CanonicalKnowledgeAccess.Selection selection,
                             final String persona,
                             final List<EmbeddedTool> tools,
                             final TaskSandboxPolicy policy,
@@ -390,22 +394,17 @@ class BestieForegroundSessionsTest {
                             final TaskToolEvidence evidence) {
                         foregroundConstruction.accept(policy);
                         localEvidence = evidence;
-                        return super.createForegroundLocal(
-                                id, client, selection, persona, tools, policy, authorizeTool, evidence);
+                        return super.createForegroundLocal(id, client, persona, tools, policy, authorizeTool, evidence);
                     }
 
                     @Override
                     public SessionRuntime createForegroundConversation(
-                            final String id,
-                            final Path workdir,
-                            final ChatClient client,
-                            final CanonicalKnowledgeAccess.Selection selection,
-                            final String persona) {
+                            final String id, final Path workdir, final ChatClient client, final String persona) {
                         constructions.incrementAndGet();
                         assertNotNull(records.latest("foreground-runtime", id, Map.class)
                                 .orElseThrow()
                                 .get("pin"));
-                        return super.createForegroundConversation(id, workdir, client, selection, persona);
+                        return super.createForegroundConversation(id, workdir, client, persona);
                     }
                 };
         gates = new ProviderConcurrencyGates(configuration);
@@ -440,11 +439,12 @@ class BestieForegroundSessionsTest {
                 adapter,
                 ownership,
                 (id, generation, selected, knowledge) ->
-                        factory.create(id, id, selected.workdir(), selected.sandboxOverride(), knowledge),
+                        factory.create(id, id, selected.workdir(), selected.sandboxOverride()),
                 store,
                 (session, generation) -> terminated.get(),
                 clock,
-                routes);
+                routes,
+                executions);
     }
 
     @AfterEach
@@ -476,7 +476,17 @@ class BestieForegroundSessionsTest {
         assertEquals(before, records.revision());
         assertEquals(0, models.get());
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         final var entered = new CompletableFuture<Void>();
         final var release = new CompletableFuture<Void>();
         expectedCalls = 1;
@@ -526,7 +536,17 @@ class BestieForegroundSessionsTest {
         final var projectConfiguration = temporary.resolve(".yca/configuration.json");
         assertFalse(Files.exists(projectConfiguration.getParent()));
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         final var digests = new AtomicInteger();
         scriptedProvider = request -> {
             assertEquals(settings, request.settings());
@@ -556,7 +576,7 @@ class BestieForegroundSessionsTest {
                                 () -> false,
                                 null,
                                 null,
-                                turn.knowledge());
+                                turn.id());
                 session.finishTurn(turn);
                 expectedCalls = models.get();
             }
@@ -580,7 +600,7 @@ class BestieForegroundSessionsTest {
                                 () -> false,
                                 null,
                                 null,
-                                turn.knowledge());
+                                turn.id());
                 session.finishTurn(turn);
                 expectedCalls = models.get();
             }
@@ -646,28 +666,36 @@ class BestieForegroundSessionsTest {
     void childEvidenceWaitsForContestedForegroundAppend(final String scenario) throws Exception {
         remember("Inherited child context.");
         final var children = new BestieChildSessions(
-                records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile(), executions);
         final var histories = new ArrayList<SubagentSessionHook.History>();
         try (final var session = bridge.openNew(setup(true), selection(), null)) {
             final var turn = session.beginTurn();
             BestieOwnedSessionPurge.forFileStore(
-                            records, ((ServiceAdmissionGate.Bound) access(turn)).serviceGate(), store)
+                            records, foregroundEvidence(turn).serviceGate(), store)
                     .createdForeground(session.id(), turn.generation());
-            var authority = CanonicalKnowledgeAccess.Selection.canonicalRequired(access(turn));
+            BestieChildSessions.ChildState authority = null;
             var parent = session.id();
             final var depth = scenario.startsWith("nested-") ? 3 : 1;
             SubagentSessionHook.Origin origin = null;
             for (var i = 0; i < depth; i++) {
                 final var runtime = "contested-child-" + i;
-                authority = authority.child(runtime, "child-turn-" + i, null);
+                authority = authority == null
+                        ? foregroundEvidence(turn).child(runtime, "child-turn-" + i)
+                        : authority.child(runtime, "child-turn-" + i);
                 origin = new SubagentSessionHook.Origin(
-                        parent, runtime, "child-turn-" + i, temporary, settings, authority);
+                        parent,
+                        runtime,
+                        "child-turn-" + i,
+                        temporary,
+                        settings,
+                        i == 0 ? turn.id() : "child-turn-" + (i - 1));
                 if (i < depth - 1 || !scenario.endsWith("open")) {
-                    histories.add(children.open(origin));
+                    histories.add(children.open(origin, authority));
                 }
                 parent = runtime;
             }
             final var retainedOrigin = origin;
+            final var retainedAuthority = authority;
             final var target = histories.isEmpty() ? null : histories.getLast();
             final var entered = new CompletableFuture<Void>();
             final var release = new CompletableFuture<Void>();
@@ -682,7 +710,7 @@ class BestieForegroundSessionsTest {
             final var child = Thread.ofVirtual().unstarted(() -> {
                 try {
                     if (scenario.endsWith("open")) {
-                        histories.add(children.open(retainedOrigin));
+                        histories.add(children.open(retainedOrigin, retainedAuthority));
                     } else if (scenario.endsWith("append")) {
                         target.append(text("Child advice."));
                     } else {
@@ -702,11 +730,14 @@ class BestieForegroundSessionsTest {
                 // Observe an actually parked contender, not a scheduling delay or a negative timeout.
                 // The deadline is only a deadlock guard; it is never evidence of exclusion.
                 final var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-                while (!finished.isDone() && child.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+                while (!finished.isDone()
+                        && child.getState() != Thread.State.TIMED_WAITING
+                        && System.nanoTime() < deadline) {
                     Thread.onSpinWait();
                 }
                 assertFalse(finished.isDone(), "Child evidence escaped the parent's admission exclusion: " + scenario);
-                assertEquals(Thread.State.WAITING, child.getState(), "Child must reach admission contention");
+                assertEquals(
+                        Thread.State.TIMED_WAITING, child.getState(), "Child must reach bounded admission contention");
                 assertEquals(
                         revision,
                         records.revision(),
@@ -767,7 +798,7 @@ class BestieForegroundSessionsTest {
             assertEquals(memory, turn.pin().documents().getFirst().id());
             gateProbes
                     .submit(() -> {
-                        turn.knowledge().check(turn.runtime().knowledgeSelection(), session.id());
+                        foregroundEvidence(turn).checkActive();
                         assertTrue(access.memory(false, temporary).contains("Use focused tests."));
                         session.appendEvidence(
                                 turn, SessionEntry.of(clock.millis(), "assistant", "Checked the tests.", null, null));
@@ -777,7 +808,7 @@ class BestieForegroundSessionsTest {
             final var boundary = sources.get(session.sourceId()).boundaries().get(digest);
             assertEquals(List.of(memory + "@" + turn.pin().catalogRevision()), boundary.catalogVersions());
             assertEquals(session.id(), boundary.session());
-            assertEquals(turn.knowledge().id(), boundary.turn());
+            assertEquals(turn.id(), boundary.turn());
             assertFalse(boundary.independentWitness());
             final var read =
                     sources.currentSnapshot(session.sourceId(), Instant.now().plusSeconds(2), Duration.ZERO);
@@ -883,7 +914,7 @@ class BestieForegroundSessionsTest {
             final var second = session.beginTurn();
             assertSame(first.runtime(), second.runtime());
             assertSame(original, second.pin());
-            assertNotEquals(first.knowledge().id(), second.knowledge().id());
+            assertNotEquals(first.id(), second.id());
             assertEquals(
                     "rejected: inferred learning is off", access(second).write(false, "First instruction.", temporary));
             assertEquals(0, second.pin().documents().size());
@@ -892,14 +923,14 @@ class BestieForegroundSessionsTest {
                     selection(), new BestieKnowledgeService.HumanInstruction("human", "New instruction.", "project"));
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> first.runtime().knowledgeSelection().checkActive());
+                    () -> foregroundEvidence(first).checkActive());
             final var third = session.beginTurn();
             assertNotSame(first.runtime(), third.runtime());
             assertNotEquals(original.id(), third.pin().id());
             assertTrue(access(third).memory(false, temporary).contains("First instruction."));
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> first.knowledge().check(third.runtime().knowledgeSelection(), session.id()));
+                    () -> executions.foreground(session.id()).turn(session.id(), first.id()));
             assertEquals("saved", access(third).write(false, "New instruction.", temporary));
             session.finishTurn(third);
             final var id = session.id();
@@ -926,8 +957,10 @@ class BestieForegroundSessionsTest {
             assertThrows(IllegalArgumentException.class, () -> second.appendEvidence(a, text("forged")));
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> a.knowledge().check(b.runtime().knowledgeSelection(), second.id()));
-            assertThrows(IllegalArgumentException.class, () -> access(a).turn(second.id(), "forged"));
+                    () -> executions.foreground(first.id()).turn(first.id(), b.id()));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> executions.foreground(first.id()).turn(second.id(), "forged"));
             first.finishTurn(a);
             second.finishTurn(b);
             assertThrows(IllegalStateException.class, () -> bridge.resume(first.id(), selection()));
@@ -959,7 +992,7 @@ class BestieForegroundSessionsTest {
             knowledge.forget(KnowledgeRecords.transaction(), records.revision(), document);
             assertThrows(
                     BestieJournal.JournalException.class,
-                    () -> turn.knowledge().check(turn.runtime().knowledgeSelection(), session.id()));
+                    () -> foregroundEvidence(turn).checkActive());
             assertThrows(
                     BestieJournal.JournalException.class, () -> session.appendEvidence(turn, text("must not append")));
             assertTrue(store.load(session.id()).isEmpty());
@@ -971,7 +1004,7 @@ class BestieForegroundSessionsTest {
                     KnowledgeRecords.transaction(), records.revision(), session.sourceId(), false, "2", policy);
             assertThrows(
                     IllegalArgumentException.class,
-                    () -> fresh.knowledge().check(fresh.runtime().knowledgeSelection(), session.id()));
+                    () -> foregroundEvidence(fresh).checkActive());
             assertThrows(IllegalArgumentException.class, () -> session.appendEvidence(fresh, text("revoked")));
             session.finishTurn(fresh);
             assertThrows(IllegalArgumentException.class, session::beginTurn);
@@ -984,6 +1017,7 @@ class BestieForegroundSessionsTest {
     @Test
     void failedAppendIsConservativelyLabelledAndUnconfirmedTerminationBlocksResume() {
         final var session = bridge.openNew(setup(true), selection(), null);
+        final var previous = executions.foreground(session.id());
         final var turn = session.beginTurn();
         appendFails = true;
         assertThrows(IllegalStateException.class, () -> session.appendEvidence(turn, text("failed append")));
@@ -994,12 +1028,17 @@ class BestieForegroundSessionsTest {
         terminated.set(false);
         assertThrows(IllegalStateException.class, () -> session.finishTurn(turn));
         assertThrows(IllegalArgumentException.class, session::close); // Still fenced, but cleanup remains retryable.
+        assertSame(previous, executions.foreground(session.id()));
+        assertThrows(IllegalArgumentException.class, previous::checkActive);
         assertThrows(IllegalStateException.class, () -> bridge.resume(session.id(), selection()));
         ownership.reconcile(session.id(), 1, (id, generation) -> true);
         terminated.set(true);
         try (final var resumed = bridge.resume(session.id(), selection())) {
             assertEquals(session.id(), resumed.id());
+            assertNotSame(previous, executions.foreground(resumed.id()));
+            executions.foreground(resumed.id()).checkActive();
         }
+        assertNull(executions.foreground(session.id()));
     }
 
     @Test
@@ -1037,7 +1076,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var call = new ToolCall(
                 "confined-read", "function", new ToolCall.FunctionCall("read", "{\"path\":\"fixture.txt\"}"), 0);
         expectedCalls = 3;
@@ -1059,7 +1108,7 @@ class BestieForegroundSessionsTest {
             assertEquals(AgentMode.PLAN, turn.runtime().permissions().mode());
             turn.runtime()
                     .loop()
-                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge());
+                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.id());
             session.finishTurn(turn);
             assertEquals(
                     List.of("user", "assistant", "tool", "assistant"),
@@ -1068,15 +1117,7 @@ class BestieForegroundSessionsTest {
             assertSame(turn.runtime(), next.runtime());
             turn.runtime()
                     .loop()
-                    .run(
-                            "Continue.",
-                            null,
-                            session.id(),
-                            store.load(session.id()),
-                            () -> false,
-                            null,
-                            null,
-                            next.knowledge());
+                    .run("Continue.", null, session.id(), store.load(session.id()), () -> false, null, null, next.id());
             session.finishTurn(next);
             ceiling.set(List.of());
             final var revoked = session.beginTurn();
@@ -1090,7 +1131,7 @@ class BestieForegroundSessionsTest {
                             () -> false,
                             null,
                             null,
-                            revoked.knowledge());
+                            revoked.id());
             assertNull(rejected);
             assertEquals(3, models.get(), "A changed ceiling must reject before any provider dispatch");
             session.finishTurn(revoked);
@@ -1106,7 +1147,7 @@ class BestieForegroundSessionsTest {
                             () -> false,
                             null,
                             null,
-                            restored.knowledge()));
+                            restored.id()));
             assertEquals(3, models.get(), "Restoring old settings must not revive the observed revoked generation");
             session.finishTurn(restored);
         }
@@ -1143,7 +1184,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var call = new ToolCall(
                 "denied-read", "function", new ToolCall.FunctionCall("read", "{\"path\":\"fixture.txt\"}"), 0);
         expectedCalls = 2;
@@ -1153,7 +1204,7 @@ class BestieForegroundSessionsTest {
             final var turn = session.beginTurn();
             turn.runtime()
                     .loop()
-                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge());
+                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.id());
             session.finishTurn(turn);
             final var result = store.load(session.id()).stream()
                     .filter(m -> "tool".equals(m.role()))
@@ -1169,7 +1220,17 @@ class BestieForegroundSessionsTest {
     void foregroundReadCeilingCannotExposeControllerHome() {
         final var scoped = readResources(() -> List.of("read"), temporary);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         assertThrows(IllegalArgumentException.class, () -> sessions.openNew(setup(true), selection(), null));
     }
 
@@ -1180,7 +1241,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         assertThrows(IllegalArgumentException.class, () -> sessions.openNew(setup(true), selected, null));
         try (final var paths = Files.list(workspace)) {
             assertEquals(List.of(preserved), paths.toList());
@@ -1203,7 +1274,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
 
         assertSame(
                 failure,
@@ -1235,7 +1316,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
 
         assertSame(
                 failure,
@@ -1255,12 +1346,22 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         try (final var session = sessions.openNew(setup(true), selected, null)) {
             final var turn = session.beginTurn();
             assertNull(turn.runtime()
                     .loop()
-                    .run("Do not transmit.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge()));
+                    .run("Do not transmit.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             assertEquals(0, models.get());
             session.finishTurn(turn);
         }
@@ -1356,7 +1457,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         expectedCalls = 2;
         scriptedProvider = request -> models.get() == 1
                 ? Message.assistant(
@@ -1371,7 +1482,7 @@ class BestieForegroundSessionsTest {
             final var turn = session.beginTurn();
             assertNotNull(turn.runtime()
                     .loop()
-                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge()));
+                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             assertEquals(4, checks.get(), "Creation, both provider exchanges and the tool each require the gate");
             assertTrue(store.load(session.id()).stream()
                     .anyMatch(message -> "tool".equals(message.role())
@@ -1414,7 +1525,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var prepared = new AtomicInteger();
         toolPreparation = () -> {
             prepared.incrementAndGet();
@@ -1432,7 +1553,7 @@ class BestieForegroundSessionsTest {
             final var turn = session.beginTurn();
             assertNull(turn.runtime()
                     .loop()
-                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge()));
+                    .run("Read fixture.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             assertEquals(1, prepared.get(), "Revocation must occur after preflight and inside preparation");
             final var result = store.load(session.id()).stream()
                     .filter(message -> "tool".equals(message.role()))
@@ -1455,12 +1576,22 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         try (final var session = sessions.openNew(setup(true), selected, null)) {
             final var turn = session.beginTurn();
             assertNull(turn.runtime()
                     .loop()
-                    .run("Do not transmit.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge()));
+                    .run("Do not transmit.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             assertEquals(0, models.get());
             session.finishTurn(turn);
         }
@@ -1475,7 +1606,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         expectedCalls = 1;
         scriptedProvider = request -> {
             revokeForegroundTools(service);
@@ -1493,20 +1634,12 @@ class BestieForegroundSessionsTest {
                             () -> false,
                             null,
                             null,
-                            turn.knowledge()));
+                            turn.id()));
             session.finishTurn(turn);
             final var next = session.beginTurn();
             assertNull(next.runtime()
                     .loop()
-                    .run(
-                            "Do not send again.",
-                            null,
-                            session.id(),
-                            List.of(),
-                            () -> false,
-                            null,
-                            null,
-                            next.knowledge()));
+                    .run("Do not send again.", null, session.id(), List.of(), () -> false, null, null, next.id()));
             assertEquals(1, models.get());
             session.finishTurn(next);
         }
@@ -1526,13 +1659,20 @@ class BestieForegroundSessionsTest {
         final var scoped =
                 localResources(() -> List.of("read", "write_file"), scratchRoot, () -> {}, () -> AgentMode.BUILD);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
-        final var emitter = new Emitter() {
-            @Override
-            public <T> void emit(final T event) {}
-        };
+        final var emitter = executionEvents();
         final var forbidden = new ChatClient() {
             @Override
             public ChatResult chat(
@@ -1614,8 +1754,7 @@ class BestieForegroundSessionsTest {
                 assertEquals(pin, next.pin().id());
                 final var restatement =
                         scoped.ask(next, answerer, "Restate it.", () -> false).toCompletableFuture();
-                final var turnResources =
-                        ((SessionEvidence) next.knowledge().selection().access()).toolResources();
+                final var turnResources = foregroundEvidence(next).toolResources();
                 // Install the synchronous publication observer before the provider may return.
                 // A later probe after join could miss publication racing with resource closure.
                 final var drainedAtPublication = restatement.thenApply(answer -> turnResources.drained());
@@ -1794,6 +1933,29 @@ class BestieForegroundSessionsTest {
     @Timeout(45)
     void explicitForegroundChildUsesRetainedClientPinEvidenceAndResourceProof(
             final String scenario, @TempDir final Path workspace, @TempDir final Path scratchRoot) throws Exception {
+        store = new FileSessionStore(configuration, mapper, clock) {
+            @Override
+            public void append(final String id, final SessionEntry entry) {
+                if ("subagent-invocation-changed".equals(entry.event())) {
+                    final var digest = LearningSources.recordDigest("event-v1", mapper.toString(entry));
+                    final var locator = records.latest(
+                                    "invocation-cleanup", digest, LearningSources.InvocationLocator.class)
+                            .orElseThrow(() -> new AssertionError("Invocation cleanup must be durable before append"));
+                    assertEquals(id, locator.session());
+                    assertEquals(digest, locator.eventDigest());
+                } else {
+                    final var source = sources.all().stream()
+                            .filter(s -> s.session().equals(id))
+                            .findFirst()
+                            .orElseThrow();
+                    assertTrue(
+                            source.boundaries()
+                                    .containsKey(LearningSources.recordDigest(entry.role(), (String) entry.content())),
+                            "Exposure must be durable before the transcript entry becomes visible");
+                }
+                super.append(id, entry);
+            }
+        };
         remember("Pinned foreground child knowledge.");
         final var managed = scenario.startsWith("tasks-");
         // Only confirmed owner management needs the joined child and grandchild journey.
@@ -1807,10 +1969,6 @@ class BestieForegroundSessionsTest {
         final var leafDiscoveredManagement = new AtomicBoolean();
         final var owner = new BestieManagement.Owner("foreground-owner");
         final var registry = new SubagentRegistry(configuration, providers);
-        final var emitter = new Emitter() {
-            @Override
-            public <T> void emit(final T event) {}
-        };
         final var forbidden = new ChatClient() {
             @Override
             public Message stream(
@@ -1832,11 +1990,19 @@ class BestieForegroundSessionsTest {
                     mapper,
                     clock,
                     managed ? durable.config : foregroundConfiguration(),
-                    profile());
+                    profile(),
+                    executions);
+            final var emitter = BestieExecutionTestSupport.forwardTo(event -> {
+                if (event instanceof SubagentSessionOpeningEvent opening) {
+                    children.opening(opening);
+                } else {
+                    BestieExecutionTestSupport.dispatch(executions, event);
+                }
+            });
             final var runner = new SubagentRunner(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     deliveryBus,
-                    List.of(children),
+                    List.of(),
                     forbidden,
                     ToolRegistry.isolated(List.of()),
                     new ToolExecutionService(configuration, emitter, List.of()),
@@ -1913,7 +2079,17 @@ class BestieForegroundSessionsTest {
             final var scoped = localResources(
                     () -> ceiling, scratchRoot, () -> {}, () -> managed ? AgentMode.BUILD : AgentMode.PLAN);
             final var sessions = new BestieForegroundSessions(
-                    records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                    records,
+                    knowledge,
+                    sources,
+                    adapter,
+                    ownership,
+                    scoped::create,
+                    store,
+                    scoped,
+                    clock,
+                    routes,
+                    executions);
             final var selected = new BestieForegroundSessions.Selection(
                     workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
             final var rootRounds = new AtomicInteger();
@@ -2255,7 +2431,7 @@ class BestieForegroundSessionsTest {
                                             () -> false,
                                             null,
                                             null,
-                                            read.knowledge()));
+                                            read.id()));
                     session.finishTurn(read);
                     assertEquals(1, reads.get());
                     assertTrue(confirmations.isEmpty(), "A read must not ask for mutation consent");
@@ -2264,17 +2440,15 @@ class BestieForegroundSessionsTest {
                 final var turn = session.beginTurn();
                 if ("unproven".equals(scenario)) {
                     expectedCalls = 0;
-                    ((SessionEvidence) turn.knowledge().selection().access())
-                            .toolResources()
-                            .own(new TurnToolResources.Resource() {
-                                @Override
-                                public boolean terminated() {
-                                    return false;
-                                }
+                    foregroundEvidence(turn).toolResources().own(new TurnToolResources.Resource() {
+                        @Override
+                        public boolean terminated() {
+                            return false;
+                        }
 
-                                @Override
-                                public void close() {}
-                            });
+                        @Override
+                        public void close() {}
+                    });
                     assertFalse(scoped.allResourcesTerminated(session.id(), 1));
                     assertThrows(IllegalArgumentException.class, () -> session.finishTurn(turn));
                     assertFalse(
@@ -2293,7 +2467,7 @@ class BestieForegroundSessionsTest {
                                     () -> false,
                                     null,
                                     null,
-                                    turn.knowledge());
+                                    turn.id());
                     assertEquals("Foreground joined answer.", answer);
                     session.finishTurn(turn);
                 }
@@ -2312,7 +2486,7 @@ class BestieForegroundSessionsTest {
                                             () -> false,
                                             null,
                                             null,
-                                            write.knowledge()));
+                                            write.id()));
                     session.finishTurn(write);
                     assertEquals(
                             List.of("SAVE", "RUN"),
@@ -2388,14 +2562,21 @@ class BestieForegroundSessionsTest {
         final var ceiling = new AtomicReference<>(List.of("read"));
         final var scoped = localResources(ceiling::get, scratchRoot, () -> {}, () -> AgentMode.PLAN);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var cancelled = new AtomicBoolean();
-        final var emitter = new Emitter() {
-            @Override
-            public <T> void emit(final T event) {}
-        };
+        final var emitter = executionEvents();
         try (final var executor = new QueuedExecutor();
                 final var session = sessions.openNew(setup(true), selected, null)) {
             final var answerer = new BtwAnswerer(
@@ -2431,7 +2612,14 @@ class BestieForegroundSessionsTest {
             assertThrows(
                     IllegalStateException.class,
                     () -> answerer.askPinned(
-                            "Replay", turn.runtime(), turn.knowledge(), client, localEvidence, () -> {}, () -> false));
+                            "Replay",
+                            turn.runtime(),
+                            turn.sessionId(),
+                            turn.id(),
+                            client,
+                            localEvidence,
+                            () -> {},
+                            () -> false));
             try {
                 executor.runPending();
             } finally {
@@ -2557,7 +2745,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var calls = List.of(
                 new ToolCall(
                         "write",
@@ -2626,15 +2824,7 @@ class BestieForegroundSessionsTest {
             assertThrows(SecurityException.class, () -> runtime.sandbox().own(() -> {}));
             assertThrows(SecurityException.class, () -> runtime.sandbox().request("read", "/", false));
             assertNotNull(runtime.loop()
-                    .run(
-                            "Make local changes.",
-                            null,
-                            session.id(),
-                            List.of(),
-                            () -> false,
-                            null,
-                            null,
-                            turn.knowledge()));
+                    .run("Make local changes.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             session.finishTurn(turn);
             assertEquals("three\n", Files.readString(workspace.resolve("fixture.txt")));
             assertTrue(SessionRuntimeFactory.foregroundLocalIdle(runtime));
@@ -2652,8 +2842,8 @@ class BestieForegroundSessionsTest {
             }
             final var next = session.beginTurn();
             assertSame(runtime, next.runtime());
-            assertNotNull(runtime.loop()
-                    .run("Continue.", null, session.id(), history, () -> false, null, null, next.knowledge()));
+            assertNotNull(
+                    runtime.loop().run("Continue.", null, session.id(), history, () -> false, null, null, next.id()));
             session.finishTurn(next);
             SessionEvidence.requirePairedHistory(store.load(session.id()));
             assertEquals(4, localEvidence.snapshot().returned());
@@ -2674,7 +2864,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var calls = List.of(
                 new ToolCall(
                         "absolute",
@@ -2718,15 +2918,7 @@ class BestieForegroundSessionsTest {
             final var turn = session.beginTurn();
             runtime = turn.runtime();
             assertNotNull(runtime.loop()
-                    .run(
-                            "Try the denied roots.",
-                            null,
-                            session.id(),
-                            List.of(),
-                            () -> false,
-                            null,
-                            null,
-                            turn.knowledge()));
+                    .run("Try the denied roots.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             session.finishTurn(turn);
             assertEquals("unchanged", Files.readString(secret));
             assertEquals(0, localEvidence.snapshot().completedLocalWrites());
@@ -2749,7 +2941,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         toolPreparation = () -> mode.set(AgentMode.PLAN);
         expectedCalls = 1;
         scriptedProvider = request -> Message.assistant(
@@ -2771,7 +2973,7 @@ class BestieForegroundSessionsTest {
                             () -> false,
                             null,
                             null,
-                            turn.knowledge()));
+                            turn.id()));
             session.finishTurn(turn);
             assertFalse(Files.exists(workspace.resolve("fixture.txt")));
             assertEquals(0, localEvidence.snapshot().entered());
@@ -2787,7 +2989,7 @@ class BestieForegroundSessionsTest {
                             () -> false,
                             null,
                             null,
-                            next.knowledge()));
+                            next.id()));
             session.finishTurn(next);
         }
     }
@@ -2799,7 +3001,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         expectedCalls = 2;
         scriptedProvider = request -> Message.assistant(
                 "",
@@ -2836,7 +3048,7 @@ class BestieForegroundSessionsTest {
                                 () -> false,
                                 null,
                                 null,
-                                turn.knowledge()));
+                                turn.id()));
                 assertEquals(0, localEvidence.snapshot().entered());
                 assertFalse(Files.exists(workspace.resolve("fixture.txt")));
                 assertTrue(
@@ -2855,7 +3067,17 @@ class BestieForegroundSessionsTest {
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         expectedCalls = 4;
         scriptedProvider = request -> Message.assistant(
                 "",
@@ -2868,15 +3090,7 @@ class BestieForegroundSessionsTest {
             final var turn = session.beginTurn();
             assertNull(turn.runtime()
                     .loop()
-                    .run(
-                            "Read until the limit.",
-                            null,
-                            session.id(),
-                            List.of(),
-                            () -> false,
-                            null,
-                            null,
-                            turn.knowledge()));
+                    .run("Read until the limit.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             session.finishTurn(turn);
             final var history = store.load(session.id());
             assertEquals(
@@ -2979,15 +3193,7 @@ class BestieForegroundSessionsTest {
             final var turn = session.beginTurn();
             turn.runtime()
                     .loop()
-                    .run(
-                            "Read missing fixture.",
-                            null,
-                            session.id(),
-                            List.of(),
-                            () -> false,
-                            null,
-                            null,
-                            turn.knowledge());
+                    .run("Read missing fixture.", null, session.id(), List.of(), () -> false, null, null, turn.id());
             session.finishTurn(turn);
             final var history = store.load(session.id());
             assertEquals(
@@ -3004,22 +3210,22 @@ class BestieForegroundSessionsTest {
         scriptedReply = Message.assistant("Done.", List.of());
         try (final var session = bridge.openNew(setup(true), selection(), null)) {
             final var turn = session.beginTurn();
-            final var access = (SessionEvidence) turn.knowledge().selection().access();
+            final var access = foregroundEvidence(turn);
             assertFalse(access.toolResources().drained());
             turn.runtime()
                     .loop()
-                    .run("Explicit prompt.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge());
+                    .run("Explicit prompt.", null, session.id(), List.of(), () -> false, null, null, turn.id());
             assertTrue(access.toolResources().drained());
             assertThrows(
                     IllegalStateException.class,
                     () -> turn.runtime()
                             .loop()
-                            .run("Replay.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge()));
+                            .run("Replay.", null, session.id(), List.of(), () -> false, null, null, turn.id()));
             assertEquals(2, store.load(session.id()).size());
             session.finishTurn(turn);
             final var next = session.beginTurn();
             assertSame(turn.runtime(), next.runtime());
-            assertNotEquals(turn.knowledge().id(), next.knowledge().id());
+            assertNotEquals(turn.id(), next.id());
             session.finishTurn(next);
         }
     }
@@ -3028,7 +3234,7 @@ class BestieForegroundSessionsTest {
     void cancelledTurnClosesLocalLifetimeWithoutProviderDispatchAndCannotReplay() {
         try (final var session = bridge.openNew(setup(true), selection(), null)) {
             final var turn = session.beginTurn();
-            final var access = (SessionEvidence) turn.knowledge().selection().access();
+            final var access = foregroundEvidence(turn);
             turn.runtime()
                     .loop()
                     .run(
@@ -3039,7 +3245,7 @@ class BestieForegroundSessionsTest {
                             () -> true,
                             null,
                             null,
-                            turn.knowledge());
+                            turn.id());
             assertTrue(access.toolResources().drained());
             assertThrows(
                     IllegalStateException.class,
@@ -3053,7 +3259,7 @@ class BestieForegroundSessionsTest {
                                     () -> false,
                                     null,
                                     null,
-                                    turn.knowledge()));
+                                    turn.id()));
             session.finishTurn(turn);
         }
     }
@@ -3080,10 +3286,8 @@ class BestieForegroundSessionsTest {
                 models.get() == 1 ? Message.assistant("", List.of(call)) : Message.assistant("Done.", List.of());
         final var session = bridge.openNew(setup(true), selection(), null);
         final var turn = session.beginTurn();
-        ((SessionEvidence) turn.knowledge().selection().access())
-                .toolResources()
-                .own(resource);
-        turn.runtime().loop().run("Read.", null, session.id(), List.of(), () -> false, null, null, turn.knowledge());
+        foregroundEvidence(turn).toolResources().own(resource);
+        turn.runtime().loop().run("Read.", null, session.id(), List.of(), () -> false, null, null, turn.id());
         assertTrue(resourceClosed.get());
         assertThrows(IllegalArgumentException.class, () -> session.finishTurn(turn));
         assertThrows(IllegalStateException.class, () -> bridge.resume(session.id(), selection()));
@@ -3218,7 +3422,6 @@ class BestieForegroundSessionsTest {
         scriptedReply = Message.assistant("Web fixture reply.", List.of());
         expectedCalls = 2;
         final var service = foregroundConfiguration();
-        final var journal = new BestieJournal(temporary.resolve("state/journal"));
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor();
                 final var composition = foregroundContainer(service, new TurnRunner(noIndexing(), executor, null));
                 final var capabilities = new BestieAccessCapabilities(clock, Set.of("manage"));
@@ -3226,7 +3429,7 @@ class BestieForegroundSessionsTest {
             composition
                     .getBeans()
                     .doRegister(
-                            provided(BestieJournal.class, journal),
+                            provided(BestieJournal.class, foregroundJournal),
                             provided(BestieAccessCapabilities.class, capabilities));
             try (final var server = BestieManagementHttpServer.managed(
                     "127.0.0.1",
@@ -3406,6 +3609,7 @@ class BestieForegroundSessionsTest {
                     List.of("First prompt.", "Fusion fixture reply.", "Next prompt.", "Fusion fixture reply."),
                     store.load(id).stream().map(Message::content).toList());
             assertEquals(1, sources.all().size());
+            assertEquals(1, records.entries("foreground-transcript-owner").size(), "One creation proof across resume");
         }
     }
 
@@ -3450,8 +3654,7 @@ class BestieForegroundSessionsTest {
     @Test
     void controlDrainClosesActualIdleProductionRuntimeBeforePublishingForegroundClosure() throws Exception {
         final var service = foregroundConfiguration();
-        final var journal = new BestieJournal(temporary.resolve("state/journal"));
-        final var gate = new ServiceAdmissionGate(temporary, journal, mapper);
+        final var gate = new ServiceAdmissionGate(temporary, foregroundJournal, mapper);
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor();
                 final var composition = foregroundContainer(service, new TurnRunner(noIndexing(), executor, null));
                 final var frontend = composition.lookup(BestieForegroundFrontend.class);
@@ -3480,13 +3683,21 @@ class BestieForegroundSessionsTest {
         scriptedReply = Message.assistant("Reply before transport drain.", List.of());
         expectedCalls = 1;
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         final var session = sessions.openNew(setup(true), selection(), null);
         final var turn = session.beginTurn();
         exchangeDrains = false;
-        turn.runtime()
-                .loop()
-                .run("Transport debt", null, session.id(), List.of(), () -> false, null, null, turn.knowledge());
+        turn.runtime().loop().run("Transport debt", null, session.id(), List.of(), () -> false, null, null, turn.id());
         assertThrows(IllegalArgumentException.class, session::close);
         assertThrows(IllegalArgumentException.class, session::beginTurn);
         assertThrows(IllegalStateException.class, () -> sessions.resume(session.id(), selection()));
@@ -3528,11 +3739,12 @@ class BestieForegroundSessionsTest {
                 adapter,
                 ownership,
                 (id, generation, selected, access) ->
-                        factory.create(id, id, selected.workdir(), selected.sandboxOverride(), access),
+                        factory.create(id, id, selected.workdir(), selected.sandboxOverride()),
                 store,
                 verifier,
                 clock,
-                routes);
+                routes,
+                executions);
         final var session = sessions.openNew(setup(true), selection(), null);
         final var runtime = session.beginTurn().runtime();
         final var gate =
@@ -3552,7 +3764,17 @@ class BestieForegroundSessionsTest {
     @Test
     void closingOldGenerationDoesNotRewriteNewerTranscriptTiming() {
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         final String id;
         try (final var session = sessions.openNew(setup(true), selection(), null)) {
             id = session.id();
@@ -3772,13 +3994,20 @@ class BestieForegroundSessionsTest {
                         || bean.type() == BestieForegroundCommand.EntryAuthority.class
                         || bean.type().getTypeName().contains("BestieForegroundCommand")
                         || bean.type() == Configuration.class
-                        || bean.type() == Emitter.class
+                        || bean.type() == RuntimeContainer.class
+                        || bean.type() == EventSender.class
                         || bean instanceof ProvidedInstanceBean<?>;
             }
 
             @Override
             public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
-                return (runtime, listener) -> false;
+                final var foregroundEventTypes = Set.of(
+                        RuntimeAdmissionEvent.class,
+                        BeforeTurnEvent.class,
+                        TurnEvidenceEvent.class,
+                        ProviderRouteEvent.class,
+                        SubagentInvocationHistory.Persistence.class);
+                return (runtime, listener) -> foregroundEventTypes.contains(listener.eventType());
             }
         });
         builder.register(
@@ -3787,19 +4016,14 @@ class BestieForegroundSessionsTest {
                 provided(LearningSources.class, sources),
                 provided(BestieKnowledgeAdapter.class, adapter),
                 provided(BestieForegroundOwnership.class, ownership),
+                provided(BestieExecutions.class, executions),
                 provided(BestieForegroundResources.class, resources),
                 provided(BtwAnswerer.class, pinnedAnswerer(new QueuedExecutor())),
                 provided(
                         BestieChildSessions.class,
-                        new BestieChildSessions(records, knowledge, sources, store, mapper, clock, service, profile())),
+                        new BestieChildSessions(
+                                records, knowledge, sources, store, mapper, clock, service, profile(), executions)),
                 provided(FileSessionStore.class, store),
-                provided(
-                        BestieOwnedSessionPurge.class,
-                        BestieOwnedSessionPurge.forFileStore(
-                                records,
-                                new ServiceAdmissionGate(
-                                        temporary, new BestieJournal(temporary.resolve("state/journal")), mapper),
-                                store)),
                 provided(Clock.class, clock),
                 provided(ProviderManager.class, providers),
                 provided(JsonMapper.class, mapper),
@@ -3815,7 +4039,9 @@ class BestieForegroundSessionsTest {
                             throw new AssertionError("No terminal reads in scripted composition");
                         })),
                 provided(Args.class, new Args(args)));
-        return builder.start();
+        final var container = builder.start();
+        foregroundEvents = new EventSender(container);
+        return container;
     }
 
     private <T> ProvidedInstanceBean<T> provided(final Class<T> type, final T value) {
@@ -3844,7 +4070,7 @@ class BestieForegroundSessionsTest {
             final var admission = new BestieForegroundFrontend.Admission(setup(true), selection(), null);
             try (final var attachment = frontend.open(admission, null, output(), input())) {
                 final var completion = attachment.submit("Do not dispatch after revocation.", () -> false);
-                assertNotNull(captured.get().knowledgeTurn());
+                assertNotNull(captured.get().turnId());
                 assertNull(captured.get().queuedPrompt());
                 assertSame(
                         captured.get().loop(),
@@ -3972,7 +4198,8 @@ class BestieForegroundSessionsTest {
                 store,
                 scoped,
                 clock,
-                routes);
+                routes,
+                executions);
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         final var mainEntered = new CompletableFuture<Void>();
@@ -4023,7 +4250,15 @@ class BestieForegroundSessionsTest {
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var answerer = pinnedAnswerer(executor);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             final var frontend = new BestieForegroundFrontend(
                     sessions, new TurnRunner(noIndexing(), executor, null), store, scoped, answerer, children);
             try (final var attachment = frontend.open(
@@ -4031,13 +4266,13 @@ class BestieForegroundSessionsTest {
                 final var main = attachment.submit("Main prompt.", () -> false).toCompletableFuture();
                 mainEntered.get(15, TimeUnit.SECONDS);
                 final var runtime = retainedRuntime.get();
-                final var pin = runtime.knowledgeSelection();
+                final var pin = executions.foreground(attachment.id());
                 final var side = attachment
                         .ask("Read the fixture, independently.", () -> false)
                         .toCompletableFuture();
                 sideEntered.get(15, TimeUnit.SECONDS); // Positive proof: side dispatch entered while main is held.
                 assertEquals(2, models.get());
-                assertSame(pin, runtime.knowledgeSelection());
+                assertSame(pin, executions.foreground(attachment.id()));
                 assertThrows(IllegalStateException.class, () -> attachment.submit("Not queued.", () -> false));
                 assertThrows(
                         IllegalStateException.class, () -> attachment.ask("Second side is not queued.", () -> false));
@@ -4059,7 +4294,7 @@ class BestieForegroundSessionsTest {
                         "Independent side answer.",
                         side.get(15, TimeUnit.SECONDS).text());
                 assertTrue(main.get(15, TimeUnit.SECONDS));
-                assertSame(pin, runtime.knowledgeSelection());
+                assertSame(pin, executions.foreground(attachment.id()));
                 assertEquals(2, runtime.usage().auxiliaryRequests());
                 assertEquals(4, runtime.usage().auxiliaryPromptTokens());
                 assertEquals(6, runtime.usage().auxiliaryCompletionTokens());
@@ -4093,14 +4328,32 @@ class BestieForegroundSessionsTest {
         final var ceiling = new AtomicReference<>(List.of("read"));
         final var scoped = localResources(ceiling::get, scratchRoot, () -> {}, () -> AgentMode.PLAN);
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var selected = new BestieForegroundSessions.Selection(
                 workspace.toRealPath(), "project", destination, policy, "", Set.of(), 24000, null, settings, null);
         try (final var queued = new QueuedExecutor();
                 final var mainExecutor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var answerer = pinnedAnswerer(queued);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             final var frontend = new BestieForegroundFrontend(
                     sessions, new TurnRunner(noIndexing(), mainExecutor, null), store, scoped, answerer, children);
             try (final var attachment = frontend.open(
@@ -4151,7 +4404,17 @@ class BestieForegroundSessionsTest {
     void webBtwUsesActiveAttachmentAndDurableRequestReceiptWithoutBackendLookup() throws Exception {
         final var scoped = resources;
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                scoped::create,
+                store,
+                scoped,
+                clock,
+                routes,
+                executions);
         final var mainEntered = new CompletableFuture<Void>();
         final var mainRelease = new CompletableFuture<Void>();
         expectedCalls = 2;
@@ -4166,7 +4429,15 @@ class BestieForegroundSessionsTest {
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var answerer = pinnedAnswerer(executor);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             final var frontend = new BestieForegroundFrontend(
                     sessions, new TurnRunner(noIndexing(), executor, null), store, scoped, answerer, children);
             final var resolutions = new AtomicInteger();
@@ -4239,7 +4510,17 @@ class BestieForegroundSessionsTest {
     @Test
     void cancelledQueuedAuxiliaryLeavesBusyMainAlive() throws Exception {
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         final var entered = new CompletableFuture<Void>();
         final var release = new CompletableFuture<Void>();
         expectedCalls = 1;
@@ -4253,7 +4534,15 @@ class BestieForegroundSessionsTest {
                 final var queued = new QueuedExecutor()) {
             final var answerer = pinnedAnswerer(queued);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             final var frontend = new BestieForegroundFrontend(
                     sessions, new TurnRunner(noIndexing(), executor, null), store, resources, answerer, children);
             try (final var attachment = frontend.open(
@@ -4292,14 +4581,32 @@ class BestieForegroundSessionsTest {
     @Test
     void returnedAuxiliaryAnswerCannotCertifyUndrainedProviderTransport() throws Exception {
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         expectedCalls = 1;
         scriptedProvider = request -> Message.assistant("Unconfirmed transport answer.", List.of());
         exchangeDrains = false;
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var answerer = pinnedAnswerer(executor);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             final var session = sessions.openNew(setup(true), selection(), null);
             try {
                 final var main = session.beginTurn();
@@ -4335,7 +4642,17 @@ class BestieForegroundSessionsTest {
     @Test
     void auxiliaryTransportDebtDoesNotCancelRunningMain() throws Exception {
         final var sessions = new BestieForegroundSessions(
-                records, knowledge, sources, adapter, ownership, resources::create, store, resources, clock, routes);
+                records,
+                knowledge,
+                sources,
+                adapter,
+                ownership,
+                resources::create,
+                store,
+                resources,
+                clock,
+                routes,
+                executions);
         final var entered = new CompletableFuture<Void>();
         final var release = new CompletableFuture<Void>();
         expectedCalls = 2;
@@ -4350,7 +4667,15 @@ class BestieForegroundSessionsTest {
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var answerer = pinnedAnswerer(executor);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             final var frontend = new BestieForegroundFrontend(
                     sessions, new TurnRunner(noIndexing(), executor, null), store, resources, answerer, children);
             try (final var attachment = frontend.open(
@@ -4438,10 +4763,28 @@ class BestieForegroundSessionsTest {
                         }
                     };
             final var sessions = new BestieForegroundSessions(
-                    records, knowledge, sources, adapter, ownership, scoped::create, store, scoped, clock, routes);
+                    records,
+                    knowledge,
+                    sources,
+                    adapter,
+                    ownership,
+                    scoped::create,
+                    store,
+                    scoped,
+                    clock,
+                    routes,
+                    executions);
             final var answerer = pinnedAnswerer(executor);
             final var children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, foregroundConfiguration(), profile());
+                    records,
+                    knowledge,
+                    sources,
+                    store,
+                    mapper,
+                    clock,
+                    foregroundConfiguration(),
+                    profile(),
+                    executions);
             try (final var session = sessions.openNew(setup(true), selection(), null)) {
                 final var side = session.beginSideQuestion(children);
                 final var answer = scoped.askSideQuestion(
@@ -4471,10 +4814,7 @@ class BestieForegroundSessionsTest {
     }
 
     private BtwAnswerer pinnedAnswerer(final ExecutorService executor) {
-        final var emitter = new Emitter() {
-            @Override
-            public <T> void emit(final T event) {}
-        };
+        final var emitter = executionEvents();
         return new BtwAnswerer(
                 client,
                 store,
@@ -4491,6 +4831,16 @@ class BestieForegroundSessionsTest {
                 null,
                 null,
                 gates);
+    }
+
+    private EventSender executionEvents() {
+        return BestieExecutionTestSupport.forwardTo(event -> {
+            if (foregroundEvents != null) {
+                foregroundEvents.emit(event);
+            } else {
+                BestieExecutionTestSupport.dispatch(executions, event);
+            }
+        });
     }
 
     private MavenRepositoryKnowledgeService noIndexing() {
@@ -4522,8 +4872,25 @@ class BestieForegroundSessionsTest {
                 temporary, "project", destination, policy, "", Set.of(), 24000, null, settings, null);
     }
 
-    private CanonicalKnowledgeAccess.Access access(final BestieForegroundSessions.Turn turn) {
-        return turn.knowledge().selection().access();
+    private BestieForegroundSessions.Session.ForegroundState foregroundEvidence(
+            final BestieForegroundSessions.Turn turn) {
+        return executions.foreground(turn.sessionId()).turn(turn.sessionId(), turn.id());
+    }
+
+    private TestMemory access(final BestieForegroundSessions.Turn turn) {
+        return new TestMemory(foregroundEvidence(turn));
+    }
+
+    private record TestMemory(BestieForegroundSessions.Session.ForegroundState state) {
+        String memory(final boolean global, final Path root) {
+            state.checkActive();
+            return state.access().memory(global, root);
+        }
+
+        String write(final boolean global, final String fact, final Path root) {
+            state.checkActive();
+            return state.write(global, fact, root);
+        }
     }
 
     private SessionEntry text(final String text) {

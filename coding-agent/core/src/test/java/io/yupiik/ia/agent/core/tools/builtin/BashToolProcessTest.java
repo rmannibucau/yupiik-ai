@@ -25,6 +25,7 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -374,12 +375,12 @@ class BashToolProcessTest {
         throw new AssertionError("bash child " + pid + " survived the tree kill");
     }
 
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {
             // no-op
         }
-    };
+    });
 
     public static class RelativeWorkdirIsResolvedPerSessionNotAgainstConfiguredRootScenarioModule
             extends ConfigurationTestModule {

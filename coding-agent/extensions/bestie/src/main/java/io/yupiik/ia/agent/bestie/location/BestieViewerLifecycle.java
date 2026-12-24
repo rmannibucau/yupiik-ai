@@ -11,11 +11,11 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieVaultService;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieManagementEndpoints;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
@@ -138,10 +138,9 @@ public class BestieViewerLifecycle implements AutoCloseable {
                                                 permits,
                                                 revoke,
                                                 () -> {
-                                                    try (final var profile =
-                                                            container.lookup(BestieProductProfile.class)) {
-                                                        return profile.instance()
-                                                                .home();
+                                                    try (final var gate =
+                                                            container.lookup(ServiceAdmissionGate.class)) {
+                                                        return gate.instance();
                                                     }
                                                 })
                                         .endpoints());

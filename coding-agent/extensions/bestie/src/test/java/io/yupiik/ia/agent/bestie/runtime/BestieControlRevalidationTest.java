@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -37,6 +38,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
@@ -348,12 +350,12 @@ class BestieControlRevalidationTest {
         private final BestieScratch scratch;
         private final ChatClient client = new ChatClient() {};
         private final SubagentDeliveryBus delivery = new SubagentDeliveryBus();
-        private final Emitter emitter = new Emitter() {
+        private final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 // No application listeners or provider transport.
             }
-        };
+        });
         private final AtomicInteger secretReads = new AtomicInteger();
         private final AtomicReference<CoordinatorModels.Catalog> catalog = new AtomicReference<>();
         private final AtomicReference<BestieAdmissionAuthority.TrustedConfiguration> settings = new AtomicReference<>();
@@ -377,7 +379,8 @@ class BestieControlRevalidationTest {
                                             .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                     || bean.type() == JsonMapper.class
                                     || bean.type() == Configuration.class
-                                    || bean.type() == Emitter.class
+                                    || bean.type() == RuntimeContainer.class
+                                    || bean.type() == EventSender.class
                                     || bean instanceof ProvidedInstanceBean<?>;
                         }
 
@@ -425,8 +428,7 @@ class BestieControlRevalidationTest {
                     policy,
                     destination,
                     Instant.now());
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.OFF);
             final var sandbox = mapper.fromString(SandboxConfiguration.class, """
                 {"enabled":true,"trustedIntegrations":[],"environment":{"inherit":[],"set":{}},
                  "filesystem":{"allowRead":["/"],"allowWrite":[],"denyRead":[],"denyWrite":[]},
@@ -510,7 +512,8 @@ class BestieControlRevalidationTest {
                     (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             workers = new BestieWorkerComposition(
                     sessions,
                     client,

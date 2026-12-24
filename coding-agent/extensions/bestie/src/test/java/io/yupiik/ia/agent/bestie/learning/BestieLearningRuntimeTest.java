@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.learning;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -16,7 +17,6 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.cli.BestieLearningCleanupCommand;
@@ -29,7 +29,6 @@ import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
@@ -53,6 +52,7 @@ import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.context.ContextMeasurement;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -61,7 +61,6 @@ import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.Usage;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
@@ -136,7 +135,8 @@ class BestieLearningRuntimeTest {
                                 bean.type() instanceof ParameterizedType type && type.getRawType() == JsonCodec.class
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class
                                         || bean instanceof ProvidedInstanceBean<?>;
                     }
 
@@ -1332,47 +1332,38 @@ class BestieLearningRuntimeTest {
                 knowledge.current().values().iterator().next().state());
         final var pin = knowledge.pin("empty", "empty", "project", "", destination, Set.of(), 24000, now);
         assertTrue(pin.documents().isEmpty());
-        final var configuration = mapper.fromString(CodingAgentConfiguration.class, "{}");
+        final var configuration = mapper.fromString(
+                CodingAgentConfiguration.class,
+                mapper.toString(Map.of(
+                        "memory",
+                        Map.of("projectMemoryRoot", ""),
+                        "storageHome",
+                        temporary.resolve("local-home").toString())));
         final var store = new MemoryStore(configuration);
+        store.replace(true, List.of("Local global preference."), temporary);
+        store.replace(false, List.of("Local project preference."), temporary);
+        final var localGlobal = store.readGlobal();
+        final var localProject = store.readProject(temporary);
         final var instruction =
                 new BestieKnowledgeService.HumanInstruction("human-action", "Prefer focused tests.", "project");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration,
-                knowledge,
-                records,
-                clock,
-                () -> authorization.get().mode())) {
-            assertThrows(
-                    IllegalArgumentException.class,
-                    store::readGlobal,
-                    "registered canonical access fails closed without a pin");
+        try (final var adapter =
+                testAdapter(knowledge, records, clock, () -> authorization.get().mode())) {
             final var access = adapter.bind(pin, temporary, "session", "turn", policy, instruction);
-            final var selection = CanonicalKnowledgeAccess.Selection.canonicalRequired(access);
-            assertEquals("", store.readProject(temporary, selection));
-            assertEquals("saved", store.canonicalWrite(false, instruction.text(), temporary, selection));
-            assertEquals("already-known", store.canonicalWrite(false, instruction.text(), temporary, selection));
-            assertEquals(
-                    "proposed", store.canonicalWrite(false, "model-declared protected fact", temporary, selection));
-            assertThrows(IllegalArgumentException.class, store::globalFile);
-            assertThrows(IllegalArgumentException.class, () -> store.projectMemoryFile(temporary));
-            assertThrows(IllegalArgumentException.class, () -> store.append(false, List.of("bypass"), temporary));
-            assertThrows(IllegalArgumentException.class, () -> store.replace(false, List.of("bypass"), temporary));
-            assertThrows(IllegalArgumentException.class, () -> store.readProject(temporary));
-            assertThrows(IllegalArgumentException.class, () -> store.canonicalWrite(false, "bypass", temporary));
-            assertThrows(IllegalArgumentException.class, () -> LOCATOR.skillDirectories(configuration, temporary));
-            assertThrows(
-                    UnsupportedOperationException.class,
-                    () -> LOCATOR.skillDirectories(configuration, temporary, selection));
-            assertTrue(LOCATOR.skillNames(configuration, temporary, selection).isEmpty());
-            assertEquals(
-                    "", store.readProject(temporary, selection), "mid-turn publication does not rewrite a frozen pin");
+            assertEquals("", access.memory(true, temporary));
+            assertEquals("", access.memory(false, temporary));
+            assertEquals("saved", access.write(false, instruction.text(), temporary));
+            assertEquals("already-known", access.write(false, instruction.text(), temporary));
+            assertEquals("proposed", access.write(false, "model-declared protected fact", temporary));
+            assertNull(store.canonicalWrite(false, "bypass", temporary));
+            assertTrue(access.skills(temporary).isEmpty());
+            assertEquals("", access.memory(false, temporary), "mid-turn publication does not rewrite a frozen pin");
             final var refreshed =
                     knowledge.pin("refresh", "refresh", "project", "tests", destination, Set.of(), 24000, now);
             final var refreshedAccess = adapter.bind(refreshed, temporary, "session", "next", policy, null);
-            final var refreshedSelection = CanonicalKnowledgeAccess.Selection.canonicalRequired(refreshedAccess);
-            assertTrue(store.readProject(temporary, refreshedSelection).contains("Prefer focused tests."));
+            assertTrue(refreshedAccess.memory(false, temporary).contains("Prefer focused tests."));
             assertEquals(1, refreshedAccess.exposure().catalogVersions().size());
-            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.resolve(configuration));
+            assertEquals(localGlobal, store.readGlobal());
+            assertEquals(localProject, store.readProject(temporary));
         }
     }
 

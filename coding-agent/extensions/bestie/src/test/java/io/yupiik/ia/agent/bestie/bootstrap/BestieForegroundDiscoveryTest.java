@@ -25,10 +25,13 @@ import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.runtime.BestieChildSessions;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.ui.BestieActivityOwners;
-import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
+import io.yupiik.ia.agent.core.agent.SubagentSessionHook.Origin;
+import io.yupiik.ia.agent.core.agent.SubagentSessionOpeningEvent;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
+import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
@@ -45,13 +48,13 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Ordinary generated product discovery, not a manually composed frontend or an interface alias. */
+/** Ordinary generated product discovery, not a manually composed frontend or listener. */
 class BestieForegroundDiscoveryTest {
     @TempDir
     private Path directory;
 
     @Test
-    void frontendResolvesWithOneSharedConcreteAndInterfaceHookWithoutActivation() throws Exception {
+    void frontendAndChildOpeningListenerAreDiscoveredWithoutActivation() throws Exception {
         final var requests = new AtomicInteger();
         Files.createDirectory(
                 directory.resolve("bestie"),
@@ -82,8 +85,7 @@ class BestieForegroundDiscoveryTest {
                 final var frontends = container.lookups(BestieForegroundFrontend.class);
                 final var concrete = container.lookup(BestieChildSessions.class);
                 final var concretes = container.lookups(BestieChildSessions.class);
-                final var hook = container.lookup(SubagentSessionHook.class);
-                final var hooks = container.lookups(SubagentSessionHook.class);
+                final var events = container.lookup(EventSender.class);
                 final var store = container.lookup(FileSessionStore.class);
                 final var stores = container.lookups(SessionStore.class);
                 final var sources = container.lookup(LearningSources.class);
@@ -96,8 +98,18 @@ class BestieForegroundDiscoveryTest {
                 final var learning = container.lookup(BestieLearningLifecycle.class)) {
             assertEquals(List.of(frontend.instance()), frontends.instance());
             assertEquals(List.of(concrete.instance()), concretes.instance());
-            assertSame(concrete.instance(), hook.instance());
-            assertEquals(List.of(concrete.instance()), hooks.instance(), "No duplicate interface alias hook");
+            assertTrue(events.instance().hasListeners(SubagentSessionOpeningEvent.class));
+            events.instance()
+                    .emit(new SubagentSessionOpeningEvent(
+                            new Origin(
+                                    "unowned-parent",
+                                    "child",
+                                    "turn",
+                                    directory,
+                                    new ChatSettings("p", "m", null, null),
+                                    null),
+                            false,
+                            ignored -> fail("Discovery must not attach Bestie history to an unowned session")));
             assertEquals(List.of(store.instance()), stores.instance());
             assertEquals(List.of(sources.instance()), allSources.instance());
             assertEquals(List.of(records.instance()), allRecords.instance());

@@ -20,6 +20,7 @@ import io.yupiik.ia.agent.core.configuration.SandboxHelperConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxNetworkConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxUnixConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxUnixSocketBridgeConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -95,7 +96,7 @@ class ReadOnlyGitLocalReceiptTest {
         final var evidence = new TaskToolEvidence();
         final var future = new AtomicReference<FutureTask<Void>>();
         final var interruptPreserved = new AtomicBoolean();
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 // The first synchronous stream event follows launch, before waiting for command completion.
@@ -105,7 +106,7 @@ class ReadOnlyGitLocalReceiptTest {
                     Thread.currentThread().interrupt();
                 }
             }
-        };
+        });
         try (final var bridge = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
                 final var sandbox =
                         new SessionSandbox(config, new PermissionService(configured, project), policy(cap, false))) {
@@ -293,10 +294,10 @@ class ReadOnlyGitLocalReceiptTest {
                 configured.sandbox().macOs(),
                 new SandboxEnvironmentConfiguration(List.of(), Map.of()),
                 new SandboxUnixConfiguration(List.of()));
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         final var evidence = new TaskToolEvidence();
         try (final var bridge = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
                 final var sandbox =

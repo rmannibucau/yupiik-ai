@@ -20,8 +20,8 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -110,12 +110,12 @@ class SubagentInvocationHistoryTest {
                     }
                 })
                 .start()) {
-            container.emit(marker);
+            final var sender = new EventSender(container);
+            sender.emit(marker);
             assertTrue(
                     store.subagentInvocations(session).isEmpty(),
                     "Display fields alone grant no persistence authority");
-            SubagentInvocationHistory.emit(
-                    container, marker, CanonicalKnowledgeAccess.Selection.legacy(), "runtime-child");
+            SubagentInvocationHistory.emit(sender, marker, null, "runtime-child");
         }
         assertEquals(List.of(marker), store.subagentInvocations(session));
         assertTrue(store.load(session).isEmpty());

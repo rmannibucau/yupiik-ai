@@ -17,13 +17,13 @@ package io.yupiik.ia.agent.core.tools;
 
 import static java.util.stream.Collectors.joining;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.codegraph.TaskCodeResolveTool;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.maven.TaskMavenKnowledgeTool;
 import io.yupiik.ia.agent.core.optimize.AfterToolExecutionEvent;
 import io.yupiik.ia.agent.core.optimize.BeforeToolExecutionEvent;
@@ -60,7 +60,7 @@ public class ToolExecutionService {
     private static final Logger LOGGER = Logger.getLogger(ToolExecutionService.class.getName());
 
     private final CodingAgentConfiguration configuration;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final List<OutputProcessor> processors;
     private final CommandOutputPostProcessor commandOutput;
     private final String subagentId;
@@ -69,7 +69,7 @@ public class ToolExecutionService {
 
     public ToolExecutionService(
             final CodingAgentConfiguration configuration,
-            final Emitter emitter,
+            final EventSender emitter,
             final List<OutputProcessor> processors,
             final CommandOutputPostProcessor commandOutput) {
         this(configuration, emitter, processors, commandOutput, null, null);
@@ -77,14 +77,14 @@ public class ToolExecutionService {
 
     public ToolExecutionService(
             final CodingAgentConfiguration configuration,
-            final Emitter emitter,
+            final EventSender emitter,
             final List<OutputProcessor> processors) {
         this(configuration, emitter, processors, null, null, null);
     }
 
     protected ToolExecutionService(
             final CodingAgentConfiguration configuration,
-            final Emitter emitter,
+            final EventSender emitter,
             final List<OutputProcessor> processors,
             final CommandOutputPostProcessor commandOutput,
             final String subagentId,
@@ -94,7 +94,7 @@ public class ToolExecutionService {
 
     private ToolExecutionService(
             final CodingAgentConfiguration configuration,
-            final Emitter emitter,
+            final EventSender emitter,
             final List<OutputProcessor> processors,
             final CommandOutputPostProcessor commandOutput,
             final String subagentId,

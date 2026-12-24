@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
 
 /** Durable, roll-forward two-file publication. The intent contains hashes, never file contents. */
 final class BestieConfigurationFiles {
-    static final ReentrantLock LOCAL = new ReentrantLock();
+    final ReentrantLock local;
     private static final Pattern IDENTITY = Pattern.compile("[0-9a-f]{64}|absent");
     private final BestieProductProfile profile;
     private final BestieConfigurationDocument parser;
@@ -45,6 +45,12 @@ final class BestieConfigurationFiles {
     private final Path overlayStage;
 
     BestieConfigurationFiles(final BestieProductProfile profile, final BestieConfigurationDocument parser) {
+        this(profile, parser, new ReentrantLock());
+    }
+
+    BestieConfigurationFiles(
+            final BestieProductProfile profile, final BestieConfigurationDocument parser, final ReentrantLock local) {
+        this.local = local;
         this.profile = profile;
         this.parser = parser;
         lock = profile.home().resolve("configuration.lock");
@@ -62,10 +68,10 @@ final class BestieConfigurationFiles {
     }
 
     BestieConfigurationService.Documents readPair() {
-        if (LOCAL.isHeldByCurrentThread()) {
+        if (local.isHeldByCurrentThread()) {
             return unlocked();
         }
-        LOCAL.lock();
+        local.lock();
         try {
             rejectSymlink(lock);
             if (!Files.exists(lock, NOFOLLOW_LINKS)) {
@@ -86,7 +92,7 @@ final class BestieConfigurationFiles {
         } catch (final IOException failure) {
             throw new UncheckedIOException("Cannot read Bestie configuration pair", failure);
         } finally {
-            LOCAL.unlock();
+            local.unlock();
         }
     }
 

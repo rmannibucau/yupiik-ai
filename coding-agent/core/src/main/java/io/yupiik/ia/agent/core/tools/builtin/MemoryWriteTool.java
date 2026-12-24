@@ -19,7 +19,6 @@ import static io.yupiik.ia.agent.core.tools.Schemas.str;
 import static io.yupiik.ia.agent.core.tools.ToolArgs.arg;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -91,14 +90,6 @@ public class MemoryWriteTool implements EmbeddedTool {
             return ToolResult.error("fact is required");
         }
         final var global = "global".equalsIgnoreCase(arg(args, "scope") == null ? "project" : arg(args, "scope"));
-        final var canonical = memoryStore.canonicalWrite(
-                global,
-                fact.strip(),
-                context == null ? null : context.projectDir(),
-                context == null ? CanonicalKnowledgeAccess.Selection.legacy() : context.knowledgeSelection());
-        if (canonical != null) {
-            return ToolResult.ok(canonical);
-        }
         final var sessionId = context == null ? null : context.sessionId();
         if (memoryProductionPolicy != null && sessionId != null && !memoryProductionPolicy.enabled(sessionId)) {
             return ToolResult.ok("memory production is disabled for this session - not stored");
@@ -114,10 +105,13 @@ public class MemoryWriteTool implements EmbeddedTool {
         if (stored == null) {
             return ToolResult.error("fact is required");
         }
-        final var added = memoryStore.append(global, List.of(stored), context.projectDir());
-        return added.isEmpty()
-                ? ToolResult.ok("Already remembered (or skipped).")
-                : ToolResult.ok("Remembered (" + (global ? "global" : "project") + "): " + added.get(0));
+        return ToolResult.ok(memoryStore.write(
+                global,
+                fact.strip(),
+                stored,
+                context == null ? null : context.projectDir(),
+                sessionId,
+                context == null ? null : context.turnId()));
     }
 
     private static List<String> splitTopic(final String topic) {

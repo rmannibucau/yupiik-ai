@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
@@ -21,6 +22,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -125,18 +127,25 @@ class BestieForegroundCompletionCleanupTest {
             final var session = f.open();
             final var turn = session.beginTurn();
             final var sideCloses = new AtomicInteger();
-            session.beginSideQuestion(origin -> new SubagentSessionHook.History() {
+            final var side = session.beginSideQuestion(new BestieChildSessions() {
                 @Override
-                public void append(final SessionEntry entry) {
-                    fail("No child evidence is dispatched by this test");
-                }
+                public SubagentSessionHook.History open(
+                        final SubagentSessionHook.Origin origin, final ChildState authority) {
+                    return new SubagentSessionHook.History() {
+                        @Override
+                        public void append(final SessionEntry entry) {
+                            fail("No child evidence is dispatched by this test");
+                        }
 
-                @Override
-                public void close() {
-                    sideCloses.incrementAndGet();
+                        @Override
+                        public void close() {
+                            sideCloses.incrementAndGet();
+                        }
+                    };
                 }
             });
             assertThrows(IllegalArgumentException.class, () -> session.finishTurnOrClose(turn));
+            assertTrue(side.resources().drained());
             assertEquals(1, sideCloses.get());
             assertTrue(f.gate.foregroundGenerationClosed(session.id(), 1));
             assertThrows(IllegalArgumentException.class, session::beginTurn);
@@ -240,8 +249,7 @@ class BestieForegroundCompletionCleanupTest {
             final var providers = new ProviderManager(configuration, mapper);
             final var routes = new BestieForegroundRoutes(providers, mapper);
             destination = routes.destination(settings);
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
             client = new ChatClient(configuration, mapper, providers, clock, null) {
                 @Override
                 public ChatResult chat(
@@ -260,10 +268,10 @@ class BestieForegroundCompletionCleanupTest {
                     throw new AssertionError("Completion cleanup must not dispatch a model request");
                 }
             };
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {}
-            };
+            });
             final var factory = new SessionRuntimeFactory(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
@@ -297,8 +305,7 @@ class BestieForegroundCompletionCleanupTest {
                     sources,
                     adapter,
                     new BestieForegroundOwnership(directory, journal, mapper),
-                    (id, generation, selected, authority) ->
-                            factory.create(id, id, selected.workdir(), false, authority),
+                    (id, generation, selected, authority) -> factory.create(id, id, selected.workdir(), false),
                     store,
                     new BestieForegroundOwnership.TerminationVerifier() {
                         @Override
@@ -314,7 +321,8 @@ class BestieForegroundCompletionCleanupTest {
                         }
                     },
                     clock,
-                    routes);
+                    routes,
+                    new BestieExecutions());
         }
 
         private KnowledgePolicy policy() {

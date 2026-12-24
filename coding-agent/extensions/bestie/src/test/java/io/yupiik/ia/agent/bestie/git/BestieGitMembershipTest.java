@@ -4,6 +4,7 @@
  */
 package io.yupiik.ia.agent.bestie.git;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
@@ -17,6 +18,7 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessions;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
@@ -610,7 +612,7 @@ class BestieGitMembershipTest {
         public final ServiceAdmissionGate gate;
         private final LearningSources sources;
         private final BestieKnowledgeAdapter adapter;
-        private final BestieKnowledgeAdapter.BoundAccess bound;
+        private final BestieKnowledgeAdapter.Snapshot bound;
         private final BestieTaskSessions sessions;
         private final FileSessionStore store;
         private final AtomicInteger credentialLookups = new AtomicInteger();
@@ -642,8 +644,7 @@ class BestieGitMembershipTest {
                     true,
                     true,
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
-            adapter = new BestieKnowledgeAdapter(
-                    config, knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.OFF);
             final var pin = knowledge.pin(
                     KnowledgeRecords.transaction(),
                     "task-pin",
@@ -665,7 +666,8 @@ class BestieGitMembershipTest {
                     (spec, route) -> null,
                     new SecretRedactor(
                             new SecretRegistry(config, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
         }
 
         public BestieTaskSessions.Session open(final RunSpec spec) {

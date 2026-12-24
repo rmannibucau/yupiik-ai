@@ -22,12 +22,13 @@ import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.runtime.BestieChildSessions;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
+import io.yupiik.ia.agent.core.agent.SubagentSessionOpeningEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,12 +54,11 @@ class BestieOwnedServiceScopingTest {
                 final var backups = container.lookup(BestieBackupOperations.class)) {
             assertSame(first.instance(), second.instance());
             // Calling the lazy proxy must construct the validated service, not use inert proxy fields.
-            assertEquals(
-                    "Child evidence requires explicit Bestie child authority",
-                    assertThrows(
-                                    IllegalArgumentException.class,
-                                    () -> first.instance().open(fixture.legacyOrigin()))
-                            .getMessage());
+            first.instance()
+                    .opening(new SubagentSessionOpeningEvent(
+                            fixture.legacyOrigin(),
+                            false,
+                            ignored -> fail("Unregistered sessions must not attach Bestie history")));
             assertFalse(Files.exists(fixture.store.dir()));
             assertFalse(Files.exists(fixture.profile.home().resolve("state/journal")));
             assertEquals(
@@ -81,14 +81,16 @@ class BestieOwnedServiceScopingTest {
                     "Child sessions require private Bestie storage",
                     assertThrows(
                                     IllegalArgumentException.class,
-                                    () -> children.instance().open(fixture.legacyOrigin()))
+                                    () -> children.instance()
+                                            .opening(new SubagentSessionOpeningEvent(
+                                                    fixture.legacyOrigin(), false, ignored -> {})))
                             .getMessage());
             assertFalse(Files.exists(fixture.store.dir()));
         }
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 1, 2, 3, 4, 5, 6, 7})
+    @ValueSource(ints = {0, 1, 2, 3, 4, 5, 6, 7, 8})
     void childRealConstructorRequiresEveryDependency(final int missing) throws Exception {
         try (final var fixture = new Fixture()) {
             assertThrows(
@@ -101,7 +103,8 @@ class BestieOwnedServiceScopingTest {
                             missing == 4 ? null : fixture.mapper,
                             missing == 5 ? null : fixture.clock,
                             missing == 6 ? null : fixture.configuration,
-                            missing == 7 ? null : fixture.profile));
+                            missing == 7 ? null : fixture.profile,
+                            missing == 8 ? null : new BestieExecutions()));
             assertFalse(Files.exists(fixture.store.dir()));
         }
     }
@@ -150,12 +153,7 @@ class BestieOwnedServiceScopingTest {
 
         private SubagentSessionHook.Origin legacyOrigin() {
             return new SubagentSessionHook.Origin(
-                    "parent",
-                    "child",
-                    "turn",
-                    directory,
-                    new ChatSettings("p", "m", null, null),
-                    CanonicalKnowledgeAccess.Selection.legacy());
+                    "parent", "child", "turn", directory, new ChatSettings("p", "m", null, null), null);
         }
 
         private RuntimeContainer container(final BestieProductProfile selectedProfile) {
@@ -164,6 +162,7 @@ class BestieOwnedServiceScopingTest {
                         @Override
                         public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
                             return (runtime, bean) -> bean.type() == BestieChildSessions.class
+                                    || bean.type() == BestieExecutions.class
                                     || bean.type() == BestieBackupOperations.class
                                     || bean instanceof ProvidedInstanceBean<?>;
                         }

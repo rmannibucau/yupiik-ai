@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -157,10 +158,10 @@ class StableV1IntegrationTest {
         private final JsonMapper mapper = CodecsTest.mapper();
         private final OptionTestSupport support;
         private final Store store = new Store();
-        private final ShellRegistry shells = new ShellRegistry(new Emitter() {
+        private final ShellRegistry shells = new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         private final Map<String, SessionRuntime> runtimes = new ConcurrentHashMap<>();
         private final Map<String, ToolRegistry> registries = new ConcurrentHashMap<>();
         private final BlockingQueue<Turn> turns = new LinkedBlockingQueue<>();

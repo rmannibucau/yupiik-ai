@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -14,13 +15,11 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieRuntimeConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
@@ -30,8 +29,8 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
@@ -65,7 +64,8 @@ class BestieTaskChildSessionsTest {
                                 bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                     }
 
                     @Override
@@ -95,8 +95,7 @@ class BestieTaskChildSessionsTest {
                     true,
                     true,
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
-            final var adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
             final var pin = knowledge.pin(
                     KnowledgeRecords.transaction(),
                     "task-pin",
@@ -132,7 +131,8 @@ class BestieTaskChildSessionsTest {
                     (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             Files.writeString(
                     directory.resolve("configuration.json"), "{\"bestie\":{\"learning\":{\"enabled\":true}}}");
             final var childProfile = new BestieProductProfile(
@@ -152,17 +152,14 @@ class BestieTaskChildSessionsTest {
                             mapper,
                             new BestieRuntimeConfiguration(
                                     configuration.storageHome(), configuration.memory(), configuration.skills())),
-                    childProfile);
+                    childProfile,
+                    new BestieExecutions());
             final var settings = new ChatSettings("p", "m", null, null);
             try (final var root = sessions.open(spec, bound, settings, () -> true)) {
-                final var child = root.child("runtime-child", "turn", "untrusted-policy");
-                try (final var history = children.open(new SubagentSessionHook.Origin(
-                        root.id(),
-                        "runtime-child",
-                        "turn",
-                        directory,
-                        settings,
-                        CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
+                final var child = root.child("runtime-child", "turn");
+                try (final var history = children.open(
+                        new SubagentSessionHook.Origin(root.id(), "runtime-child", "turn", directory, settings, null),
+                        child)) {
                     history.append(SessionEntry.of(1, "user", "first", null, null, null));
                     history.append(SessionEntry.of(2, "assistant", "second", null, null, null));
                     child.checkActive(); // Evidence boundary updates alone do not change authority.
@@ -187,7 +184,7 @@ class BestieTaskChildSessionsTest {
                             KnowledgePolicy.Use.REUSE,
                             clock.instant()));
                     assertThrows(IllegalArgumentException.class, child::checkActive);
-                    assertThrows(IllegalArgumentException.class, () -> child.child("grandchild", "turn", "ignored"));
+                    assertThrows(IllegalArgumentException.class, () -> child.child("grandchild", "turn"));
                     assertThrows(
                             IllegalArgumentException.class,
                             () -> history.append(SessionEntry.of(3, "user", "late", null, null, null)));

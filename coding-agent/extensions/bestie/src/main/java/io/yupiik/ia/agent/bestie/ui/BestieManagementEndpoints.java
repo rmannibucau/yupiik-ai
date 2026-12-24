@@ -28,7 +28,6 @@ import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -58,7 +57,7 @@ public final class BestieManagementEndpoints {
     private final BestieManagement.Owner owner;
     private final JsonMapper mapper;
     private final Supplier<BestieConfigurationService> configuration;
-    private final Supplier<Path> ownerHome;
+    private final Supplier<ServiceAdmissionGate> ownerGate;
 
     public BestieManagementEndpoints(
             final BestieManagement management,
@@ -94,9 +93,9 @@ public final class BestieManagementEndpoints {
             final Supplier<BestieConfigurationService> configuration,
             final BiPredicate<String, String> permits,
             final Consumer<String> revoke,
-            final Supplier<Path> ownerHome) {
+            final Supplier<ServiceAdmissionGate> ownerGate) {
         this.configuration = configuration;
-        this.ownerHome = ownerHome;
+        this.ownerGate = ownerGate;
         this.mapper = mapper;
         this.management = management;
         this.permits = permits;
@@ -232,7 +231,7 @@ public final class BestieManagementEndpoints {
         if (!"1".equals(request.header("x-bestie-owner-restore"))) {
             return completedFuture(error(400, "owner-restore-header-required"));
         }
-        if (ownerHome == null) {
+        if (ownerGate == null) {
             return completedFuture(error(503, "owner-restore-unavailable"));
         }
         return body(request)
@@ -250,10 +249,9 @@ public final class BestieManagementEndpoints {
                         return error(400, "invalid-owner-restore-confirmation");
                     }
                     try {
-                        final var home = ownerHome.get().toAbsolutePath().normalize();
-                        ServiceAdmissionGate.privatePath(home, true);
-                        final var client = new ServiceControlClient(new ServiceAdmissionGate(
-                                home, new BestieJournal(home.resolve("state/journal")), mapper));
+                        final var gate = ownerGate.get();
+                        ServiceAdmissionGate.privatePath(gate.home(), true);
+                        final var client = new ServiceControlClient(gate);
                         final var result = apply
                                 ? client.restoreAdmissions(
                                         (String) data.get("generation"),
@@ -291,7 +289,7 @@ public final class BestieManagementEndpoints {
         if (!"1".equals(request.header("x-bestie-owner-unblock"))) {
             return completedFuture(error(400, "owner-unblock-header-required"));
         }
-        if (ownerHome == null) {
+        if (ownerGate == null) {
             return completedFuture(error(503, "owner-unblock-unavailable"));
         }
         if (!RUN_ID.matcher(run).matches()) {
@@ -318,9 +316,9 @@ public final class BestieManagementEndpoints {
                             return error(400, "invalid-owner-unblock-confirmation");
                         }
                         result = OwnerOrphanRecovery.apply(
-                                ownerHome.get(), run, exactGeneration, token, ORPHAN_ACCEPTANCE);
+                                ownerGate.get(), run, exactGeneration, token, ORPHAN_ACCEPTANCE);
                     } else {
-                        result = OwnerOrphanRecovery.check(ownerHome.get(), run, exactGeneration);
+                        result = OwnerOrphanRecovery.check(ownerGate.get(), run, exactGeneration);
                     }
                     if (!(result.get("reason") instanceof String reason)
                             || reason.isBlank()

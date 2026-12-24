@@ -17,11 +17,11 @@ package io.yupiik.ia.agent.core.memory;
 
 import static java.util.stream.Collectors.toList;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
@@ -69,7 +69,7 @@ public class MemoryCompactor {
     private final MemoryStore memoryStore;
     private final ProviderManager providerManager;
     private final UsageTracker usageTracker;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final String sessionId;
     private final AtomicLong lastRun = new AtomicLong();
     private final AtomicBoolean running = new AtomicBoolean();
@@ -90,7 +90,7 @@ public class MemoryCompactor {
             final MemoryStore memoryStore,
             final ProviderManager providerManager,
             final UsageTracker usageTracker,
-            final Emitter emitter,
+            final EventSender emitter,
             final String sessionId) {
         this.chatClient = chatClient;
         this.configuration = configuration;
@@ -108,16 +108,21 @@ public class MemoryCompactor {
      */
     /** Checks and compacts only the selected session project; null preserves the configured default. */
     public String maybeCompact(final ChatSettings settings, final Path root) {
+        return maybeCompact(settings, root, sessionId);
+    }
+
+    public String maybeCompact(final ChatSettings settings, final Path root, final String sessionId) {
         Objects.requireNonNull(root, "workdir");
         if (configuration == null
-                || CanonicalKnowledgeAccess.installed(configuration)
                 || !configuration.memory().compactEnabled()
                 || !configuration.memory().enabled()) {
             return null;
         }
         final var now = System.currentTimeMillis();
         final var last = lastRun.get();
-        if (now - last < MIN_INTERVAL_MS || !lastRun.compareAndSet(last, now)) {
+        if (now - last < MIN_INTERVAL_MS
+                || MemoryBackgroundEvent.isVetoed(emitter, sessionId, root, MemoryBackgroundEvent.Kind.COMPACTION)
+                || !lastRun.compareAndSet(last, now)) {
             return null;
         }
         final var file = memoryStore.projectMemoryFile(root);
@@ -125,7 +130,7 @@ public class MemoryCompactor {
             if (!Files.isRegularFile(file) || Files.size(file) < THRESHOLD_BYTES) {
                 return null; // below the threshold: nothing to gain
             }
-            return compactNow(false, ChatSettings.EMPTY, root);
+            return compactNow(false, ChatSettings.EMPTY, root, sessionId);
         } catch (final IOException e) {
             LOGGER.log(Level.FINE, "memory compaction threshold check failed", e);
             return null;
@@ -139,20 +144,15 @@ public class MemoryCompactor {
      */
     /** Manual compaction of the selected project, including its backup and state file. */
     public String compactNow(final Path root) {
-        if (CanonicalKnowledgeAccess.installed(configuration)) {
-            return "unsupported-operation: canonical knowledge must be edited through publication";
-        }
-        return compactNow(true, ChatSettings.EMPTY, root);
+        return compactNow(root, sessionId);
     }
 
-    public String compactNow(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
-        Objects.requireNonNull(selection, "knowledgeSelection");
-        return selection.canonicalRequired()
-                ? "unsupported-operation: canonical knowledge must be edited through publication"
-                : compactNow(root);
+    public String compactNow(final Path root, final String sessionId) {
+        return compactNow(true, ChatSettings.EMPTY, root, sessionId);
     }
 
-    private String compactNow(final boolean manual, final ChatSettings settings, final Path root) {
+    private String compactNow(
+            final boolean manual, final ChatSettings settings, final Path root, final String sessionId) {
         Objects.requireNonNull(root, "workdir");
         // Recheck at the work boundary too, including calls from queued extraction work.
         // Manual compaction remains an explicit operation independent of the automatic policy.
@@ -166,11 +166,11 @@ public class MemoryCompactor {
             return "memory compaction already running";
         }
         try {
-            final var content = memoryStore.readProject(root);
+            final var content = memoryStore.readProjectForCompaction(root, sessionId);
             if (content == null || content.isBlank()) {
                 return manual ? "no project memory to compact" : null;
             }
-            final var rewritten = rewrite(content, settings, root);
+            final var rewritten = rewrite(content, settings, root, sessionId);
             if (rewritten == null || rewritten.isBlank()) {
                 return manual ? "memory compaction produced no output; left untouched" : null;
             }
@@ -217,7 +217,9 @@ public class MemoryCompactor {
                 // not enough reduction: a poor rewrite would only churn the file
                 return manual ? "memory compaction kept the file (reduction below 20%)" : null;
             }
-            memoryStore.replace(false, bullets, root);
+            if (memoryStore.replace(false, bullets, root, sessionId) < 0) {
+                return manual ? "memory compaction left the file untouched" : null;
+            }
             writeState(beforeBytes, afterBytes, root);
             return "memory compacted: "
                     + beforeBytes
@@ -231,7 +233,7 @@ public class MemoryCompactor {
         }
     }
 
-    private String rewrite(final String content, final ChatSettings settings, final Path root) {
+    private String rewrite(final String content, final ChatSettings settings, final Path root, final String sessionId) {
         // provider-level override (blank = this provider's own model, "inherit" = the global
         // chain) then the global resolvedMemory chain, kept routable so the rewrite is not
         // routed to a session's provider that does not host the model
@@ -288,12 +290,16 @@ public class MemoryCompactor {
             }
             LOGGER.log(Level.FINE, "memory compaction LLM call failed", e);
             LOGGER.info("memory compaction failed; run /memory compact to retry");
-            emitNotice("memory compaction failed: " + e.getMessage() + " - run /memory compact to retry", e, root);
+            emitNotice(
+                    "memory compaction failed: " + e.getMessage() + " - run /memory compact to retry",
+                    e,
+                    root,
+                    sessionId);
             return null;
         }
     }
 
-    private void emitNotice(final String message, final Throwable cause, final Path root) {
+    private void emitNotice(final String message, final Throwable cause, final Path root, final String sessionId) {
         if (emitter != null) {
             emitter.emit(new AgentEvent.Notice(
                     AgentEvent.Notice.Level.WARN, message, null, sessionId, null, null, cause, root));

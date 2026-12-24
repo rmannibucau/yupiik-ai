@@ -9,7 +9,6 @@ package io.yupiik.ia.agent.bestie.bootstrap;
 import static java.util.stream.Collectors.toSet;
 
 import io.yupiik.fusion.framework.api.configuration.Configuration;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
@@ -51,6 +50,7 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
@@ -67,7 +67,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 
 /** Lazy composition only. Inspection never starts the control socket, scheduler or a worker. */
@@ -230,7 +229,7 @@ public class BestieControllerProducer {
             final BestieGitService git,
             final BestieCustomTools customTools,
             final Configuration configuration,
-            final Emitter emitter) {
+            final EventSender emitter) {
         final int maxWorkers;
         try {
             maxWorkers = configuration.get(MAX_WORKERS).map(Integer::parseInt).orElse(1);
@@ -304,34 +303,52 @@ public class BestieControllerProducer {
 
     @Bean
     @ApplicationScoped
-    public BestieRoutineMaintenance routineMaintenance(
-            final BestieJournal journal,
-            final ReportService reports,
-            final BestieRunRetention runs,
-            final BestieTaskSessionRetention sessions,
-            final BestieForegroundSessionRetention foreground,
+    public BestieController.MaintenanceFactory routineMaintenance(
+            final BestieJournal primary,
+            final ReportService reporting,
+            final FileSessionStore store,
             final Clock clock,
             final JsonMapper mapper,
             final BestieCoordinator coordinator,
             final InboxService inbox,
-            final BestieOwnedSessionPurge transcripts,
             final BestieConfigurationService configuration) {
-        return new BestieRoutineMaintenance(
-                journal,
-                reports,
-                runs,
-                sessions,
-                foreground,
-                clock,
-                () -> {
-                    final var retention = configuration.resolve().settings().retention();
-                    return retention == null
-                            ? RetentionRules.defaults()
-                            : new RetentionRules(
-                                    Duration.parse(retention.maxAge()),
-                                    retention.maxSnapshotsInspectedPerRunPerCycle());
-                },
-                new TaskRunCleanup(journal, mapper, runs, coordinator, reports, inbox, transcripts));
+        return pending -> {
+            final var journal = primary.forMaintenance(pending);
+            final var gate = new ServiceAdmissionGate(coordinator.serviceGate().home(), journal, mapper);
+            final var records = new KnowledgeRecords(journal, mapper);
+            final var sources = new LearningSources(records, mapper);
+            final var runs = runRetention(journal, mapper, clock);
+            final var sessions = taskSessionRetention(journal, records, sources, store, gate, mapper, clock, runs);
+            final var foreground = foregroundSessionRetention(records, sources, store, gate, mapper, clock);
+            final var transcripts = BestieOwnedSessionPurge.forFileStore(records, gate, store);
+            final var reports = reporting.forMaintenance(journal);
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    reports,
+                    runs,
+                    sessions,
+                    foreground,
+                    clock,
+                    () -> {
+                        final var retention = configuration.resolve().settings().retention();
+                        return retention == null
+                                ? RetentionRules.defaults()
+                                : new RetentionRules(
+                                        Duration.parse(retention.maxAge()),
+                                        retention.maxSnapshotsInspectedPerRunPerCycle());
+                    },
+                    new TaskRunCleanup(
+                            journal,
+                            mapper,
+                            runs,
+                            coordinator,
+                            reports,
+                            inbox.forMaintenance(journal),
+                            transcripts,
+                            pending));
+            return new BestieController.MaintenanceActions(
+                    maintenance, maintenance::nextDeadline, maintenance::compactOnStartup);
+        };
     }
 
     @Bean
@@ -353,11 +370,10 @@ public class BestieControllerProducer {
             final BestieLearningSchedule learningSchedule,
             final BestieJournal journal,
             final JsonMapper mapper,
-            final BestieRoutineMaintenance maintenance,
+            final BestieController.MaintenanceFactory maintenance,
             final ReportPrivacyService reportPrivacy,
             final ServiceControlServer lifecycle) {
         final var observation = new BestieIdleObservation(journal, mapper, coordinator::snapshot);
-        final var privacyRetry = new AtomicBoolean();
         return new BestieController(
                 coordinator,
                 delivery,
@@ -386,16 +402,14 @@ public class BestieControllerProducer {
                         throw new UncheckedIOException(failure);
                     }
                 },
-                () -> {
-                    final var recovered = reportPrivacy.recover(16);
-                    privacyRetry.set(recovered.size() == 16
-                            || recovered.stream().anyMatch(progress -> !"complete".equals(progress.status())));
-                    maintenance.run();
-                },
                 lifecycle,
                 current -> learning.tick(
                         () -> current.getAsBoolean() ? observation.get() : BestieLearningLifecycle.Idle.UNKNOWN),
-                () -> privacyRetry.get() ? Instant.MIN : maintenance.nextDeadline(),
-                maintenance::compactOnStartup);
+                () -> {
+                    final var recovered = reportPrivacy.recover(16);
+                    return recovered.size() == 16
+                            || recovered.stream().anyMatch(progress -> !"complete".equals(progress.status()));
+                },
+                maintenance);
     }
 }

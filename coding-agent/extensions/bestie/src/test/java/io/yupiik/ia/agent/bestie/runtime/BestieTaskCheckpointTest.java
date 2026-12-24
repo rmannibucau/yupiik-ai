@@ -29,16 +29,18 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.TodoPromptResolver;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
+import io.yupiik.ia.agent.core.session.BeforeTurnEvent;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
+import io.yupiik.ia.agent.core.session.TurnEvidenceEvent;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
@@ -101,7 +103,8 @@ class BestieTaskCheckpointTest {
                                 bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                     }
 
                     @Override
@@ -261,12 +264,22 @@ class BestieTaskCheckpointTest {
         final var closed = new AtomicInteger();
         final var traces = new ArrayList<Trace>();
         final var events = new ArrayList<>();
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 events.add(event);
+                final String sessionId =
+                        switch (event) {
+                            case BeforeTurnEvent turn -> turn.sessionId();
+                            case TurnEvidenceEvent turn -> turn.sessionId();
+                            default -> null;
+                        };
+                traces.stream()
+                        .filter(trace -> trace.session.equals(sessionId))
+                        .findFirst()
+                        .ifPresent(trace -> trace.observe(event));
             }
-        };
+        });
         final var client = new ChatClient(configuration, mapper, providers, Clock.systemUTC(), null) {
             @Override
             public Message stream(
@@ -381,8 +394,7 @@ class BestieTaskCheckpointTest {
                 final var id = "invocation-" + traces.size();
                 final var trace = new Trace(id);
                 traces.add(trace);
-                final var runtime =
-                        core.create(id, id, root, false, CanonicalKnowledgeAccess.Selection.canonicalRequired(trace));
+                final var runtime = core.create(id, id, root, false);
                 runtime.updateChatSettings(new ChatSettings("p", "m", null, null));
                 return new AgentWorkerRuntime.Scope() {
                     @Override
@@ -545,7 +557,7 @@ class BestieTaskCheckpointTest {
         return new TaskOutcome(TaskOutcome.Status.COMPLETED, "done", List.of(), List.of(), null, null, null);
     }
 
-    private static final class Trace implements CanonicalKnowledgeAccess.Access, SessionEvidence {
+    private static final class Trace implements SessionEvidence {
         private final String session;
         private final List<String> turns = new ArrayList<>();
         private final List<SessionEntry> entries = new ArrayList<>();
@@ -555,20 +567,16 @@ class BestieTaskCheckpointTest {
             this.session = session;
         }
 
-        @Override
-        public boolean requiresExplicitTurn() {
-            return true;
-        }
-
-        @Override
-        public void checkActive() {}
-
-        @Override
-        public CanonicalKnowledgeAccess.Access turn(final String session, final String turn) {
-            assertEquals(this.session, session);
-            assertEquals("invocation", turn);
-            turns.add(turn);
-            return this;
+        private void observe(final Object event) {
+            if (event instanceof BeforeTurnEvent turn) {
+                assertEquals(session, turn.sessionId());
+                assertEquals("invocation", turn.turnId());
+                turns.add(turn.turnId());
+            } else if (event instanceof TurnEvidenceEvent turn) {
+                assertEquals(session, turn.sessionId());
+                assertEquals("invocation", turn.turnId());
+                turn.respond(this);
+            }
         }
 
         @Override
@@ -580,16 +588,6 @@ class BestieTaskCheckpointTest {
         @Override
         public TurnToolResources toolResources() {
             return resources;
-        }
-
-        @Override
-        public String memory(final boolean global, final Path workdir) {
-            return "";
-        }
-
-        @Override
-        public String write(final boolean global, final String fact, final Path workdir) {
-            return "denied";
         }
     }
 }

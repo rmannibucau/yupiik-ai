@@ -13,14 +13,16 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ToolCall;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
+import io.yupiik.ia.agent.core.memory.MemoryReadEvent;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
+import io.yupiik.ia.agent.core.memory.MemoryWriteEvent;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
@@ -35,6 +37,7 @@ import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.tools.TurnToolResources;
+import io.yupiik.ia.agent.core.tools.builtin.MemoryWriteTool;
 import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
@@ -47,10 +50,9 @@ import java.time.Clock;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -73,10 +75,10 @@ class SubagentExecutionTest {
     @TempDir
     Path scratchRoot;
 
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {}
-    };
+    });
 
     @ParameterizedTest
     @ValueSource(
@@ -100,7 +102,28 @@ class SubagentExecutionTest {
         final var historyEntries = new CopyOnWriteArrayList<SessionEntry>();
         final var cancelled = new AtomicBoolean();
         final var rootUsage = new UsageTracker(providers, null, null, Clock.systemUTC());
-        final var pin = CanonicalKnowledgeAccess.Selection.canonicalRequired(new Authority(0, true));
+        final var authority = new Authority();
+        final var depthBySession = new ConcurrentHashMap<String, Integer>();
+        depthBySession.put("parent", 0);
+        final var events = AgentEventTestSupport.forwardTo(event -> {
+            switch (event) {
+                case SubagentSessionOpeningEvent opened -> {
+                    if (!opened.qualified()) {
+                        throw new IllegalStateException("Children require explicit qualified child execution");
+                    }
+                    final var depth = depthBySession.get(opened.origin().parentSession());
+                    if (depth >= 2) {
+                        throw new SecurityException("Child depth ceiling reached");
+                    }
+                    depthBySession.put(opened.origin().session(), depth + 1);
+                }
+                case MemoryReadEvent read -> read.respond("canonical memory " + depthBySession.get(read.sessionId()));
+                case MemoryWriteEvent write -> write.handle(() -> "denied");
+                default -> {}
+            }
+        });
+        final var memory = new MemoryStore(configuration, events);
+        final var writer = new MemoryWriteTool(memory, null);
         final var sandboxClosed = new AtomicInteger();
         final var scratch = Files.createTempDirectory(scratchRoot, "child-scratch-");
         final Sandbox sandbox = "startup".equals(scenario)
@@ -131,18 +154,24 @@ class SubagentExecutionTest {
             @Override
             public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
                 seen.add(context);
-                final var authority = context.knowledgeSelection().access();
-                final var depth = authority.memory(false, root).endsWith("2") ? 2 : 1;
+                final var depth = depthBySession.get(context.sessionId());
                 assertNull(context.artifactOutput());
                 assertNotNull(context.subagentExecution());
                 assertSame(qualified, context.subagentExecution().client());
                 assertSame(rootUsage, context.subagentExecution().rootUsage());
-                assertEquals("denied", authority.write(false, "fact", root));
+                assertEquals(
+                        "denied",
+                        writer.execute(Map.of("fact", "fact"), context).output());
                 if (depth == 2) {
                     final var denied =
                             registry.start(context.sessionId(), "too deep").orElseThrow();
                     runner.get().runAsync(denied, null, null, null, context, () -> false);
-                    assertTrue(denied.isDone());
+                    try {
+                        denied.awaitResult();
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(e);
+                    }
                     assertFalse(denied.result().success());
                     assertTrue(denied.result().error().contains("depth ceiling"));
                 } else if (depth == 1 && "qualified".equals(scenario)) {
@@ -217,8 +246,8 @@ class SubagentExecutionTest {
                     },
                     configuration,
                     null,
-                    new MemoryStore(configuration),
-                    NOOP,
+                    memory,
+                    events,
                     mapper,
                     null,
                     providers,
@@ -233,7 +262,7 @@ class SubagentExecutionTest {
                     new BackoffSleeper(),
                     null,
                     null));
-            final var turn = pin.turn("parent", "remember");
+            final var turn = "remember";
             final var context = new ToolContext(
                     "parent",
                     null,
@@ -254,10 +283,9 @@ class SubagentExecutionTest {
                     null,
                     tools,
                     null,
-                    turn.selection(),
                     turn,
                     null);
-            final var capability = new SubagentExecution(qualified, executions, rootUsage, pin, sandbox);
+            final var capability = new SubagentExecution(qualified, executions, rootUsage, sandbox);
             final var state = registry.start("parent", "child").orElseThrow();
             runner.get()
                     .runAsync(
@@ -267,7 +295,7 @@ class SubagentExecutionTest {
                             null,
                             "missing".equals(scenario)
                                     ? context
-                                    : context.withSubagentExecution(capability.forTurn(turn, "parent")),
+                                    : context.withSubagentExecution(capability.forTurn(turn, "parent", authority)),
                             cancelled::get);
             state.awaitResult();
             if ("qualified".equals(scenario)) {
@@ -286,9 +314,9 @@ class SubagentExecutionTest {
                 assertEquals(
                         Set.of("canonical memory 1", "canonical memory 2"),
                         seen.stream()
-                                .map(c -> c.knowledgeSelection().access().memory(false, root))
+                                .map(c -> memory.readProject(root, c.sessionId()))
                                 .collect(Collectors.toSet()));
-                final var resources = ((Authority) turn.selection().access()).resources;
+                final var resources = authority.toolResources();
                 resources.close();
                 assertTrue(resources.drained());
             } else {
@@ -328,7 +356,7 @@ class SubagentExecutionTest {
                 {"storageHome":"%s","workingDir":"%s","mode":"BUILD","tools":{},
                  "optimize":{},"compression":{},"llm":{"maxIterations":4},"pruning":{},"todos":{}}
                 """.formatted(root, root));
-        final var pin = CanonicalKnowledgeAccess.Selection.canonicalRequired(new Authority(0, true));
+        final var authority = new Authority();
         final var sandbox = new DisabledSandbox(root);
         final var usage = new UsageTracker(null, null, null, Clock.systemUTC());
         final var client = new ChatClient() {};
@@ -368,25 +396,24 @@ class SubagentExecutionTest {
                 () -> Set.of("probe"),
                 () -> ChatSettings.EMPTY,
                 () -> false,
-                sandbox,
-                pin);
-        final var turn = pin.turn("parent", "remember");
+                sandbox);
+        final var turn = "remember";
         final var unqualified = execution.runTool(call(), () -> false, ChatSettings.EMPTY, turn);
         assertTrue(unqualified.success(), unqualified.output());
         assertNull(seen.get().subagentExecution());
-        final var capability = new SubagentExecution(client, service, usage, pin, sandbox);
+        final var capability = new SubagentExecution(client, service, usage, sandbox);
         assertThrows(
                 IllegalArgumentException.class,
-                () -> capability.checkBinding(new ChatClient() {}, service, usage, pin, sandbox));
+                () -> capability.checkBinding(new ChatClient() {}, service, usage, sandbox));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> execution.subagentExecution(new SubagentExecution(
-                        client, new ToolExecutionService(configuration, NOOP, List.of()), usage, pin, sandbox)));
+                        client, new ToolExecutionService(configuration, NOOP, List.of()), usage, sandbox)));
         execution.subagentExecution(capability);
         assertThrows(IllegalStateException.class, () -> execution.subagentExecution(capability));
         assertTrue(
                 execution.runTool(call(), () -> false, ChatSettings.EMPTY, turn).success());
-        assertSame(turn.selection(), seen.get().knowledgeSelection());
+        assertEquals(turn, seen.get().turnId());
         assertSame(client, seen.get().subagentExecution().client());
         assertSame(service, seen.get().subagentExecution().tools());
         assertSame(usage, seen.get().subagentExecution().rootUsage());
@@ -401,28 +428,27 @@ class SubagentExecutionTest {
         final var service = new ToolExecutionService(configuration, NOOP, List.of());
         final var usage = new UsageTracker(null, null, null, Clock.systemUTC());
         final var sandbox = new DisabledSandbox(root);
-        final var pin = CanonicalKnowledgeAccess.Selection.canonicalRequired(new Authority(0, true));
-        final var execution = new SubagentExecution(new ChatClient() {}, service, usage, pin, sandbox);
+        final var execution = new SubagentExecution(new ChatClient() {}, service, usage, sandbox);
         for (var i = 0; i < 50; i++) {
-            final var turn = pin.turn("parent", "turn-" + i);
-            final var scoped = execution.forTurn(turn, "parent");
+            final var turn = "turn-" + i;
+            final var authority = new Authority();
+            final var scoped = execution.forTurn(turn, "parent", authority);
             final var context = childContext(usage, sandbox, turn);
             final var state = new SubagentRegistry.SubagentState("child-" + i, "parent", "task", 0);
             final var child = scoped.prepareChild(context, state, entry -> {});
-            assertNotNull(child.knowledge());
             child.completed();
             child.completed();
             child.close();
             assertTrue(child.terminated());
             assertFalse(state.isCancelled());
-            assertThrows(IllegalStateException.class, child::knowledge);
             assertThrows(IllegalStateException.class, () -> child.bind(usage, sandbox));
-            final var resources = ((SessionEvidence) turn.selection().access()).toolResources();
+            final var resources = authority.toolResources();
             resources.close();
             assertTrue(resources.drained());
         }
-        final var turn = pin.turn("parent", "live");
-        final var scoped = execution.forTurn(turn, "parent");
+        final var turn = "live";
+        final var authority = new Authority();
+        final var scoped = execution.forTurn(turn, "parent", authority);
         final var state = new SubagentRegistry.SubagentState("live", "parent", "task", 0);
         final var child = scoped.prepareChild(childContext(usage, sandbox, turn), state, entry -> {});
         assertThrows(IllegalStateException.class, execution::closeChildren);
@@ -442,13 +468,13 @@ class SubagentExecutionTest {
                 """.formatted(root, root));
         final var usage = new UsageTracker(null, null, null, Clock.systemUTC());
         final var sandbox = new DisabledSandbox(root);
-        final var pin = CanonicalKnowledgeAccess.Selection.canonicalRequired(new Authority(0, true));
+        final var authority = new Authority();
         final var execution = new SubagentExecution(
-                new ChatClient() {}, new ToolExecutionService(configuration, NOOP, List.of()), usage, pin, sandbox);
+                new ChatClient() {}, new ToolExecutionService(configuration, NOOP, List.of()), usage, sandbox);
         for (var i = 0; i < 25; i++) {
-            final var turn = pin.turn("parent", "closed-" + i);
-            ((SessionEvidence) turn.selection().access()).toolResources().close();
-            final var scoped = execution.forTurn(turn, "parent");
+            final var turn = "closed-" + i;
+            authority.toolResources().close();
+            final var scoped = execution.forTurn(turn, "parent", authority);
             final var state = new SubagentRegistry.SubagentState("failed-" + i, "parent", "task", 0);
             assertThrows(
                     IllegalStateException.class,
@@ -457,69 +483,7 @@ class SubagentExecutionTest {
         execution.closeChildren();
     }
 
-    @Test
-    void closeDuringChildDerivationCannotPublishAnUnownedChild(final JsonMapper mapper) throws Exception {
-        final var configuration = mapper.fromString(CodingAgentConfiguration.class, """
-                {"storageHome":"%s","workingDir":"%s","mode":"BUILD","tools":{}}
-                """.formatted(root, root));
-        final var usage = new UsageTracker(null, null, null, Clock.systemUTC());
-        final var sandbox = new DisabledSandbox(root);
-        final var service = new ToolExecutionService(configuration, NOOP, List.of());
-        try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            for (var i = 0; i < 25; i++) {
-                final var entered = new CountDownLatch(1);
-                final var release = new CountDownLatch(1);
-                final var authority = new Authority(0, true, () -> {
-                    entered.countDown();
-                    try {
-                        assertTrue(release.await(5, TimeUnit.SECONDS));
-                    } catch (final InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException(interrupted);
-                    }
-                });
-                final var pin = CanonicalKnowledgeAccess.Selection.canonicalRequired(authority);
-                final var execution = new SubagentExecution(new ChatClient() {}, service, usage, pin, sandbox);
-                final var context = new ToolContext(
-                        "parent",
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        usage,
-                        null,
-                        () -> false,
-                        ChatSettings.EMPTY,
-                        () -> false,
-                        root,
-                        sandbox,
-                        -1,
-                        null,
-                        null,
-                        null,
-                        null,
-                        pin,
-                        null,
-                        null);
-                final var state = new SubagentRegistry.SubagentState("racing", "parent", "task", 0);
-                final var construction = executor.submit(() -> assertThrows(
-                        IllegalStateException.class, () -> execution.prepareChild(context, state, entry -> {})));
-                try {
-                    assertTrue(entered.await(5, TimeUnit.SECONDS));
-                    execution.closeChildren();
-                } finally {
-                    release.countDown();
-                }
-                construction.get(5, TimeUnit.SECONDS);
-                execution.closeChildren();
-            }
-        }
-    }
-
-    private ToolContext childContext(
-            final UsageTracker usage, final Sandbox sandbox, final CanonicalKnowledgeAccess.Turn turn) {
+    private ToolContext childContext(final UsageTracker usage, final Sandbox sandbox, final String turn) {
         return new ToolContext(
                 "parent",
                 null,
@@ -540,7 +504,6 @@ class SubagentExecutionTest {
                 null,
                 null,
                 null,
-                turn.selection(),
                 turn,
                 null);
     }
@@ -612,53 +575,8 @@ class SubagentExecutionTest {
         }
     }
 
-    private static final class Authority implements CanonicalKnowledgeAccess.Access, SessionEvidence {
-        private final int depth;
-        private final boolean remember;
-        private final Runnable childDerivation;
+    private static final class Authority implements SessionEvidence {
         private final TurnToolResources resources = new TurnToolResources();
-
-        private Authority(final int depth, final boolean remember) {
-            this(depth, remember, () -> {});
-        }
-
-        private Authority(final int depth, final boolean remember, final Runnable childDerivation) {
-            this.depth = depth;
-            this.remember = remember;
-            this.childDerivation = childDerivation;
-        }
-
-        @Override
-        public boolean requiresExplicitTurn() {
-            return true;
-        }
-
-        @Override
-        public CanonicalKnowledgeAccess.Access turn(final String session, final String turn) {
-            return new Authority(depth, depth == 0 && remember);
-        }
-
-        @Override
-        public CanonicalKnowledgeAccess.Access child(final String session, final String turn, final String policy) {
-            childDerivation.run();
-            if (depth >= 2) {
-                throw new SecurityException("Child depth ceiling reached");
-            }
-            return new Authority(depth + 1, false);
-        }
-
-        @Override
-        public void checkActive() {}
-
-        @Override
-        public String memory(final boolean global, final Path workdir) {
-            return "canonical memory " + depth;
-        }
-
-        @Override
-        public String write(final boolean global, final String fact, final Path workdir) {
-            return remember ? "remembered" : "denied";
-        }
 
         @Override
         public Consumer<SessionEntry> evidenceAppender(final String session) {

@@ -698,7 +698,7 @@ class BestieControllerLearningJourneyTest {
                     store.path(session), FileTime.from(clock.instant().minus(Duration.ofHours(1))));
         }
 
-        private BestieKnowledgeAdapter.BoundAccess bound(final RuntimeContainer runtime, final String id) {
+        private BestieKnowledgeAdapter.Snapshot bound(final RuntimeContainer runtime, final String id) {
             final var destination =
                     bean(runtime, BestieLearningSettings.class).authorization().destination();
             final var pin = bean(runtime, BestieKnowledgeService.class)

@@ -17,6 +17,7 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
@@ -241,13 +242,13 @@ class ToolExecutionServiceForegroundControlTest {
                 sandbox);
     }
 
-    private Emitter emitter(final Consumer<Object> observer) {
-        return new Emitter() {
+    private EventSender emitter(final Consumer<Object> observer) {
+        return new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 observer.accept(event);
             }
-        };
+        });
     }
 
     private void withConfiguration(final Scenario scenario) throws Exception {

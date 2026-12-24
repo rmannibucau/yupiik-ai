@@ -11,8 +11,6 @@ import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords.require;
 import io.yupiik.ia.agent.bestie.configuration.BestieKnowledgeConfiguration.SkillJarRegistration;
 import io.yupiik.ia.agent.bestie.learning.EvidenceRubric;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
-import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.maven.MavenResolver;
 import io.yupiik.ia.agent.skillsjar.SkillJar;
 import java.nio.file.Path;
@@ -26,32 +24,18 @@ import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
-/**
- * Runtime adapter, not a runtime factory. New integrations retain {@link BoundAccess} explicitly.
- * The registered resolver always fails closed: runtime, prompt, tool and child paths must
- * receive explicit access rather than resolve ambient authority.
- */
+/** Retains the exact documents and authority admitted before asynchronous dispatch. */
 public final class BestieKnowledgeAdapter implements AutoCloseable {
     private final BestieKnowledgeService knowledge;
     private final KnowledgeRecords records;
     private final Clock clock;
-    private final CanonicalKnowledgeAccess.Registration registration;
+    private volatile boolean closed;
     private final Supplier<BestieKnowledgeService.Mode> publicationMode;
     private final Supplier<Map<String, SkillJarRegistration>> skillJars;
     private final MavenResolver mavenResolver;
     private final SkillJar archive;
 
     public BestieKnowledgeAdapter(
-            final CodingAgentConfiguration configuration,
-            final BestieKnowledgeService knowledge,
-            final KnowledgeRecords records,
-            final Clock clock,
-            final Supplier<BestieKnowledgeService.Mode> publicationMode) {
-        this(configuration, knowledge, records, clock, publicationMode, Map::of, null, null);
-    }
-
-    public BestieKnowledgeAdapter(
-            final CodingAgentConfiguration configuration,
             final BestieKnowledgeService knowledge,
             final KnowledgeRecords records,
             final Clock clock,
@@ -66,17 +50,16 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
         this.skillJars = skillJars;
         this.mavenResolver = mavenResolver;
         this.archive = archive;
-        registration = CanonicalKnowledgeAccess.install(configuration, this::current);
     }
 
     /**
-     * Bind trusted admission inputs before prompt construction. The immutable capability crosses
-     * executor boundaries without a scoped binding and never selects another pin or workdir.
+     * Bind trusted admission inputs before prompt construction. The retained snapshot never
+     * selects another pin or workdir and stays within Bestie.
      * A refreshed pin requires a new runtime with matching prompt/skill caches.
      * The instruction must come from authenticated runtime input, never model/tool arguments.
      * The caller owns this adapter and its services until all retained accesses have drained.
      */
-    public BoundAccess bind(
+    public Snapshot bind(
             final BestieKnowledgeService.Pin pin,
             final Path workdir,
             final String session,
@@ -87,7 +70,7 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
     }
 
     /** The task ID is trusted admission input; null selects only globally enabled SkillsJars. */
-    public BoundAccess bind(
+    public Snapshot bind(
             final BestieKnowledgeService.Pin pin,
             final Path workdir,
             final String session,
@@ -105,7 +88,7 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
                 new BestieSkillJars(skillJars.get(), taskId, mavenResolver, archive));
     }
 
-    private BoundAccess bindRetained(
+    private Snapshot bindRetained(
             final BestieKnowledgeService.Pin pin,
             final Path workdir,
             final String session,
@@ -119,30 +102,17 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
         require(workdir.isAbsolute() && workdir.normalize().equals(workdir), "Invalid real working directory");
         require(session != null && !session.isBlank(), "Canonical session is required");
         require(turn != null && !turn.isBlank(), "Canonical turn is required");
-        final var access =
-                new BoundAccess(new Scope(pin, workdir, session, turn, runtimePolicy, validatedRemember, jars));
+        final var access = new Snapshot(new Scope(pin, workdir, session, turn, runtimePolicy, validatedRemember, jars));
         access.documents(workdir); // reject missing/substituted pins before constructing a prompt
         return access;
     }
 
-    /** Persist at evidence boundaries, conservatively including uncited selected knowledge. */
-    public LearningSources.Exposure exposure() {
-        return current().exposure();
-    }
-
-    /** Disclosure lineage is separate from independence; bind this conjunction to produced evidence. */
-    public KnowledgePolicy producingPolicy(final KnowledgePolicy ceiling) {
-        return KnowledgePolicy.compose(Map.of("retained", current().producingPolicy()), ceiling, Set.of());
-    }
-
-    private BoundAccess current() {
-        throw new IllegalArgumentException("not-ready: explicit Bestie canonical knowledge access is required");
-    }
-
     @Override
     public void close() {
-        registration.close();
+        closed = true;
     }
+
+    public record Skill(String id, String description) {}
 
     private record Scope(
             BestieKnowledgeService.Pin pin,
@@ -154,10 +124,10 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
             BestieSkillJars jars) {}
 
     /** Immutable retained authority; operations use this selection, never ambient scoped state. */
-    public final class BoundAccess implements BestieSkillAccess {
+    public final class Snapshot {
         private final Scope selected;
 
-        private BoundAccess(final Scope selected) {
+        private Snapshot(final Scope selected) {
             this.selected = selected;
         }
 
@@ -181,8 +151,7 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
             return selected.runtimePolicy();
         }
         /** Retain the runtime snapshot, but never carry human intent into another turn. */
-        @Override
-        public BoundAccess turn(final String session, final String turn) {
+        public Snapshot turn(final String session, final String turn) {
             require(selected.session().equals(session), "Canonical session mismatch");
             return bindRetained(
                     selected.pin(),
@@ -195,7 +164,6 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
         }
 
         /** Cached prompts cannot keep using a snapshot after any retained input is revoked. */
-        @Override
         public void checkActive() {
             require(
                     documents(selected.workdir()).size()
@@ -212,7 +180,7 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
          * Delegate the SAME pin/workdir with an intersected ceiling and new evidence identity.
          * Children, including nested children, never inherit a protected-remember directive.
          */
-        public BoundAccess child(final String session, final String turn, final KnowledgePolicy ceiling) {
+        public Snapshot child(final String session, final String turn, final KnowledgePolicy ceiling) {
             return bindRetained(
                     selected.pin(),
                     selected.workdir(),
@@ -243,12 +211,12 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
         }
 
         private List<BestieKnowledgeService.Document> documents(final Path workdir) {
+            require(!closed, "Knowledge session has closed");
             require(workdir == null || workdir.equals(selected.workdir()), "Canonical workdir mismatch");
             return knowledge.usable(
                     selected.pin(), selected.pin().destination(), clock.instant(), selected.runtimePolicy());
         }
 
-        @Override
         public String memory(final boolean global, final Path workdir) {
             return documents(workdir).stream()
                     .filter(d -> d.kind() == BestieKnowledgeService.Kind.MEMORY)
@@ -257,7 +225,6 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
                     .collect(Collectors.joining("\n"));
         }
 
-        @Override
         public String write(final boolean global, final String fact, final Path workdir) {
             documents(workdir); // enforce scope, pin and current disclosure
             final var target = global ? "owner-global" : selected.pin().project();
@@ -337,11 +304,10 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
             return Map.copyOf(dependencies);
         }
 
-        @Override
-        public List<BestieSkillAccess.Skill> skills(final Path workdir) {
+        public List<Skill> skills(final Path workdir) {
             final var skills = new ArrayList<>(documents(workdir).stream()
                     .filter(d -> d.kind() == BestieKnowledgeService.Kind.SKILL)
-                    .map(d -> new BestieSkillAccess.Skill(d.id(), "[" + d.qualification() + "] " + d.applicability()))
+                    .map(d -> new Skill(d.id(), "[" + d.qualification() + "] " + d.applicability()))
                     .toList());
             if (permitsSkillJars()) {
                 skills.addAll(selected.jars().skills());
@@ -349,7 +315,6 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
             return List.copyOf(skills);
         }
 
-        @Override
         public String skill(final String id, final Path workdir) {
             return documents(workdir).stream()
                     .filter(d -> d.kind() == BestieKnowledgeService.Kind.SKILL && d.id().equals(id))
@@ -359,7 +324,6 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
                     .orElseGet(() -> permitsSkillJars() ? selected.jars().skill(id) : null);
         }
 
-        @Override
         public String skillResource(final String id, final String resource, final Path workdir) {
             documents(workdir);
             return permitsSkillJars() ? selected.jars().resource(id, resource) : null;

@@ -706,6 +706,76 @@ class SubagentRegistryTest {
         }
 
         @Test
+        void crossProviderChildReleasesAndReacquiresBothSlots(@Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(1))) {
+                final var spec = new AgentRunSpec("parent", "task", null, null, null, null, null, null);
+                final var other = new AgentRunSpec("other", "blocker", null, null, null, null, null, null);
+                final var resumed = new AtomicInteger();
+                assertEquals(
+                        SubagentRegistry.RefusalReason.PROVIDER_FORBIDDEN,
+                        registry.start(spec, "destination", "destination", null, null)
+                                .reason());
+                final var start = registry.start(spec, "destination", "source", null, null);
+                assertTrue(start.admitted());
+                final var child = start.state();
+                for (final var provider : List.of("source", "destination")) {
+                    assertEquals(
+                            SubagentRegistry.RefusalReason.PROVIDER_FULL,
+                            registry.start(other, provider, "other-source", null, null)
+                                    .reason());
+                }
+
+                registry.retain(child.id(), 1, resumed::incrementAndGet, () -> {});
+                assertTrue(registry.complete(
+                        child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("partial", "limit")));
+                final var onSource = registry.start(other, "source", "other-source", null, null);
+                assertTrue(onSource.admitted());
+                assertEquals(
+                        SubagentRegistry.RefusalReason.ROOT_PROVIDER_FULL,
+                        registry.resume("parent", child.id(), 1).reason());
+                registry.cancel(onSource.state().id());
+
+                final var onDestination = registry.start(other, "destination", "other-source", null, null);
+                assertTrue(onDestination.admitted());
+                assertEquals(
+                        SubagentRegistry.RefusalReason.PROVIDER_FULL,
+                        registry.resume("parent", child.id(), 1).reason());
+                registry.cancel(onDestination.state().id());
+
+                assertTrue(registry.resume("parent", child.id(), 1).admitted());
+                assertEquals(1, resumed.get());
+                for (final var provider : List.of("source", "destination")) {
+                    assertEquals(
+                            SubagentRegistry.RefusalReason.PROVIDER_FULL,
+                            registry.start(other, provider, "other-source", null, null)
+                                    .reason());
+                }
+                registry.cancel(child.id());
+                assertTrue(registry.start(other, "destination", "other-source", null, null)
+                        .admitted());
+            }
+        }
+
+        @Test
+        void nestedChildDoesNotCountItsParentTwice(@Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(2))) {
+                final var root = new AgentRunSpec("root", "task", null, null, null, null, null, null);
+                final var parent = registry.start(root, "destination", "source", null, null);
+                assertTrue(parent.admitted());
+                final var nested =
+                        new AgentRunSpec(parent.state().childSessionId(), "nested", null, null, null, null, null, null);
+                assertTrue(registry.start(
+                                nested,
+                                "destination",
+                                "destination",
+                                parent.state().id(),
+                                null)
+                        .admitted());
+                assertEquals(2, registry.providerActive("destination"));
+            }
+        }
+
+        @Test
         void providerNAllowsUpToNMinusOneSubagentsThenRefuses(@Fusion final CodingAgentConfiguration configuration) {
             // N = 4 -> at most 3 concurrent subagents on that provider (the main session holds 1 slot).
             final var registry = new SubagentRegistry(configuration, providerManager(4));

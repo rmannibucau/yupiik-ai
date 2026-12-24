@@ -391,10 +391,13 @@ Two independent admission limits apply:
 * `yca.subagents.maxConcurrent` (default `4`) limits all descendants in flight for one root session, sharing one budget across the tree.
 The root-session provider's `yca.provider.providers[].subagents.maxConcurrent` overrides this cap: omitted/null or negative inherits the global value, `0` disables sub-agents, and a positive value replaces the global cap rather than taking the minimum.
 This provider scope belongs to the root session, not the child's destination provider; nested or cross-provider children share the same root-session budget.
-* The destination provider's `maxConcurrent`, falling back to global `yca.llm.maxConcurrent`, independently reserves one slot for foreground work.
-A bound of `1` permits no subagents on that provider; a bound of `N > 1` permits at most `N-1` concurrent children process-wide.
+* Each provider's `maxConcurrent`, falling back to global `yca.llm.maxConcurrent`, limits admission process-wide, even when two models on that provider differ.
+Each active child counts on its destination provider, and one foreground slot is reserved on each provider hosting a root session with children in flight.
+A root and its first child on the same provider need two slots there; across providers they need one slot on each.
+An authorized cross-provider child can therefore run on a destination with `maxConcurrent=1` if that slot is free.
+Nested children count separately from their parents, without adding another foreground reservation.
+Continuations retain the original provider attribution and must reacquire capacity.
 For example, with global `yca.subagents.maxConcurrent=4` and root-provider `subagents.maxConcurrent=6`, the root session can have up to six descendants in flight.
-If the destination provider has LLM `maxConcurrent=3`, its independent `N-1` limit still permits only two concurrent children on that provider.
 Setting the root-provider override to `0` disables sub-agents even if the destination has capacity; setting it to `-1` or omitting it restores the global cap of four.
 
 Global `yca.subagents.enabled=false` always disables new spawns and continuations, regardless of provider overrides.
@@ -404,5 +407,5 @@ Changing the root session's active provider updates its effective cap without re
 Lowering the cap lets existing children drain and refuses new admissions until the in-flight count is below the new cap; raising it makes additional slots available immediately.
 A cap of `0` does not cancel running children or prevent polling, collecting or cancelling them, but it does refuse new spawns and continuations.
 
-The shared xref:reliability.adoc[concurrency gates] also enforce that reservation with account-wide file leases when enabled.
-A refused spawn identifies whether the session cap or target provider cap was reached.
+The shared xref:reliability.adoc[concurrency gates] separately enforce the provider's limit on concurrent model requests, with account-wide file leases when enabled.
+A refused spawn identifies whether the session cap or a provider cap was reached.

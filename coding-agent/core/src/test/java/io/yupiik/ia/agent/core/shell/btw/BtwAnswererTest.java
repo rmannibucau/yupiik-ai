@@ -35,6 +35,7 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.configuration.SlashCommandConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.ToolUsePreEvent;
 import io.yupiik.ia.agent.core.events.hooks.EventContextBuilder;
 import io.yupiik.ia.agent.core.llm.ChatClient;
@@ -115,12 +116,12 @@ class BtwAnswererTest {
             + "</\uFF5CDSML\uFF5Cinvoke>\n"
             + "</\uFF5CDSML\uFF5Ctool_calls>";
 
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {
             // no-op
         }
-    };
+    });
 
     private HttpServer server;
     private ExecutorService serverExecutor;
@@ -196,7 +197,7 @@ class BtwAnswererTest {
     }
 
     private BtwAnswerer answerer(
-            final CodingAgentConfiguration configuration, final Emitter emitter, final boolean hookContext) {
+            final CodingAgentConfiguration configuration, final EventSender emitter, final boolean hookContext) {
         final var providerManager = new ProviderManager(configuration, mapper);
         final var httpClient =
                 new HttpClientProducer().httpClient(configuration, new NativeProviderConfiguration(null, null));
@@ -944,7 +945,7 @@ class BtwAnswererTest {
             rootRegistry(first);
             final var builder = rootBuilder(first);
             final var events = new CopyOnWriteArrayList<ToolUsePreEvent>();
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (event instanceof final ToolUsePreEvent pre) {
@@ -953,7 +954,7 @@ class BtwAnswererTest {
                         sessionStore.replace("freeze", List.of(Message.projectDir(second.toString())));
                     }
                 }
-            };
+            });
             final var shared = answerer(rootConfig(first), emitter, true);
             assertRootRound(shared, "freeze", builder, first, "frozen", "changed", events);
             assertRootRound(shared, "freeze", builder, second, "changed", "frozen", events);
@@ -1056,15 +1057,15 @@ class BtwAnswererTest {
         };
     }
 
-    private Emitter collecting(final List<ToolUsePreEvent> events) {
-        return new Emitter() {
+    private EventSender collecting(final List<ToolUsePreEvent> events) {
+        return new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof final ToolUsePreEvent pre) {
                     events.add(pre);
                 }
             }
-        };
+        });
     }
 
     @SuppressWarnings("unchecked")

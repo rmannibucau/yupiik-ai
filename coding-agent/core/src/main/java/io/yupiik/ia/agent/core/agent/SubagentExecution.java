@@ -10,18 +10,14 @@ import static java.util.stream.Collectors.toUnmodifiableSet;
 
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.llm.ChatClient;
-import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
-import io.yupiik.ia.agent.core.session.SessionInvocationEvidence;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.TurnToolResources;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -39,20 +35,20 @@ public final class SubagentExecution {
     private final ToolExecutionService tools;
     private final UsageTracker rootUsage;
     private final UsageTracker usage;
-    private final CanonicalKnowledgeAccess.Selection knowledge;
+
     private final Sandbox sandbox;
     private final TurnToolResources children;
     private final TurnToolResources rootChildren;
     private final List<EmbeddedTool> ownerTools;
     private final Set<String> ownerToolNames;
+    private final Consumer<SessionEntry> history;
 
     public SubagentExecution(
             final ChatClient client,
             final ToolExecutionService tools,
             final UsageTracker rootUsage,
-            final CanonicalKnowledgeAccess.Selection knowledge,
             final Sandbox sandbox) {
-        this(client, tools, rootUsage, knowledge, sandbox, List.of());
+        this(client, tools, rootUsage, sandbox, List.of());
     }
 
     /** Explicit owner-only implementations; neither these identities nor their names may be delegated. */
@@ -60,10 +56,9 @@ public final class SubagentExecution {
             final ChatClient client,
             final ToolExecutionService tools,
             final UsageTracker rootUsage,
-            final CanonicalKnowledgeAccess.Selection knowledge,
             final Sandbox sandbox,
             final List<EmbeddedTool> ownerTools) {
-        this(client, tools, rootUsage, rootUsage, knowledge, sandbox, new TurnToolResources(), null, ownerTools, null);
+        this(client, tools, rootUsage, rootUsage, sandbox, new TurnToolResources(), null, ownerTools, null, null);
     }
 
     private SubagentExecution(
@@ -71,17 +66,17 @@ public final class SubagentExecution {
             final ToolExecutionService tools,
             final UsageTracker rootUsage,
             final UsageTracker usage,
-            final CanonicalKnowledgeAccess.Selection knowledge,
             final Sandbox sandbox,
             final TurnToolResources children,
             final TurnToolResources rootChildren,
             final List<EmbeddedTool> ownerTools,
-            final Set<String> ownerToolNames) {
+            final Set<String> ownerToolNames,
+            final Consumer<SessionEntry> history) {
+        this.history = history;
         this.client = Objects.requireNonNull(client, "client");
         this.tools = Objects.requireNonNull(tools, "tools");
         this.rootUsage = Objects.requireNonNull(rootUsage, "rootUsage");
         this.usage = Objects.requireNonNull(usage, "usage");
-        this.knowledge = Objects.requireNonNull(knowledge, "knowledge");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.children = Objects.requireNonNull(children, "children");
         this.rootChildren = rootChildren == null ? children : rootChildren;
@@ -107,6 +102,12 @@ public final class SubagentExecution {
                 .toList());
     }
 
+    public void committed(final SessionEntry entry) {
+        if (history != null) {
+            history.accept(entry);
+        }
+    }
+
     public ChatClient client() {
         return client;
     }
@@ -123,35 +124,27 @@ public final class SubagentExecution {
             final ChatClient client,
             final ToolExecutionService tools,
             final UsageTracker usage,
-            final CanonicalKnowledgeAccess.Selection knowledge,
             final Sandbox sandbox) {
-        if (this.client != client
-                || this.tools != tools
-                || this.usage != usage
-                || this.knowledge != knowledge
-                || this.sandbox != sandbox) {
+        if (this.client != client || this.tools != tools || this.usage != usage || this.sandbox != sandbox) {
             throw new IllegalArgumentException("Child execution capability belongs to a different runtime");
         }
-        knowledge.checkActive();
     }
 
-    public SubagentExecution forTurn(final CanonicalKnowledgeAccess.Turn turn, final String session) {
-        if (turn == null) {
-            knowledge.checkActive();
+    public SubagentExecution forTurn(final String turnId, final String sessionId, final SessionEvidence evidence) {
+        if (evidence == null) {
             return this;
         }
-        turn.check(knowledge, session);
         return new SubagentExecution(
                 client,
                 tools,
                 rootUsage,
                 usage,
-                turn.selection(),
                 sandbox,
-                turn.selection().access() instanceof SessionEvidence evidence ? evidence.toolResources() : children,
+                evidence.toolResources(),
                 rootChildren,
                 ownerTools,
-                ownerToolNames);
+                ownerToolNames,
+                history);
     }
 
     /** Derive on the submitting thread; unsupported canonical delegation remains a denial. */
@@ -160,15 +153,11 @@ public final class SubagentExecution {
             final SubagentRegistry.SubagentState state,
             final Consumer<SessionEntry> history) {
         Objects.requireNonNull(history, "history");
-        checkBinding(client, tools, context.usage(), context.knowledgeSelection(), context.sandbox());
+        checkBinding(client, tools, context.usage(), context.sandbox());
         if (!Objects.equals(context.sessionId(), state.parentSessionId())) {
             throw new IllegalArgumentException("Child execution belongs to a different immediate parent");
         }
-        final var derived = knowledge.child(state.childSessionId(), state.id(), state.profile());
-        final var selection = derived.access() instanceof SessionEvidence
-                ? CanonicalKnowledgeAccess.Selection.canonicalRequired(new ObservedEvidence(derived.access(), history))
-                : derived;
-        final var child = new Child(this, selection, state);
+        final var child = new Child(this, state, history);
         rootChildren.own(child);
         try {
             if (children != rootChildren) {
@@ -180,93 +169,6 @@ public final class SubagentExecution {
             throw failure;
         }
         return child;
-    }
-
-    /** Preserve session observers on the explicit evidence path, which intentionally bypasses SessionStore. */
-    private record ObservedEvidence(CanonicalKnowledgeAccess.Access delegate, Consumer<SessionEntry> history)
-            implements CanonicalKnowledgeAccess.Access, SessionEvidence, SessionInvocationEvidence {
-        @Override
-        public void publishInvocation(final Runnable publication) {
-            if (delegate instanceof SessionInvocationEvidence evidence) {
-                evidence.publishInvocation(publication);
-            } else {
-                // This observer also wraps isolated core evidence stores. Ordering alone grants
-                // no persistence authority: appendInvocation still denies unsupported delegates.
-                publication.run();
-            }
-        }
-
-        @Override
-        public void appendInvocation(final AgentEvent.SubagentInvocationChanged event, final String childSession) {
-            if (!(delegate instanceof SessionInvocationEvidence evidence)) {
-                throw new IllegalStateException("Child lost invocation persistence authority");
-            }
-            evidence.appendInvocation(event, childSession);
-        }
-
-        @Override
-        public Consumer<SessionEntry> evidenceAppender(final String session) {
-            final var append = ((SessionEvidence) delegate).evidenceAppender(session);
-            return entry -> {
-                append.accept(entry);
-                history.accept(entry);
-            };
-        }
-
-        @Override
-        public TurnToolResources toolResources() {
-            return ((SessionEvidence) delegate).toolResources();
-        }
-
-        @Override
-        public boolean requiresExplicitTurn() {
-            return delegate.requiresExplicitTurn();
-        }
-
-        @Override
-        public Consumer<SessionEntry> conversationAppender(final String session) {
-            return delegate.conversationAppender(session);
-        }
-
-        @Override
-        public void checkRoute(final ChatSettings settings) {
-            delegate.checkRoute(settings);
-        }
-
-        @Override
-        public void checkActive() {
-            delegate.checkActive();
-        }
-
-        @Override
-        public CanonicalKnowledgeAccess.Access turn(final String session, final String turn) {
-            final var authority = delegate.turn(session, turn);
-            if (!(authority instanceof SessionEvidence)) {
-                throw new IllegalStateException("Child turn lost its explicit evidence authority");
-            }
-            return new ObservedEvidence(authority, history);
-        }
-
-        @Override
-        public CanonicalKnowledgeAccess.Access child(final String session, final String turn, final String policy) {
-            // Descendants get their own observers; do not append grandchildren into this child's history.
-            return delegate.child(session, turn, policy);
-        }
-
-        @Override
-        public String memory(final boolean global, final Path workdir) {
-            return delegate.memory(global, workdir);
-        }
-
-        @Override
-        public String write(final boolean global, final String fact, final Path workdir) {
-            return delegate.write(global, fact, workdir);
-        }
-
-        @Override
-        public <T> T extension(final Class<T> type) {
-            return delegate.extension(type);
-        }
     }
 
     /** Closes local descendant admission and requires positive completion, not Future cancellation. */
@@ -281,28 +183,19 @@ public final class SubagentExecution {
     public static final class Child implements TurnToolResources.Resource {
         private final ReentrantLock lock = new ReentrantLock();
         private SubagentExecution parent;
-        private CanonicalKnowledgeAccess.Selection knowledge;
+        private final Consumer<SessionEntry> history;
+
         private SubagentRegistry.SubagentState state;
         private final AtomicBoolean terminated = new AtomicBoolean();
         private final AtomicBoolean bound = new AtomicBoolean();
 
         private Child(
                 final SubagentExecution parent,
-                final CanonicalKnowledgeAccess.Selection knowledge,
-                final SubagentRegistry.SubagentState state) {
+                final SubagentRegistry.SubagentState state,
+                final Consumer<SessionEntry> history) {
+            this.history = history;
             this.parent = parent;
-            this.knowledge = knowledge;
             this.state = state;
-        }
-
-        public CanonicalKnowledgeAccess.Selection knowledge() {
-            lock.lock();
-            try {
-                requireLive();
-                return knowledge;
-            } finally {
-                lock.unlock();
-            }
         }
 
         public SubagentExecution bind(final UsageTracker childUsage, final Sandbox childSandbox) {
@@ -317,12 +210,12 @@ public final class SubagentExecution {
                         parent.tools,
                         parent.rootUsage,
                         childUsage,
-                        knowledge,
                         childSandbox,
                         new TurnToolResources(),
                         null,
                         parent.ownerTools,
-                        parent.ownerToolNames);
+                        parent.ownerToolNames,
+                        history);
             } finally {
                 lock.unlock();
             }
@@ -338,7 +231,6 @@ public final class SubagentExecution {
                 }
                 owner = parent;
                 parent = null;
-                knowledge = null;
                 state = null;
                 terminated.set(true);
             } finally {

@@ -22,13 +22,13 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.runtime.BestieChildSessions;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundOwnership;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundPresets;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundProjects;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundResources;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundRoutes;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundSessions;
-import io.yupiik.ia.agent.bestie.runtime.BestieOwnedSessionPurge;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskTool;
 import io.yupiik.ia.agent.bestie.ui.BestieActivityOwners;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
@@ -136,21 +136,19 @@ public class BestieForegroundProducer {
             final FileSessionStore store,
             final Clock clock,
             final BestieForegroundRoutes routes,
-            final BestieOwnedSessionPurge transcripts) {
+            final BestieExecutions executions) {
         return new BestieForegroundSessions(
                 records,
                 knowledge,
                 sources,
                 adapter,
                 ownership,
-                (session, generation, selection, authority) -> {
-                    transcripts.createdForeground(session, generation);
-                    return resources.create(session, generation, selection, authority);
-                },
+                resources::create,
                 store,
                 resources,
                 clock,
-                routes);
+                routes,
+                executions);
     }
 
     @Bean

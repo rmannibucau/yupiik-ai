@@ -29,6 +29,7 @@ import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -218,10 +219,10 @@ class SubagentToolNameCompatibilityTest {
                 return tools;
             }
         };
-        final var emitter = new Emitter() {
+        final var emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         final var graph = new StructuralCodeGraph() {
             @Override
             public void ensureReadyAsync(final Path root) {}

@@ -6,12 +6,12 @@
  */
 package io.yupiik.ia.agent.bestie.report;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog.claimDigest;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.toSet;
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieRuntimeConfiguration;
@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.runtime.BestieChildSessions;
 import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieOwnedSessionPurge;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessions;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskTranscriptPurge;
@@ -37,8 +38,8 @@ import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieReportPage;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
@@ -515,7 +516,7 @@ class ReportPrivacyServiceTest {
             assertEquals(
                     "pending", f.service.status(f.report.reportId()).getFirst().status());
             assertEquals(beforeRead, f.records.revision(), "Reading an incomplete operation cannot run recovery");
-            try (final var emitter = f.support.container().lookup(Emitter.class)) {
+            try (final var emitter = f.support.container().lookup(EventSender.class)) {
                 final var delivery = new BestieRunDelivery(
                         f.support.journal(), f.support.mapper(), f.inbox, f.support.clock(), emitter.instance());
                 assertEquals(
@@ -560,15 +561,18 @@ class ReportPrivacyServiceTest {
                             f.support.mapper(),
                             new BestieRuntimeConfiguration(
                                     f.configuration.storageHome(), f.configuration.memory(), f.configuration.skills())),
-                    profile);
-            final var access = f.session.child("runtime-child", "child-turn", "untrusted-policy");
-            try (final var history = children.open(new SubagentSessionHook.Origin(
-                    f.session.id(),
-                    "runtime-child",
-                    "child-turn",
-                    home,
-                    new ChatSettings("p", "m", null, null),
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(access)))) {
+                    profile,
+                    new BestieExecutions());
+            final var childScope = f.session.child("runtime-child", "child-turn");
+            try (final var history = children.open(
+                    new SubagentSessionHook.Origin(
+                            f.session.id(),
+                            "runtime-child",
+                            "child-turn",
+                            home,
+                            new ChatSettings("p", "m", null, null),
+                            "invocation"),
+                    childScope)) {
                 history.append(SessionEntry.of(2, "assistant", "private child output", null, null, null));
             }
             final var source = new LearningSources(f.records, f.support.mapper())
@@ -913,8 +917,7 @@ class ReportPrivacyServiceTest {
                     Set.of(item),
                     24000,
                     support.clock().instant());
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF);
             final var bound = adapter.bind(pin, home, "admitted", "invocation", policy, null);
             final var run = ReportPrivacyTestSupport.run(support, home, "run");
             final var sessions = new BestieTaskSessions(
@@ -928,7 +931,8 @@ class ReportPrivacyServiceTest {
                     (spec, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             session = sessions.open(run.spec(), bound, new ChatSettings("p", "m", null, null), () -> true);
             Files.setPosixFilePermissions(store.dir(), PosixFilePermissions.fromString("rwx------"));
             session.evidenceAppender(session.id())

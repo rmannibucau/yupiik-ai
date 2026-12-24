@@ -247,10 +247,12 @@ public class SpawnSubagentTool implements EmbeddedTool {
             return ToolResult.error("Agent profile is not available for subagents: " + profileName);
         }
         final EffectiveAgentModel effective;
+        final String parentProviderId;
         final SubagentScope scope;
         final SubagentMaxTurns callerMaxTurns;
         try {
             final var routing = new SubagentRoutingPolicy(configuration, providerManager, agentModelResolver, context);
+            parentProviderId = routing.parent().settings().providerId();
             callerMaxTurns = maxTurnsPolicy != null
                     ? maxTurnsPolicy
                     : SubagentMaxTurns.resolve(
@@ -265,10 +267,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
             final var selected = routing.select(selectedProfile, normalizedModel);
             effective = args.containsKey("variant") ? selected.withVariant((String) variant) : selected;
             if (context.subagentId() != null
-                    && !routing.parent()
-                            .settings()
-                            .providerId()
-                            .equals(effective.settings().providerId())) {
+                    && !parentProviderId.equals(effective.settings().providerId())) {
                 return ToolResult.error("Nested sub-agents must stay on their parent's provider.");
             }
             if (!routing.admit(effective, normalizedModel != null && !normalizedModel.isBlank())) {
@@ -306,7 +305,9 @@ public class SpawnSubagentTool implements EmbeddedTool {
                         context.subagentBudget(),
                         effective,
                         scope),
-                effective.resolved().provider().id(),
+                effective.settings().providerId(),
+                parentProviderId,
+                context.subagentId(),
                 context.subagentBudget());
         if (!start.admitted()) {
             return ToolResult.error(refusalMessage(start.reason(), effective, context.subagentBudget()));
@@ -324,7 +325,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
 
     /**
      * Actionable hint for the LLM explaining which of the two admission limits refused the spawn,
-     * naming the limiting factor (the target provider's N-1 cap or the session's sub-agent cap).
+     * naming the limiting factor (the target provider cap or the session's sub-agent cap).
      */
     private String refusalMessage(
             final SubagentRegistry.RefusalReason reason,
@@ -340,13 +341,16 @@ public class SpawnSubagentTool implements EmbeddedTool {
                 "Cannot start sub-agent: invocation is no longer eligible for admission.";
             case PROVIDER_FORBIDDEN ->
                 "Cannot start sub-agent on provider '" + providerId
-                        + "': its maxConcurrent is 1, reserving the only slot for the main session. Route the task"
+                        + "': its maxConcurrent is 1 and same-provider spawning requires a slot for the parent. Route the task"
                         + " to another permitted destination or raise the provider's maxConcurrent."
                         + " Alternative destinations still require routing permission or user consent.";
             case PROVIDER_FULL ->
                 "Cannot start sub-agent on provider '" + providerId
-                        + "': it already runs its sub-agent cap (maxConcurrent - 1 concurrent children). Wait for one"
+                        + "': it already runs as many children as this route permits. Wait for one"
                         + " to finish or use another permitted destination.";
+            case ROOT_PROVIDER_FULL ->
+                "Cannot start sub-agent: the root session's provider has no slot available for foreground work."
+                        + " Wait for a child on that provider to finish.";
             case SESSION_FULL ->
                 "Cannot start sub-agent: this session reached its effective sub-agent concurrency cap ("
                         + (budget == null ? subagentRegistry.maxConcurrent() : budget.maxConcurrent())

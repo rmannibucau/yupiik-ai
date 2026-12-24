@@ -6,20 +6,28 @@
  */
 package io.yupiik.ia.agent.bestie.observability;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
-public final class TestBestieEmitter implements Emitter {
-    public static final Emitter DISCARD = new Emitter() {
-        @Override
-        public <T> void emit(final T event) {}
-    };
+public final class TestBestieEmitter extends EventSender {
+    public static final EventSender DISCARD = new EventSender(TestBestieEmitter::discard);
     private final List<Object> events = new CopyOnWriteArrayList<>();
+
+    public TestBestieEmitter() {
+        super(TestBestieEmitter::discard);
+    }
+
+    private static <T> void discard(final T event) {}
 
     @Override
     public <T> void emit(final T event) {
         events.add(event);
+    }
+
+    @Override
+    public boolean hasListeners(final Class<?> eventType) {
+        return true;
     }
 
     public List<Object> events() {

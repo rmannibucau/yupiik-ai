@@ -17,7 +17,6 @@ import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.FunctionalBean;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
@@ -30,6 +29,7 @@ import io.yupiik.ia.agent.core.configuration.MemoryConfiguration;
 import io.yupiik.ia.agent.core.configuration.MemoryMode;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.configuration.SkillsConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.lang.reflect.ParameterizedType;
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -278,7 +278,8 @@ class BestieTypedConfigurationTest {
                         || (bean.type() instanceof ParameterizedType type && type.getRawType() == JsonCodec.class)
                         || bean.type() == JsonMapper.class
                         || bean.type() == Configuration.class
-                        || bean.type() == Emitter.class
+                        || bean.type() == RuntimeContainer.class
+                        || bean.type() == EventSender.class
                         || bean instanceof ProvidedInstanceBean<?>;
             }
 

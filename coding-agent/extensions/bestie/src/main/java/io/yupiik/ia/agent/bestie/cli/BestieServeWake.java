@@ -54,8 +54,12 @@ final class BestieServeWake {
     }
 
     void poll(final Instant now, final long monotonic, final Tick tick) {
+        poll(now, monotonic, false, tick);
+    }
+
+    void poll(final Instant now, final long monotonic, final boolean localWake, final Tick tick) {
         try {
-            pollOnce(now, monotonic, tick);
+            pollOnce(now, monotonic, localWake, tick);
             retry = false;
         } catch (final BestieJournal.JournalException failure) {
             if (!"stale-revision".equals(failure.code()) && !"not-ready".equals(failure.code())) {
@@ -68,13 +72,13 @@ final class BestieServeWake {
         }
     }
 
-    private void pollOnce(final Instant now, final long monotonic, final Tick tick) {
+    private void pollOnce(final Instant now, final long monotonic, final boolean localWake, final Tick tick) {
         final var current = probe();
         final var previousWall = lastWall;
         lastWall = now;
         final var changed = current.isEmpty() || !current.get().equals(observed);
         final var refresh = retry || due == null || now.isBefore(previousWall);
-        final var required = refresh || !now.isBefore(due);
+        final var required = localWake || refresh || !now.isBefore(due);
         final var fallback = monotonic - checkedAt >= RECHECK_NANOS;
         if (changed || required || fallback) {
             final var before = validated;

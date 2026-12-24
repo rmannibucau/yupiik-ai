@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.knowledge;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.configuration.BestieKnowledgeConfiguration.SkillJarRegistration;
@@ -13,7 +14,6 @@ import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
-import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.skills.FrontmatterParser;
 import io.yupiik.ia.agent.maven.MavenConfiguration;
 import io.yupiik.ia.agent.maven.MavenResolver;
@@ -62,8 +62,7 @@ class BoundAccessCoherentReadTest {
                 "missing", new SkillJarRegistration("example:missing:1", "SKILL.md", true, null));
         try (final var fixture = new Fixture(directory);
                 final var http = HttpClient.newHttpClient();
-                final var adapter = new BestieKnowledgeAdapter(
-                        fixture.support.mapper().fromString(CodingAgentConfiguration.class, "{}"),
+                final var adapter = testAdapter(
                         fixture.knowledge,
                         fixture.records,
                         fixture.support.clock(),
@@ -122,7 +121,6 @@ class BoundAccessCoherentReadTest {
                 try (final var adapter = fixture.adapter()) {
                     final var access = adapter.bind(pin, fixture.root, "session", "turn", fixture.policy, null);
                     for (final Runnable operation : List.<Runnable>of(
-                            access::checkActive,
                             access::checkActive,
                             () -> assertFalse(access.memory(true, fixture.root).isBlank()),
                             () -> assertTrue(access.skills(fixture.root).isEmpty()),
@@ -416,12 +414,7 @@ class BoundAccessCoherentReadTest {
         }
 
         private BestieKnowledgeAdapter adapter() {
-            return new BestieKnowledgeAdapter(
-                    support.mapper().fromString(CodingAgentConfiguration.class, "{}"),
-                    knowledge,
-                    records,
-                    support.clock(),
-                    () -> BestieKnowledgeService.Mode.REVIEW);
+            return testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.REVIEW);
         }
 
         @Override

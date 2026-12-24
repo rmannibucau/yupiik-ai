@@ -56,8 +56,7 @@ class BestieJournalCoherentReadViewTest {
                 final var writerStarted = new CountDownLatch(1);
                 final var write = executor.submit(() -> {
                     writerStarted.countDown();
-                    return new BestieJournal(directory.resolve("journal"))
-                            .commit("second", 1, "selected", "second", new byte[] {2});
+                    return journal.newView().commit("second", 1, "selected", "second", new byte[] {2});
                 });
                 assertTrue(writerStarted.await(5, TimeUnit.SECONDS));
                 assertFalse(write.isDone(), "The existing writer fence covers the complete read");

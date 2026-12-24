@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -14,7 +15,6 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
@@ -35,8 +35,8 @@ import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
@@ -73,10 +73,11 @@ class BestieTaskSessionsTest {
     void exactRoutedChildSpellingDoesNotGrantRouteOrVariantOverrides() throws Exception {
         try (final var fixture = new Fixture();
                 final var session = fixture.open()) {
-            final var child = session.child("runtime-child", "turn", "ignored");
+            final var task = session;
+            final var child = task.child("runtime-child", "turn");
             for (final var selected :
                     List.of(new ChatSettings("p", "m", null, null), new ChatSettings("p", "$p/m", null, null))) {
-                assertDoesNotThrow(() -> session.checkRoute(selected));
+                assertDoesNotThrow(() -> task.checkRoute(selected));
                 assertDoesNotThrow(() -> child.checkRoute(selected));
             }
             for (final var selected : List.of(
@@ -85,7 +86,7 @@ class BestieTaskSessionsTest {
                     new ChatSettings("p", "$p/other", null, null),
                     new ChatSettings("p", "other", null, null),
                     new ChatSettings("p", "$p/m", "variant", null))) {
-                assertThrows(IllegalArgumentException.class, () -> session.checkRoute(selected));
+                assertThrows(IllegalArgumentException.class, () -> task.checkRoute(selected));
                 assertThrows(IllegalArgumentException.class, () -> child.checkRoute(selected));
             }
         }
@@ -110,10 +111,8 @@ class BestieTaskSessionsTest {
                     .isPresent());
             final var locator = fixture.locator(session);
             assertThrows(IllegalStateException.class, () -> fixture.purge.requireClosed(locator, List.of(locator)));
-            final var selected = CanonicalKnowledgeAccess.Selection.canonicalRequired(session);
-            assertSame(
-                    session,
-                    selected.turn(session.id(), "invocation").selection().access());
+            final var selected = session;
+            assertSame(session, selected.turn(session.id(), "invocation"));
             assertThrows(IllegalArgumentException.class, () -> selected.turn(session.id(), "other"));
             session.evidenceAppender(session.id()).accept(fixture.entry("user", "private task evidence"));
             final var digest = LearningSources.recordDigest("user", "private task evidence");
@@ -348,37 +347,38 @@ class BestieTaskSessionsTest {
             final var pin = root.access().pin();
             final var policy = root.access().runtimePolicy();
             final var settings = new ChatSettings("p", "m", null, null);
-            final var child = root.child("runtime-child", "child-turn", "untrusted-policy");
+            final var child = root.child("runtime-child", "child-turn");
             assertSame(fixture.gate, ((ServiceAdmissionGate.Bound) child).serviceGate());
             child.checkRoute(settings);
             assertThrows(
                     IllegalArgumentException.class,
                     () -> child.checkRoute(new ChatSettings("p", "different", null, null)));
-            try (final var first = fixture.children.open(new SubagentSessionHook.Origin(
-                    root.id(),
-                    "runtime-child",
-                    "child-turn",
-                    temporary.toRealPath(),
-                    settings,
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
+            try (final var first = fixture.children.open(
+                    new SubagentSessionHook.Origin(
+                            root.id(), "runtime-child", "child-turn", temporary.toRealPath(), settings, null),
+                    child)) {
                 first.append(fixture.entry("user", "child evidence"));
-                final var grandchild = child.child("runtime-grandchild", "grandchild-turn", "arbitrary");
+                final var grandchild = child.child("runtime-grandchild", "grandchild-turn");
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> fixture.children.open(new SubagentSessionHook.Origin(
-                                root.id(),
+                        () -> fixture.children.open(
+                                new SubagentSessionHook.Origin(
+                                        root.id(),
+                                        "runtime-grandchild",
+                                        "grandchild-turn",
+                                        temporary.toRealPath(),
+                                        settings,
+                                        null),
+                                grandchild));
+                try (final var second = fixture.children.open(
+                        new SubagentSessionHook.Origin(
+                                "runtime-child",
                                 "runtime-grandchild",
                                 "grandchild-turn",
                                 temporary.toRealPath(),
                                 settings,
-                                CanonicalKnowledgeAccess.Selection.canonicalRequired(grandchild))));
-                try (final var second = fixture.children.open(new SubagentSessionHook.Origin(
-                        "runtime-child",
-                        "runtime-grandchild",
-                        "grandchild-turn",
-                        temporary.toRealPath(),
-                        settings,
-                        CanonicalKnowledgeAccess.Selection.canonicalRequired(grandchild)))) {
+                                null),
+                        grandchild)) {
                     second.append(fixture.entry("assistant", "grandchild evidence"));
                     final var children = fixture.sources.all().stream()
                             .filter(source -> source.purpose() == LearningSources.Purpose.SUBAGENT)
@@ -403,7 +403,10 @@ class BestieTaskSessionsTest {
                     }
                     assertSame(pin, root.access().pin());
                     assertEquals(policy, root.access().runtimePolicy());
-                    assertTrue(child.write(false, "remember this", temporary.toRealPath())
+                    assertSame(root, root.turn(root.id(), "invocation"));
+                    assertEquals("runtime-child", child.access().session());
+                    assertTrue(child.access()
+                            .write(false, "remember this", temporary.toRealPath())
                             .startsWith("rejected:"));
                     second.close();
                     first.close();
@@ -437,15 +440,17 @@ class BestieTaskSessionsTest {
     void taskDescendantsCannotOutliveRevokedSourceAuthority(final String mutation) throws Exception {
         try (final var fixture = new Fixture();
                 final var root = fixture.open()) {
-            final var child = root.child("runtime-child", "turn", "ignored");
-            try (final var history = fixture.children.open(new SubagentSessionHook.Origin(
-                    root.id(),
-                    "runtime-child",
-                    "turn",
-                    temporary.toRealPath(),
-                    new ChatSettings("p", "m", null, null),
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
-                final var grandchild = child.child("grandchild", "turn", "ignored");
+            final var child = root.child("runtime-child", "turn");
+            try (final var history = fixture.children.open(
+                    new SubagentSessionHook.Origin(
+                            root.id(),
+                            "runtime-child",
+                            "turn",
+                            temporary.toRealPath(),
+                            new ChatSettings("p", "m", null, null),
+                            null),
+                    child)) {
+                final var grandchild = child.child("grandchild", "turn");
                 switch (mutation) {
                     case "cancel" -> fixture.active.set(false);
                     case "disable" -> fixture.enabled.set(false);
@@ -480,7 +485,7 @@ class BestieTaskSessionsTest {
                 assertThrows(RuntimeException.class, child::checkActive);
                 assertThrows(RuntimeException.class, grandchild::checkActive);
                 assertThrows(RuntimeException.class, () -> history.append(fixture.entry("user", "denied")));
-                assertThrows(RuntimeException.class, () -> child.child("late", "turn", "ignored"));
+                assertThrows(RuntimeException.class, () -> child.child("late", "turn"));
             }
         }
     }
@@ -493,14 +498,16 @@ class BestieTaskSessionsTest {
         try (final var fixture = new Fixture();
                 final var root = fixture.open()) {
             final var terminated = new AtomicBoolean(false);
-            final var child = root.child("runtime-child", "turn", "ignored");
-            try (final var history = fixture.children.open(new SubagentSessionHook.Origin(
-                    root.id(),
-                    "runtime-child",
-                    "turn",
-                    temporary.toRealPath(),
-                    new ChatSettings("p", "m", null, null),
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
+            final var child = root.child("runtime-child", "turn");
+            try (final var history = fixture.children.open(
+                    new SubagentSessionHook.Origin(
+                            root.id(),
+                            "runtime-child",
+                            "turn",
+                            temporary.toRealPath(),
+                            new ChatSettings("p", "m", null, null),
+                            null),
+                    child)) {
                 history.append(fixture.entry("user", "private child"));
                 final var source = fixture.sources.all().stream()
                         .filter(value -> value.purpose() == LearningSources.Purpose.SUBAGENT)
@@ -826,14 +833,16 @@ class BestieTaskSessionsTest {
         try (final var fixture = new Fixture();
                 final var root = fixture.open()) {
             root.evidenceAppender(root.id()).accept(fixture.entry("user", "private root"));
-            final var child = root.child("runtime-child", "turn", "ignored");
-            try (final var history = fixture.children.open(new SubagentSessionHook.Origin(
-                    root.id(),
-                    "runtime-child",
-                    "turn",
-                    temporary.toRealPath(),
-                    new ChatSettings("p", "m", null, null),
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
+            final var child = root.child("runtime-child", "turn");
+            try (final var history = fixture.children.open(
+                    new SubagentSessionHook.Origin(
+                            root.id(),
+                            "runtime-child",
+                            "turn",
+                            temporary.toRealPath(),
+                            new ChatSettings("p", "m", null, null),
+                            null),
+                    child)) {
                 history.append(fixture.entry("assistant", "private child"));
                 final var childSource = fixture.sources.all().stream()
                         .filter(r -> r.purpose() == LearningSources.Purpose.SUBAGENT)
@@ -1085,7 +1094,7 @@ class BestieTaskSessionsTest {
         private final FileSessionStore store;
         private final ServiceAdmissionGate gate;
         private final KnowledgePolicy policy;
-        private final BestieKnowledgeAdapter.BoundAccess bound;
+        private final BestieKnowledgeAdapter.Snapshot bound;
         private final RunSpec spec;
         private final BestieTaskSessions sessions;
         private final BestieTaskTranscriptPurge purge;
@@ -1109,7 +1118,8 @@ class BestieTaskSessionsTest {
                                             .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                     || bean.type() == JsonMapper.class
                                     || bean.type() == Configuration.class
-                                    || bean.type() == Emitter.class;
+                                    || bean.type() == RuntimeContainer.class
+                                    || bean.type() == EventSender.class;
                         }
 
                         @Override
@@ -1139,8 +1149,7 @@ class BestieTaskSessionsTest {
                     true,
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
             setupPolicy.set(policy);
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
             final var pin = knowledge.pin(
                     KnowledgeRecords.transaction(),
                     "task-pin",
@@ -1221,7 +1230,8 @@ class BestieTaskSessionsTest {
                     resolver,
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             purge = new BestieTaskTranscriptPurge(records, store, gate);
             final var childProfile = new BestieProductProfile(
                     root.resolve("ordinary"),
@@ -1253,7 +1263,8 @@ class BestieTaskSessionsTest {
                                             mapper.toString(Map.of("learning", Map.of("enabled", enabled.get())))));
                         }
                     },
-                    childProfile);
+                    childProfile,
+                    new BestieExecutions());
         }
 
         private BestieTaskSessions.Session open() throws Exception {

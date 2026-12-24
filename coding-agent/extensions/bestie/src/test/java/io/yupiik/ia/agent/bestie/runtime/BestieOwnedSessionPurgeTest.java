@@ -6,12 +6,12 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieRuntimeConfiguration;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeManagementService;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog;
@@ -25,7 +25,6 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
@@ -377,12 +376,8 @@ class BestieOwnedSessionPurgeTest {
                     "parent-binding", records.revision(), "foreground-runtime", parent, Map.of("source", parentSource));
             final var ownership = new BestieForegroundOwnership(home, support.journal(), support.mapper());
             try (final var owner = ownership.attach(parent);
-                    final var adapter = new BestieKnowledgeAdapter(
-                            configuration,
-                            knowledge,
-                            records,
-                            support.clock(),
-                            () -> BestieKnowledgeService.Mode.OFF)) {
+                    final var adapter =
+                            testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF)) {
                 purge.createdForeground(parent, owner.generation());
                 owner.beginTurn();
                 final var pin =
@@ -406,11 +401,13 @@ class BestieOwnedSessionPurgeTest {
                                 support.mapper(),
                                 new BestieRuntimeConfiguration(
                                         configuration.storageHome(), configuration.memory(), configuration.skills())),
-                        childProfile);
-                final var selection = CanonicalKnowledgeAccess.Selection.canonicalRequired(BestieChildSessions.child(
-                        bound, "child-runtime", "child-turn", bound::checkActive, routes, gate));
-                try (final var history = hook.open(new SubagentSessionHook.Origin(
-                        parent, "child-runtime", "child-turn", home, settings, selection))) {
+                        childProfile,
+                        new BestieExecutions());
+                final var selection = BestieChildSessions.child(
+                        bound, "child-runtime", "child-turn", bound::checkActive, routes, gate);
+                try (final var history = hook.open(
+                        new SubagentSessionHook.Origin(parent, "child-runtime", "child-turn", home, settings, null),
+                        selection)) {
                     final var child = sources.all().getLast();
                     final var file = store.path(child.session());
                     final var permissions = PosixFilePermissions.fromString("rwx------");
@@ -432,9 +429,11 @@ class BestieOwnedSessionPurgeTest {
                     assertTrue(records.entries("child-transcript-closed").isEmpty());
                     final String nestedSession;
                     if ("nested".equals(scenario)) {
-                        final var nestedSelection = selection.child("nested-runtime", "nested-turn", null);
-                        try (final var nested = hook.open(new SubagentSessionHook.Origin(
-                                "child-runtime", "nested-runtime", "nested-turn", home, settings, nestedSelection))) {
+                        final var nestedSelection = selection.child("nested-runtime", "nested-turn");
+                        try (final var nested = hook.open(
+                                new SubagentSessionHook.Origin(
+                                        "child-runtime", "nested-runtime", "nested-turn", home, settings, "child-turn"),
+                                nestedSelection)) {
                             nestedSession = sources.all().getLast().session();
                             Files.setPosixFilePermissions(store.sessionDir(nestedSession), permissions);
                             nested.append(SessionEntry.of(3, "assistant", "nested private advice", null, null));

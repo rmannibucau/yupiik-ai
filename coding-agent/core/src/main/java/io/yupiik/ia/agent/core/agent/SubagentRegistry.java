@@ -85,11 +85,12 @@ public class SubagentRegistry implements AutoCloseable {
             });
 
     /**
-     * Process-wide per-target-provider in-flight sub-agent count: the {@code N-1} cap (N = the
-     * provider's {@code maxConcurrent}, reserved one slot for the main session) is global per
+     * Process-wide per-target-provider in-flight sub-agent count: the admission cap is global per
      * instance. Bounded by the number of configured providers, so no session-keyed cleanup is needed.
      */
     private final ConcurrentHashMap<String, AtomicInteger> providerSubagents = new ConcurrentHashMap<>();
+    // One foreground slot per root provider with active children; reference counts are guarded by admissionLock.
+    private final Map<String, Integer> rootProviderReservations = new LinkedHashMap<>();
 
     /** The per-session cap ({@code yca.subagents.maxConcurrent}): the "number of sub agents per session" limit. */
     private final int sessionMaxConcurrent;
@@ -139,7 +140,7 @@ public class SubagentRegistry implements AutoCloseable {
 
     /**
      * The per-session sub-agent budget: the number of simultaneous sub-agents one session may keep
-     * in flight ({@code yca.subagents.maxConcurrent}). The per-provider {@code N-1} cap is enforced
+     * in flight ({@code yca.subagents.maxConcurrent}). The per-provider cap is enforced
      * separately at admission against the target provider (see {@link #start}).
      */
     public int maxConcurrent() {
@@ -163,10 +164,12 @@ public class SubagentRegistry implements AutoCloseable {
     public enum RefusalReason {
         DISABLED,
         PARENT_CANCELLED,
-        /** Target provider maxConcurrent == 1: the main session reserves the only slot. */
+        /** The caller shares a serial provider with the child and needs headroom. */
         PROVIDER_FORBIDDEN,
-        /** Target provider already runs N-1 sub-agents (its cap minus the main-session slot). */
+        /** Target provider already runs as many children as this route permits. */
         PROVIDER_FULL,
+        /** The root provider has no room for its foreground reservation. */
+        ROOT_PROVIDER_FULL,
         /** The spawning session already has {@code yca.subagents.maxConcurrent} sub-agents in flight. */
         SESSION_FULL,
         NOT_RESUMABLE,
@@ -206,51 +209,77 @@ public class SubagentRegistry implements AutoCloseable {
         return Optional.ofNullable(result.state());
     }
 
+    public StartResult start(final AgentRunSpec spec, final String providerId, final SubagentBudget budget) {
+        return start(spec, providerId, null, null, budget);
+    }
+
     /**
      * Admit a sub-agent against the two independent limits:
      * <ol>
      *   <li>the per-session cap ({@code yca.subagents.maxConcurrent}) via {@code budget};</li>
-     *   <li>the per-target-provider {@code N-1} cap (N = the provider's {@code maxConcurrent} when
-     *       {@code >= 0}, else the global {@code yca.llm.maxConcurrent}); N == 1 forbids sub-agents
-     *       on that provider entirely, N &gt; 1 allows at most N-1 concurrent sub-agents there.</li>
+     *   <li>the per-target-provider cap (the provider's {@code maxConcurrent} when {@code >= 0},
+     *       else the global {@code yca.llm.maxConcurrent}). A positive cap is reduced by one when
+     *       the caller uses the target provider or its provider is unknown.</li>
      * </ol>
      * Both gates must pass. On refusal nothing is acquired or reserved (no leak), and the reason is
      * returned so {@code spawn_subagent} can hint the LLM about the limiting factor.
      *
      * @param providerId the provider the sub-agent will actually run on (from the effective model);
      *     null/blank falls back to the process-wide current provider
+     * @param parentProviderId the resolved provider of the spawning session, or null if unknown
+     * @param parentSubagentId the spawning child, or null for a root session
      * @param budget the spawning session's budget; null skips the per-session gate (tests, standalone)
      */
-    public StartResult start(final AgentRunSpec spec, final String providerId, final SubagentBudget budget) {
+    public StartResult start(
+            final AgentRunSpec spec,
+            final String providerId,
+            final String parentProviderId,
+            final String parentSubagentId,
+            final SubagentBudget budget) {
         admissionLock.lock();
         try {
             if (spec.subagentScope() != null
                     && spec.subagentScope().parentCancelled().getAsBoolean()) {
                 return new StartResult(null, RefusalReason.PARENT_CANCELLED);
             }
-            return startAdmitted(spec, providerId, budget);
+            final var parent = parentSubagentId == null ? null : subagents.get(parentSubagentId);
+            final var rootProviderId = parent != null && parent.childSessionId().equals(spec.parentSessionId())
+                    ? parent.rootProviderId
+                    : parentProviderId == null || parentProviderId.isBlank()
+                            ? providerKey(providerId)
+                            : parentProviderId;
+            return startAdmitted(spec, providerId, budget, rootProviderId);
         } finally {
             unlockAdmission();
         }
     }
 
-    private StartResult startAdmitted(final AgentRunSpec spec, final String providerId, final SubagentBudget budget) {
+    private StartResult startAdmitted(
+            final AgentRunSpec spec,
+            final String providerId,
+            final SubagentBudget budget,
+            final String rootProviderId) {
         if (closed || !enabled(budget)) {
             return new StartResult(null, RefusalReason.DISABLED);
         }
         final var n = providerConcurrency(providerId);
-        if (n == 1) {
+        final var key = providerKey(providerId);
+        final var sharesRootProvider = key.equals(rootProviderId);
+        if (n == 1 && sharesRootProvider) {
             return new StartResult(null, RefusalReason.PROVIDER_FORBIDDEN);
         }
-        if (n > 1) {
-            final var counter = providerCounter(providerKey(providerId));
+        if (!sharesRootProvider && rootProviderFull(rootProviderId)) {
+            return new StartResult(null, RefusalReason.ROOT_PROVIDER_FULL);
+        }
+        if (n > 0) {
+            final var counter = providerCounter(key);
             // reserve-then-rollback: atomic against concurrent spawns on the same provider
             final var reserved = counter.incrementAndGet();
-            if (reserved > n - 1) {
+            if (reserved > n - foregroundSlots(key, rootProviderId)) {
                 counter.decrementAndGet();
                 return new StartResult(null, RefusalReason.PROVIDER_FULL);
             }
-            final var state = admit(budget, spec, providerKey(providerId), true);
+            final var state = admit(budget, spec, key, true, rootProviderId);
             if (state == null) {
                 counter.decrementAndGet();
                 return new StartResult(null, RefusalReason.SESSION_FULL);
@@ -258,7 +287,7 @@ public class SubagentRegistry implements AutoCloseable {
             return new StartResult(state, null);
         }
         // unlimited provider (n <= 0): only the session cap applies
-        final var state = admit(budget, spec, providerKey(providerId), false);
+        final var state = admit(budget, spec, key, false, rootProviderId);
         if (state == null) {
             return new StartResult(null, RefusalReason.SESSION_FULL);
         }
@@ -272,7 +301,8 @@ public class SubagentRegistry implements AutoCloseable {
             final SubagentBudget budget,
             final AgentRunSpec spec,
             final String providerKey,
-            final boolean providerPermit) {
+            final boolean providerPermit,
+            final String rootProviderId) {
         if (budget != null && !budget.tryAcquire()) {
             return null;
         }
@@ -280,11 +310,12 @@ public class SubagentRegistry implements AutoCloseable {
             retainedConcurrency.accumulateAndGet(budget.maxConcurrent(), Math::max);
         }
         final var id = UUID.randomUUID().toString();
-        final var state = new SubagentState(id, spec, System.currentTimeMillis(), providerKey, budget);
+        final var state = new SubagentState(id, spec, System.currentTimeMillis(), providerKey, budget, rootProviderId);
         state.owner = this;
         state.admittedBudget = budget;
         state.providerPermit = providerPermit;
         state.sessionPermit = budget != null;
+        reserveRootProvider(state);
         subagents.put(id, state);
         return state;
     }
@@ -315,8 +346,30 @@ public class SubagentRegistry implements AutoCloseable {
         return providerSubagents.computeIfAbsent(providerKey, _ -> new AtomicInteger());
     }
 
+    private int foregroundSlots(final String providerKey, final String rootProviderId) {
+        return providerKey.equals(rootProviderId) || rootProviderReservations.containsKey(providerKey) ? 1 : 0;
+    }
+
+    private boolean rootProviderFull(final String rootProviderId) {
+        if (rootProviderReservations.containsKey(rootProviderId)) {
+            return false;
+        }
+        final var capacity = providerConcurrency(rootProviderId);
+        return capacity > 0 && providerActive(rootProviderId) >= capacity;
+    }
+
+    private void reserveRootProvider(final SubagentState state) {
+        rootProviderReservations.merge(state.rootProviderId, 1, Integer::sum);
+        state.rootProviderPermit = true;
+    }
+
     /** Releases both limits held by a state (its provider reservation + its session permit). */
     private void release(final SubagentState state) {
+        if (state.rootProviderPermit) {
+            state.rootProviderPermit = false;
+            rootProviderReservations.computeIfPresent(
+                    state.rootProviderId, (_, count) -> count == 1 ? null : count - 1);
+        }
         if (state.providerPermit) {
             state.providerPermit = false;
             final var counter = providerSubagents.get(state.providerId());
@@ -540,11 +593,14 @@ public class SubagentRegistry implements AutoCloseable {
                 return new StartResult(null, RefusalReason.DISABLED);
             }
             final var n = providerConcurrency(state.providerId());
-            if (n == 1) {
+            if (n == 1 && state.providerId().equals(state.rootProviderId)) {
                 return new StartResult(null, RefusalReason.PROVIDER_FORBIDDEN);
             }
+            if (!state.providerId().equals(state.rootProviderId) && rootProviderFull(state.rootProviderId)) {
+                return new StartResult(null, RefusalReason.ROOT_PROVIDER_FULL);
+            }
             final var counter = providerCounter(state.providerId());
-            if (n > 1 && counter.get() >= n - 1) {
+            if (n > 0 && counter.get() >= n - foregroundSlots(state.providerId(), state.rootProviderId)) {
                 return new StartResult(null, RefusalReason.PROVIDER_FULL);
             }
             final var budget = state.subagentBudget();
@@ -555,10 +611,11 @@ public class SubagentRegistry implements AutoCloseable {
             if (budget != null) {
                 retainedConcurrency.accumulateAndGet(budget.maxConcurrent(), Math::max);
             }
-            state.providerPermit = n > 1;
+            state.providerPermit = n > 0;
             if (state.providerPermit) {
                 counter.incrementAndGet();
             }
+            reserveRootProvider(state);
             completedResults.remove(id);
             continuation = state.resume;
             invocation = state.reset();
@@ -969,6 +1026,7 @@ public class SubagentRegistry implements AutoCloseable {
         private final String id;
         private final AgentRunSpec spec;
         private final long startedAt;
+        private final String rootProviderId;
         private volatile SubagentResult result;
         private volatile boolean cancelled;
         private volatile boolean done;
@@ -979,6 +1037,7 @@ public class SubagentRegistry implements AutoCloseable {
         private SubagentBudget admittedBudget;
         // Guarded by the owning registry's admission lock.
         private boolean providerPermit;
+        private boolean rootProviderPermit;
         private boolean sessionPermit;
         private boolean collected;
         private long completionOrder;
@@ -1015,15 +1074,16 @@ public class SubagentRegistry implements AutoCloseable {
         }
 
         SubagentState(final String id, final AgentRunSpec spec, final long startedAt, final String providerId) {
-            this(id, spec, startedAt, providerId, spec.subagentBudget());
+            this(id, spec, startedAt, providerId, spec.subagentBudget(), providerId);
         }
 
-        SubagentState(
+        private SubagentState(
                 final String id,
                 final AgentRunSpec spec,
                 final long startedAt,
                 final String providerId,
-                final SubagentBudget budget) {
+                final SubagentBudget budget,
+                final String rootProviderId) {
             this.id = id;
             this.spec = providerId == null
                     ? spec
@@ -1041,6 +1101,7 @@ public class SubagentRegistry implements AutoCloseable {
                             spec.admittedModel(),
                             spec.subagentScope());
             this.startedAt = startedAt;
+            this.rootProviderId = rootProviderId;
         }
 
         public String id() {

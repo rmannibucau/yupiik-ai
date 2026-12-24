@@ -11,7 +11,6 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.lifecycle.Start;
 import io.yupiik.fusion.framework.api.main.Args;
 import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
@@ -19,6 +18,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway;
 import io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.github.execution.RestrictedServicesGateway;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -32,7 +32,7 @@ public final class IsolatedGatewayModule implements FusionModule {
             Args.class,
             ArgsConfigSource.class,
             Configuration.class,
-            Emitter.class,
+            EventSender.class,
             RuntimeContainer.class,
             GatewayApplication.class,
             GatewaySettings.class,

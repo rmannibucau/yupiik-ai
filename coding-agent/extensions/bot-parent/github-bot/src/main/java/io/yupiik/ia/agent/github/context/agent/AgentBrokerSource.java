@@ -25,11 +25,11 @@ import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.BaseBean;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.container.configuration.ConfigurationImpl;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.internal.framework.JsonModule;
 import io.yupiik.fusion.json.serialization.JsonCodec;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.StandardStreamsProducer;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.github.GithubBotModule;
@@ -180,7 +180,7 @@ public final class AgentBrokerSource {
                     return true;
                 }
                 final var type = bean.type();
-                return type == Emitter.class
+                return type == EventSender.class
                         || type == RuntimeContainer.class
                         || type == JsonMapper.class
                         || type instanceof ParameterizedType parameterized

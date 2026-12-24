@@ -9,21 +9,22 @@ import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog.claimDigest;
 import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords.require;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
-import io.yupiik.ia.agent.bestie.knowledge.BestieSkillAccess;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
-import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
+import io.yupiik.ia.agent.core.agent.SubagentSessionHook.History;
+import io.yupiik.ia.agent.core.agent.SubagentSessionHook.Origin;
+import io.yupiik.ia.agent.core.agent.SubagentSessionOpeningEvent;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
@@ -43,7 +44,6 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -54,7 +54,7 @@ import java.util.function.UnaryOperator;
 
 /** Trusted child append boundary. Source setup grants eligibility, never spending or human intent. */
 @ApplicationScoped
-public class BestieChildSessions implements SubagentSessionHook {
+public class BestieChildSessions {
     private static final String ORIGIN = "child-session-origin";
     private final KnowledgeRecords records;
     private final BestieKnowledgeService knowledge;
@@ -63,6 +63,7 @@ public class BestieChildSessions implements SubagentSessionHook {
     private final JsonMapper mapper;
     private final Clock clock;
     private final BestieConfigurationService configuration;
+    private final BestieExecutions executions;
     private final ReentrantLock lock = new ReentrantLock();
 
     /** Inert constructor for Fusion's delegating application-scope subclass only. */
@@ -74,6 +75,7 @@ public class BestieChildSessions implements SubagentSessionHook {
         mapper = null;
         clock = null;
         configuration = null;
+        executions = null;
     }
 
     public BestieChildSessions(
@@ -84,7 +86,8 @@ public class BestieChildSessions implements SubagentSessionHook {
             final JsonMapper mapper,
             final Clock clock,
             final BestieConfigurationService configuration,
-            final BestieProductProfile profile) {
+            final BestieProductProfile profile,
+            final BestieExecutions executions) {
         this.records = Objects.requireNonNull(records);
         this.knowledge = Objects.requireNonNull(knowledge);
         this.sources = Objects.requireNonNull(sources);
@@ -92,27 +95,40 @@ public class BestieChildSessions implements SubagentSessionHook {
         this.mapper = Objects.requireNonNull(mapper);
         this.clock = Objects.requireNonNull(clock);
         this.configuration = Objects.requireNonNull(configuration);
+        this.executions = Objects.requireNonNull(executions);
         Objects.requireNonNull(profile);
         require(
                 store.dir().toAbsolutePath().normalize().startsWith(profile.home()),
                 "Child sessions require private Bestie storage");
     }
 
-    @Override
-    public History open(final Origin origin) {
-        if (origin.knowledge().access() instanceof ChildAccess child && child.gate != null) {
-            return child.gate.admitted(() -> openAdmitted(origin));
+    public void opening(@OnEvent final SubagentSessionOpeningEvent event) {
+        final var origin = event.origin();
+        final var foreground = executions.foreground(origin.parentSession());
+        final var task = executions.task(origin.parentSession());
+        final var child = executions.child(origin.parentSession());
+        if (foreground == null && task == null && child == null) {
+            return;
         }
-        return openAdmitted(origin);
+        require(event.qualified(), "Bestie child requires qualified execution");
+        final ChildState authority;
+        if (foreground != null) {
+            authority =
+                    foreground.turn(origin.parentSession(), origin.parentTurn()).child(origin.session(), origin.turn());
+        } else if (task != null) {
+            authority = task.turn(origin.parentSession(), origin.parentTurn()).child(origin.session(), origin.turn());
+        } else {
+            child.requireTurn(origin.parentTurn());
+            authority = child.child(origin.session(), origin.turn());
+        }
+        event.addHistory(open(origin, authority));
     }
 
-    private History openAdmitted(final Origin origin) {
-        // A Bestie distribution must never silently accept an unsupported/legacy child capability.
-        require(
-                origin.knowledge().canonicalRequired() && origin.knowledge().access() instanceof ChildAccess,
-                "Child evidence requires explicit Bestie child authority");
-        origin.knowledge().checkActive();
-        final var authority = (ChildAccess) origin.knowledge().access();
+    public History open(final Origin origin, final ChildState authority) {
+        return authority.gate.admitted(() -> openAdmitted(origin, authority));
+    }
+
+    private History openAdmitted(final Origin origin, final ChildState authority) {
         final var access = authority.access;
         require(
                 authority.parentSession == null || authority.parentSession.equals(origin.parentSession()),
@@ -205,12 +221,21 @@ public class BestieChildSessions implements SubagentSessionHook {
                                 origin.settings().model(),
                                 "catalogRevision",
                                 access.pin().catalogRevision()));
-                final var owner = transcriptOwner(session, source, origin);
+                final var owner = transcriptOwner(session, source, origin, authority);
                 identities.put(source, identity);
                 final var history = new ChildHistory(
-                        origin, access, parent.id(), session, source, exposure, channel, Map.copyOf(identities), owner);
-                ((ChildAccess) origin.knowledge().access()).sourceActive = history::checkSources;
-                ((ChildAccess) origin.knowledge().access()).invocations = history::appendInvocation;
+                        origin,
+                        authority,
+                        parent.id(),
+                        session,
+                        source,
+                        exposure,
+                        channel,
+                        Map.copyOf(identities),
+                        owner);
+                history.authority.sourceActive = history::checkSources;
+                history.authority.invocations = history::appendInvocation;
+                history.registrationHandle = executions.registerChild(authority);
                 return history;
             } catch (final IOException | RuntimeException | Error failure) {
                 if (channel != null) {
@@ -235,15 +260,15 @@ public class BestieChildSessions implements SubagentSessionHook {
     }
 
     /** Explicit delegation seam for foreground/task owners. No protected remembering is delegated. */
-    public static CanonicalKnowledgeAccess.Access child(
-            final BestieKnowledgeAdapter.BoundAccess parent,
+    public static BestieChildSessions.ChildState child(
+            final BestieKnowledgeAdapter.Snapshot parent,
             final String session,
             final String turn,
             final Runnable parentActive,
             final BestieForegroundRoutes routes,
             final ServiceAdmissionGate gate) {
         parentActive.run();
-        return new ChildAccess(
+        return new ChildState(
                 parent.child(session, turn, parent.runtimePolicy()),
                 parentActive,
                 settings -> require(
@@ -256,8 +281,8 @@ public class BestieChildSessions implements SubagentSessionHook {
     }
 
     /** Task handoff: immutable root route validator and runtime ancestry, never a provider lookup. */
-    public static CanonicalKnowledgeAccess.Access child(
-            final BestieKnowledgeAdapter.BoundAccess parent,
+    public static BestieChildSessions.ChildState child(
+            final BestieKnowledgeAdapter.Snapshot parent,
             final String session,
             final String turn,
             final Runnable parentActive,
@@ -266,7 +291,7 @@ public class BestieChildSessions implements SubagentSessionHook {
             final String taskRoot,
             final UnaryOperator<SessionEntry> sanitize) {
         parentActive.run();
-        return new TaskChildAccess(
+        return new ChildState(
                 parent.child(session, turn, parent.runtimePolicy()),
                 parentActive,
                 route,
@@ -276,29 +301,13 @@ public class BestieChildSessions implements SubagentSessionHook {
                 Objects.requireNonNull(sanitize));
     }
 
-    private static final class TaskChildAccess extends ChildAccess implements ServiceAdmissionGate.Bound {
-        private final ServiceAdmissionGate serviceGate;
-
-        private TaskChildAccess(
-                final BestieKnowledgeAdapter.BoundAccess access,
-                final Runnable parentActive,
-                final Consumer<ChatSettings> route,
-                final ServiceAdmissionGate gate,
-                final String taskRoot,
-                final String parentSession,
-                final UnaryOperator<SessionEntry> sanitize) {
-            super(access, parentActive, route, gate, taskRoot, parentSession, sanitize);
-            this.serviceGate = gate;
-        }
-
+    public static final class ChildState implements SessionInvocationEvidence, ServiceAdmissionGate.Bound {
         @Override
         public ServiceAdmissionGate serviceGate() {
-            return serviceGate;
+            return gate;
         }
-    }
 
-    private static class ChildAccess implements BestieSkillAccess, SessionInvocationEvidence {
-        private final BestieKnowledgeAdapter.BoundAccess access;
+        private final BestieKnowledgeAdapter.Snapshot access;
         private final Runnable parentActive;
         private final Consumer<ChatSettings> route;
         private final ServiceAdmissionGate gate;
@@ -326,8 +335,8 @@ public class BestieChildSessions implements SubagentSessionHook {
             invocations.accept(event, childSession);
         }
 
-        private ChildAccess(
-                final BestieKnowledgeAdapter.BoundAccess access,
+        private ChildState(
+                final BestieKnowledgeAdapter.Snapshot access,
                 final Runnable parentActive,
                 final Consumer<ChatSettings> route,
                 final ServiceAdmissionGate gate,
@@ -343,18 +352,25 @@ public class BestieChildSessions implements SubagentSessionHook {
             this.sanitize = Objects.requireNonNull(sanitize);
         }
 
-        @Override
+        public void requireTurn(final String turn) {
+            require(access.turn().equals(turn), "Child turn identity mismatch");
+            checkActive();
+        }
+
+        public BestieKnowledgeAdapter.Snapshot access() {
+            return access;
+        }
+
         public void checkActive() {
             parentActive.run();
             access.checkActive();
             sourceActive.run();
         }
 
-        @Override
-        public CanonicalKnowledgeAccess.Access child(final String session, final String turn, final String policy) {
+        public BestieChildSessions.ChildState child(final String session, final String turn) {
             checkActive();
             return taskRoot == null
-                    ? new ChildAccess(
+                    ? new ChildState(
                             access.child(session, turn, access.runtimePolicy()),
                             this::checkActive,
                             route,
@@ -362,7 +378,7 @@ public class BestieChildSessions implements SubagentSessionHook {
                             null,
                             null,
                             sanitize)
-                    : new TaskChildAccess(
+                    : new ChildState(
                             access.child(session, turn, access.runtimePolicy()),
                             this::checkActive,
                             route,
@@ -372,40 +388,9 @@ public class BestieChildSessions implements SubagentSessionHook {
                             sanitize);
         }
 
-        @Override
         public void checkRoute(final ChatSettings settings) {
             checkActive();
             route.accept(settings);
-        }
-
-        @Override
-        public String memory(final boolean global, final Path workdir) {
-            checkActive();
-            return access.memory(global, workdir);
-        }
-
-        @Override
-        public String write(final boolean global, final String fact, final Path workdir) {
-            checkActive();
-            return access.write(global, fact, workdir);
-        }
-
-        @Override
-        public List<BestieSkillAccess.Skill> skills(final Path workdir) {
-            checkActive();
-            return access.skills(workdir);
-        }
-
-        @Override
-        public String skill(final String id, final Path workdir) {
-            checkActive();
-            return access.skill(id, workdir);
-        }
-
-        @Override
-        public String skillResource(final String id, final String resource, final Path workdir) {
-            checkActive();
-            return access.skillResource(id, resource, workdir);
         }
     }
 
@@ -471,7 +456,8 @@ public class BestieChildSessions implements SubagentSessionHook {
 
     // One-shot creation proof only. Never upgrade a legacy lineage retrospectively.
     private BestieOwnedSessionPurge.ChildOwnership transcriptOwner(
-            final String session, final String source, final Origin origin) throws IOException {
+            final String session, final String source, final Origin origin, final ChildState authority)
+            throws IOException {
         final var parentOrigin = records.latest(ORIGIN, claimDigest(origin.parentSession()), Map.class)
                 .orElse(null);
         final var parentSession = parentOrigin == null ? origin.parentSession() : (String) parentOrigin.get("session");
@@ -481,7 +467,6 @@ public class BestieChildSessions implements SubagentSessionHook {
         if (parentOrigin != null && parentOwner == null) {
             return null; // A legacy child lineage cannot acquire creation proof retrospectively.
         }
-        final var authority = (ChildAccess) origin.knowledge().access();
         final var root = parentOwner == null ? parentSession : parentOwner.foreground();
         final var task = authority.taskRoot == null
                 ? null
@@ -556,7 +541,9 @@ public class BestieChildSessions implements SubagentSessionHook {
 
     private final class ChildHistory implements History {
         private final Origin origin;
-        private final BestieKnowledgeAdapter.BoundAccess access;
+        private final ChildState authority;
+        private BestieExecutions.Registration registrationHandle;
+        private final BestieKnowledgeAdapter.Snapshot access;
         private final String parent;
         private final String session;
         private final String source;
@@ -571,7 +558,7 @@ public class BestieChildSessions implements SubagentSessionHook {
 
         private ChildHistory(
                 final Origin origin,
-                final BestieKnowledgeAdapter.BoundAccess access,
+                final ChildState authority,
                 final String parent,
                 final String session,
                 final String source,
@@ -580,7 +567,8 @@ public class BestieChildSessions implements SubagentSessionHook {
                 final Map<String, SourceIdentity> identities,
                 final BestieOwnedSessionPurge.ChildOwnership owner) {
             this.origin = origin;
-            this.access = access;
+            this.authority = authority;
+            this.access = authority.access;
             this.parent = parent;
             this.session = session;
             this.source = source;
@@ -594,10 +582,8 @@ public class BestieChildSessions implements SubagentSessionHook {
         private void checkSources() {
             lock.lock();
             try {
-                require(
-                        !closed || ((ChildAccess) origin.knowledge().access()).taskRoot == null,
-                        "Task child history closed");
-                if (((ChildAccess) origin.knowledge().access()).taskRoot != null) {
+                require(!closed || authority.taskRoot == null, "Task child history closed");
+                if (authority.taskRoot != null) {
                     final var current = sources.get(source);
                     require(
                             current != null
@@ -626,24 +612,19 @@ public class BestieChildSessions implements SubagentSessionHook {
 
         @Override
         public void append(final SessionEntry original) {
-            final var authority = (ChildAccess) origin.knowledge().access();
-            if (authority.gate != null) {
-                authority.gate.admitted(() -> {
-                    appendAdmitted(original);
-                    return null;
-                });
-            } else {
+            authority.gate.admitted(() -> {
                 appendAdmitted(original);
-            }
+                return null;
+            });
         }
 
         private void appendAdmitted(final SessionEntry original) {
             lock.lock();
             try {
                 require(!closed, "Child history is closed");
-                origin.knowledge().checkActive();
+                authority.checkActive();
                 checkSources();
-                final var entry = evidence(((ChildAccess) origin.knowledge().access()).sanitize.apply(original));
+                final var entry = evidence(authority.sanitize.apply(original));
                 final var destination = access.pin().destination();
                 requireLive(sources.get(parent), destination);
                 requireLive(sources.get(source), destination);
@@ -679,7 +660,6 @@ public class BestieChildSessions implements SubagentSessionHook {
         }
 
         private void appendInvocation(final AgentEvent.SubagentInvocationChanged event, final String childSession) {
-            final var authority = (ChildAccess) origin.knowledge().access();
             try (final var ignored = authority.gate.exclusive()) {
                 lock.lock();
                 try {
@@ -717,12 +697,7 @@ public class BestieChildSessions implements SubagentSessionHook {
 
         @Override
         public void close() {
-            final var authority = (ChildAccess) origin.knowledge().access();
-            if (authority.gate != null) {
-                try (final var ignored = authority.gate.exclusive()) {
-                    closeExclusive();
-                }
-            } else {
+            try (final var ignored = authority.gate.exclusive()) {
                 closeExclusive();
             }
         }
@@ -744,6 +719,7 @@ public class BestieChildSessions implements SubagentSessionHook {
                             owner);
                     closurePublished = true;
                 }
+                registrationHandle.close();
             } catch (final IOException failure) {
                 throw new UncheckedIOException(failure);
             } finally {

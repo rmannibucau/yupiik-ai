@@ -40,6 +40,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.PermissionsChangedEvent;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
@@ -660,7 +661,7 @@ class CliSessionSwitchTest {
         private final FileSessionStore store;
         private final MemoryStore memory;
         private final ShellRegistry registry;
-        private final Emitter emitter;
+        private final EventSender emitter;
         private boolean failRoot;
         private boolean rejectInheritedSelection;
         private boolean failCreate;
@@ -746,7 +747,7 @@ class CliSessionSwitchTest {
             store.replace("A", List.of(Message.projectDir(alpha.toString()), Message.user("history-A")));
             store.replace("B", List.of(Message.projectDir(beta.toString()), Message.user("history-B")));
             memory = new MemoryStore(configuration);
-            emitter = new Emitter() {
+            emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (event instanceof ShellRegistered registered) {
@@ -757,7 +758,7 @@ class CliSessionSwitchTest {
                         hooks.add(changed);
                     }
                 }
-            };
+            });
             registry = new ShellRegistry(emitter);
         }
 

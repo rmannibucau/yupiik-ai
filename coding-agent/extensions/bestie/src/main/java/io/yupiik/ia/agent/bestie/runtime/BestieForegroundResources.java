@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.runtime;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.runtime.BestieForegroundSessions.Session.ForegroundState;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -19,7 +20,6 @@ import io.yupiik.ia.agent.core.llm.ChatResult;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ProviderConcurrencyGates;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
@@ -247,23 +247,20 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
             final String session,
             final long generation,
             final BestieForegroundSessions.Selection selection,
-            final CanonicalKnowledgeAccess.Selection knowledge) {
+            final ForegroundState authority) {
         validate(selection);
-        if (!(knowledge.access() instanceof ServiceAdmissionGate.Bound bound)) {
-            throw new IllegalArgumentException("Foreground resource requires its home admission authority");
-        }
-        return bound.serviceGate()
-                .admitted(() -> createAdmitted(session, generation, selection, knowledge, bound.serviceGate()));
+        final var gate = authority.serviceGate();
+        return gate.admitted(() -> createAdmitted(session, generation, selection, authority, gate));
     }
 
     private SessionRuntime createAdmitted(
             final String session,
             final long generation,
             final BestieForegroundSessions.Selection selection,
-            final CanonicalKnowledgeAccess.Selection knowledge,
+            final ForegroundState authority,
             final ServiceAdmissionGate gate) {
         final var key = new Key(session, generation);
-        final var scope = new Scope(selection, knowledge, gate, currentTools(), currentMode());
+        final var scope = new Scope(selection, authority, gate, currentTools(), currentMode());
         final var previous = scopes.putIfAbsent(key, scope);
         if (previous != null) {
             if (!previous.proven() || !previous.retired) {
@@ -278,8 +275,8 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
             final var persona =
                     selection.profile() == null ? null : selection.profile().prompt();
             if (scope.tools.isEmpty()) {
-                scope.runtime = runtimes.createForegroundConversation(
-                        session, selection.workdir(), scope.client, knowledge, persona);
+                scope.runtime =
+                        runtimes.createForegroundConversation(session, selection.workdir(), scope.client, persona);
             } else {
                 final var workdir = selection.workdir();
                 final var home = controllerHome();
@@ -324,7 +321,6 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
                     scope.runtime = runtimes.createForegroundManaged(
                             session,
                             scope.client,
-                            knowledge,
                             persona,
                             tools,
                             tools.stream()
@@ -336,24 +332,10 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
                             scope.delegating());
                 } else if (scope.delegating()) {
                     scope.runtime = runtimes.createForegroundDelegating(
-                            session,
-                            scope.client,
-                            knowledge,
-                            persona,
-                            tools,
-                            policy,
-                            scope::admitOperation,
-                            scope.evidence);
+                            session, scope.client, persona, tools, policy, scope::admitOperation, scope.evidence);
                 } else {
                     scope.runtime = runtimes.createForegroundLocal(
-                            session,
-                            scope.client,
-                            knowledge,
-                            persona,
-                            tools,
-                            policy,
-                            scope::admitOperation,
-                            scope.evidence);
+                            session, scope.client, persona, tools, policy, scope::admitOperation, scope.evidence);
                 }
             }
             return scope.runtime;
@@ -395,8 +377,8 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
             final BtwAnswerer answerer,
             final String question,
             final BooleanSupplier cancelled) {
-        final var scope = Objects.requireNonNull(
-                scopes.get(new Key(turn.knowledge().session(), turn.generation())), "foreground scope");
+        final var scope =
+                Objects.requireNonNull(scopes.get(new Key(turn.sessionId(), turn.generation())), "foreground scope");
         if (scope.runtime != turn.runtime()) {
             throw new IllegalArgumentException("Side question belongs to a different foreground runtime");
         }
@@ -404,7 +386,8 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
         return answerer.askPinned(
                 question,
                 scope.runtime,
-                turn.knowledge(),
+                turn.sessionId(),
+                turn.id(),
                 scope.client,
                 scope.evidence,
                 scope::admitOperation,
@@ -428,18 +411,22 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
             scope.admitOperation();
             return null;
         });
-        admission.run();
+        final Runnable sideAdmission = () -> {
+            question.knowledge().checkActive();
+            admission.run();
+        };
+        sideAdmission.run();
         return answerer.askPinnedSide(
                         input,
                         scope.runtime,
-                        question.knowledge(),
                         question.id(),
                         question.history(),
                         question.evidence()::append,
                         question.resources(),
-                        new ScopedClient(scope, scope.client.selected, question.knowledge(), question.resources()),
+                        new ScopedClient(
+                                scope, scope.client.selected, question.knowledge()::checkActive, question.resources()),
                         scope.evidence,
-                        admission,
+                        sideAdmission,
                         cancelled)
                 .thenApply(answer -> scope.gate.admitted(() -> {
                     question.knowledge().checkActive();
@@ -562,16 +549,18 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
         private volatile boolean closing;
         private volatile boolean observedCancellation;
         private volatile Instant changedAt;
+        private final ForegroundState authority;
         private final int contextLimit;
         private final int outputLimit;
 
         private Scope(
                 final BestieForegroundSessions.Selection selection,
-                final CanonicalKnowledgeAccess.Selection knowledge,
+                final ForegroundState authority,
                 final ServiceAdmissionGate gate,
                 final Set<String> tools,
                 final AgentMode mode) {
             this.gate = gate;
+            this.authority = authority;
             this.tools = Set.copyOf(tools);
             this.mode = mode;
             this.changedAt = clock.instant();
@@ -581,7 +570,7 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
                     .orElseThrow();
             contextLimit = provider.contextWindow();
             outputLimit = provider.outputTokens();
-            client = new ScopedClient(this, selection, knowledge, null);
+            client = new ScopedClient(this, selection, authority::checkActive, null);
         }
 
         private void checkTools() {
@@ -607,6 +596,7 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
          */
         private void admitOperation() {
             gate.admitted(() -> {
+                authority.checkActive();
                 checkTools();
                 if (runtime != null) {
                     runtime.sandbox().checkActive();
@@ -655,19 +645,19 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
     private final class ScopedClient extends ChatClient {
         private final Scope scope;
         private final BestieForegroundSessions.Selection selected;
-        private final CanonicalKnowledgeAccess.Selection knowledge;
+        private final Runnable checkActive;
         private final TurnToolResources auxiliaryResources;
 
         private ScopedClient(
                 final Scope scope,
                 final BestieForegroundSessions.Selection selected,
-                final CanonicalKnowledgeAccess.Selection knowledge,
+                final Runnable checkActive,
                 final TurnToolResources auxiliaryResources) {
             // The delegate owns provider observations. This scope wrapper must not emit them twice.
             super(configuration, mapper, providers, clock, null, null, null, null, null, null, List.of(), gates, null);
             this.scope = scope;
             this.selected = selected;
-            this.knowledge = knowledge;
+            this.checkActive = checkActive;
             this.auxiliaryResources = auxiliaryResources;
         }
 
@@ -703,7 +693,7 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
                 }
                 try {
                     scope.gate.admitted(() -> {
-                        knowledge.checkActive();
+                        checkActive.run();
                         scope.admitOperation();
                         return null;
                     });
@@ -744,7 +734,7 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
                 final ChatCompletionRequest request, final BooleanSupplier cancelled, final ExchangeCall<T> operation)
                 throws IOException, InterruptedException {
             {
-                knowledge.checkActive();
+                checkActive.run();
                 validate(selected);
                 if (cancelled.getAsBoolean()) {
                     throw new InterruptedException("Foreground exchange cancelled before construction");
@@ -783,7 +773,7 @@ public class BestieForegroundResources implements BestieForegroundOwnership.Term
                     // Linearizes this exchange against cooperating configuration writers, after
                     // construction. The private stream is one admitted in-flight operation.
                     scope.gate.admitted(() -> {
-                        knowledge.checkActive();
+                        checkActive.run();
                         scope.admitOperation();
                         return null;
                     });

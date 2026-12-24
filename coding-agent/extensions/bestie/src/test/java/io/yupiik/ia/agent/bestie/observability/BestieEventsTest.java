@@ -16,6 +16,7 @@ import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.service.BestieRunDelivery;
 import io.yupiik.ia.agent.bestie.worker.WorkerObservations;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.SessionEndedEvent;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.opentelemetry.OpenTelemetryObservers;
@@ -120,12 +121,12 @@ class BestieEventsTest {
 
     @Test
     void observerFailureCannotTurnACommittedFactIntoAnAccountingRetry() {
-        final var failing = new Emitter() {
+        final var failing = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 throw new IllegalStateException("raw-secret-error");
             }
-        };
+        });
         assertDoesNotThrow(() -> BestieEvents.emit(
                 failing,
                 new BestieObservation.DeliveryObserved(BestieEvents.id("run"), BestieRunDelivery.Status.DELIVERED)));

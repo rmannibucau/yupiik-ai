@@ -15,15 +15,15 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
+import io.yupiik.ia.agent.core.memory.MemoryBackgroundEvent;
 import io.yupiik.ia.agent.core.memory.MemoryCompactor;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
@@ -159,7 +159,7 @@ public class MemoryExtractor {
     private final JsonMapper mapper;
     private final ExecutorService executor;
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final Clock clock;
     private final UsageTracker usageTracker;
     private final String sessionId;
@@ -173,8 +173,8 @@ public class MemoryExtractor {
     private final Path workdir;
 
     /**
-     * Binds this session's project root once, before extraction is submitted (including close-time extraction).
-     * Null retains the configured default. The shared store and compactor are never rebound.
+     * Binds this session's project root and session ID once, before extraction is submitted (including close-time extraction).
+     * The shared store and compactor are never rebound.
      */
     public MemoryExtractor(
             final ChatClient chatClient,
@@ -183,7 +183,7 @@ public class MemoryExtractor {
             final MemoryStore memoryStore,
             final JsonMapper mapper,
             final ExecutorService executor,
-            final Emitter emitter,
+            final EventSender emitter,
             final Clock clock,
             final UsageTracker usageTracker,
             final String sessionId,
@@ -263,8 +263,8 @@ public class MemoryExtractor {
                 }
                 notifyFailure("memory extraction aborted: " + e.getMessage(), e);
             } finally {
-                if (memoryCompactor != null) {
-                    memoryCompactor.maybeCompact(effective, workdir);
+                if (memoryCompactor != null && enabled()) {
+                    memoryCompactor.maybeCompact(effective, workdir, sessionId);
                 }
             }
         });
@@ -301,7 +301,10 @@ public class MemoryExtractor {
     private boolean doExtractNow(final List<Message> messages, final ChatSettings settings, final boolean forced) {
         extractionLock.lock();
         try {
-            if (!enabled() || !hasMeaningfulDelta(messages)) {
+            if (!enabled()
+                    || !hasMeaningfulDelta(messages)
+                    || MemoryBackgroundEvent.isVetoed(
+                            emitter, sessionId, workdir, MemoryBackgroundEvent.Kind.EXTRACTION)) {
                 return false;
             }
             doExtract(messages, settings, forced);
@@ -314,7 +317,6 @@ public class MemoryExtractor {
     private boolean enabled() {
         return (productionPolicy == null || productionPolicy.enabled(sessionId))
                 && configuration != null
-                && !CanonicalKnowledgeAccess.installed(configuration)
                 && configuration.memory().enabled()
                 && configuration.memory().automaticExtractionEnabled()
                 && configuration.memory().maxRatio() > 0
@@ -414,10 +416,10 @@ public class MemoryExtractor {
                         }
                     }
                     if (!global.isEmpty()) {
-                        memoryStore.append(true, global, workdir);
+                        memoryStore.append(true, global, workdir, sessionId);
                     }
                     if (!project.isEmpty()) {
-                        memoryStore.append(false, project, workdir);
+                        memoryStore.append(false, project, workdir, sessionId);
                     }
                 }
                 resetFailures();
@@ -427,7 +429,7 @@ public class MemoryExtractor {
             // structured output unsupported or rejected: fall back to a plain compression snippet
             final var snippet = compressExcerpt(redactedExcerpt, settings);
             if (snippet != null && !snippet.isBlank()) {
-                memoryStore.appendText(false, snippet, workdir);
+                memoryStore.appendText(false, snippet, workdir, sessionId);
             }
             // NOTE: do NOT resetFailures() here. A provider that persistently lacks structured output
             // returns structured=false on every pass; resetting the consecutive-failure counter would
@@ -450,7 +452,7 @@ public class MemoryExtractor {
                 if (snippet == null || snippet.isBlank()) {
                     notifyFailure("memory extraction (structured facts) failed: " + e.getMessage(), e);
                 } else {
-                    memoryStore.appendText(false, snippet, workdir);
+                    memoryStore.appendText(false, snippet, workdir, sessionId);
                     // NOTE: like the `structured=false` path above, a wire-failure salvage that persists
                     // memory is a steady-state degraded condition: do NOT resetFailures() here, or the
                     // 'rejected by the provider' WARN re-fires on every pass for a persistently-throwing

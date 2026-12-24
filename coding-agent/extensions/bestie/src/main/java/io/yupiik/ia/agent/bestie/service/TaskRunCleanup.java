@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
@@ -37,6 +38,7 @@ public final class TaskRunCleanup {
     private final JsonMapper mapper;
     private final BestieRunRetention retention;
     private final BestieCoordinator coordinator;
+    private final BooleanSupplier pendingExecution;
     private final ReportService reports;
     private final InboxService inbox;
     private final BestieOwnedSessionPurge transcripts;
@@ -56,6 +58,19 @@ public final class TaskRunCleanup {
             final ReportService reports,
             final InboxService inbox,
             final BestieOwnedSessionPurge transcripts) {
+        this(journal, mapper, retention, coordinator, reports, inbox, transcripts, null);
+    }
+
+    public TaskRunCleanup(
+            final BestieJournal journal,
+            final JsonMapper mapper,
+            final BestieRunRetention retention,
+            final BestieCoordinator coordinator,
+            final ReportService reports,
+            final InboxService inbox,
+            final BestieOwnedSessionPurge transcripts,
+            final BooleanSupplier pendingExecution) {
+        this.pendingExecution = pendingExecution;
         this.journal = journal;
         this.mapper = mapper;
         this.retention = retention;
@@ -203,7 +218,7 @@ public final class TaskRunCleanup {
                     != 1) {
                 continue;
             }
-            if (!coordinator.cleanupSettledReportStaging(id, terminal.generation(), specification)) {
+            if (!coordinator.cleanupSettledReportStaging(id, terminal.generation(), specification, pendingExecution)) {
                 continue;
             }
             transcripts.cleanupTask(id, specification);
@@ -218,7 +233,7 @@ public final class TaskRunCleanup {
                 }
             }
             reports.recover();
-            if (!coordinator.retireExpiredRun(id, deletion)) {
+            if (!coordinator.retireExpiredRun(id, deletion, pendingExecution)) {
                 continue;
             }
             if (finish(id, rules)) {

@@ -20,6 +20,7 @@ public record BestieManagementChatConfiguration(
                 defaultValue = "io.yupiik.ia.agent.bestie.configuration.BestieManagementChatConfiguration.Enabled.AUTO")
         Enabled enabled,
 
+        @Property(documentation = "Exact $provider/model route for Bestie management chat.")
         String modelRef) {
     private static final String PATH = "bestie.management.chat";
 

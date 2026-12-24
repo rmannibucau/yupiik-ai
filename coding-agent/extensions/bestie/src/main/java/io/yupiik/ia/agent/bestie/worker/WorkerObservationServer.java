@@ -8,9 +8,9 @@ package io.yupiik.ia.agent.bestie.worker;
 
 import static io.yupiik.ia.agent.bestie.worker.WorkerObservationJournal.Transport.*;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.service.DiagnosticService.WorkerFailure;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -34,7 +34,7 @@ import java.util.function.Function;
 
 /** Separate bounded observation transport: no control request, acknowledgment, revision or lease. */
 public final class WorkerObservationServer implements AutoCloseable {
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final Function<WorkerObservations.Auth, Authorized> authorize;
     private final DiagnosticService diagnostics;
     private final ServerSocketChannel server;
@@ -51,7 +51,7 @@ public final class WorkerObservationServer implements AutoCloseable {
     /** Caller already owns the private canonical control directory and lifetime lock. */
     public WorkerObservationServer(
             final Path socket,
-            final Emitter emitter,
+            final EventSender emitter,
             final Function<WorkerObservations.Auth, WorkerObservations.Correlation> authorize)
             throws IOException {
         this(
@@ -66,7 +66,7 @@ public final class WorkerObservationServer implements AutoCloseable {
 
     WorkerObservationServer(
             final Path socket,
-            final Emitter emitter,
+            final EventSender emitter,
             final Function<WorkerObservations.Auth, Authorized> authorize,
             final DiagnosticService diagnostics)
             throws IOException {

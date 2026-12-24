@@ -48,6 +48,7 @@ import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
 import io.yupiik.ia.agent.core.events.ModelSwitchingEvent;
 import io.yupiik.ia.agent.core.events.SessionEndedEvent;
@@ -70,6 +71,7 @@ import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
+import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
@@ -1222,7 +1224,7 @@ class AgentLoopTest {
                             final List<Message> messages, final ChatSettings settings, final boolean eligible) {}
                 },
                 new StatusReporter(),
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (emittedObserver != null) {
@@ -1237,7 +1239,7 @@ class AgentLoopTest {
                             }
                         }
                     }
-                },
+                }),
                 mapper,
                 new StructuralCodeGraph() {
                     @Override
@@ -1504,8 +1506,7 @@ class AgentLoopTest {
             final var service = new ToolExecutionService(baseline, null, List.of());
             final var loop =
                     loop(client, null, baseline, null, null, null, null, service, EXECUTOR, null, null, null, null);
-            final var execution = new SubagentExecution(
-                    client, service, loop.usageTracker, loop.systemPromptBuilder.knowledgeSelection(), loop.sandbox());
+            final var execution = new SubagentExecution(client, service, loop.usageTracker, loop.sandbox());
             loop.subagentExecution(execution);
             final var state = new SubagentRegistry.SubagentState("owned", "parent", "child", 0);
             final var context = new ToolContext(
@@ -1528,7 +1529,7 @@ class AgentLoopTest {
                     null,
                     null,
                     null,
-                    loop.systemPromptBuilder.knowledgeSelection(),
+                    null,
                     null,
                     null);
             final var child = execution.prepareChild(context, state, entry -> {});
@@ -2168,6 +2169,34 @@ class AgentLoopTest {
                 assertEquals(0, attached.get());
                 assertEquals(1, emitted.size());
                 assertInstanceOf(ModelSwitchingEvent.class, emitted.getFirst());
+            } finally {
+                loop.close();
+            }
+        }
+
+        @Test
+        void cancellationDuringProviderRouteCheckPreventsCommit() {
+            final var loop = loop(null, null, baseline);
+            try {
+                final var original = ChatSettings.EMPTY.withModel("original");
+                loop.updateChatSettings(original);
+                final var proposed = original.withModel("replacement");
+                final var cancelled = new AtomicBoolean();
+                final var emitted = new ArrayList<Object>();
+                emittedObserver = event -> {
+                    emitted.add(event);
+                    if (event instanceof ProviderRouteEvent route) {
+                        assertEquals(proposed, route.settings());
+                        assertEquals(original, loop.chatSettings());
+                        cancelled.set(true);
+                    }
+                };
+
+                assertFalse(loop.updateChatSettings(proposed, cancelled::get));
+                assertEquals(original, loop.chatSettings());
+                assertEquals(2, emitted.size());
+                assertInstanceOf(ModelSwitchingEvent.class, emitted.getFirst());
+                assertInstanceOf(ProviderRouteEvent.class, emitted.getLast());
             } finally {
                 loop.close();
             }
@@ -9261,10 +9290,10 @@ class AgentLoopTest {
                     registry,
                     new ToolExecutionService(
                             config,
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {}
-                            },
+                            }),
                             List.of()) {
                         @Override
                         public ToolResult execute(
@@ -9413,10 +9442,10 @@ class AgentLoopTest {
                     registry,
                     new ToolExecutionService(
                             config,
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {}
-                            },
+                            }),
                             List.of()) {
                         @Override
                         public ToolResult execute(

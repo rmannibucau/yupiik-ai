@@ -15,7 +15,7 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -45,7 +45,7 @@ public record TurnObservation(
     }
 
     public static String run(
-            final Emitter emitter,
+            final EventSender emitter,
             final String sessionId,
             final String subagentId,
             final boolean resumed,
@@ -69,7 +69,7 @@ public record TurnObservation(
     }
 
     public static Result runResult(
-            final Emitter emitter,
+            final EventSender emitter,
             final String sessionId,
             final String subagentId,
             final boolean resumed,
@@ -101,7 +101,7 @@ public record TurnObservation(
     }
 
     /** Telemetry listeners cannot veto domain operations. */
-    public static void emit(final Emitter emitter, final Object event) {
+    public static void emit(final EventSender emitter, final Object event) {
         if (emitter != null) {
             try {
                 emitter.emit(event);
@@ -112,11 +112,11 @@ public record TurnObservation(
     }
 
     /** Immutable attribution that auxiliary and provider requests may retain. */
-    public record Correlation(TurnObservation identity, Emitter emitter) {}
+    public record Correlation(TurnObservation identity, EventSender emitter) {}
 
     public static final class State {
         private final TurnObservation identity;
-        private final Emitter emitter;
+        private final EventSender emitter;
         private Outcome outcome = Outcome.STOPPED;
         private Failure failure;
         private List<String> failureExcerpt;
@@ -136,7 +136,7 @@ public record TurnObservation(
             }
         }
 
-        private State(final TurnObservation identity, final Emitter emitter) {
+        private State(final TurnObservation identity, final EventSender emitter) {
             this.identity = identity;
             this.emitter = emitter;
         }

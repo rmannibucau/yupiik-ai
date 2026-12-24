@@ -22,12 +22,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.optimize.GenericOutputProcessor;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
@@ -551,7 +551,8 @@ class FileMutationMetadataTest {
     }
 
     private ToolExecutionService service(final RecordingEmitter bus) {
-        return new ToolExecutionService(configuration, bus, List.of(new GenericOutputProcessor(configuration)));
+        return new ToolExecutionService(
+                configuration, new EventSender(bus::emit), List.of(new GenericOutputProcessor(configuration)));
     }
 
     private ToolContext context(final String session, final String child, final Path workdir, final long ordinal) {
@@ -576,12 +577,11 @@ class FileMutationMetadataTest {
                 null);
     }
 
-    private static final class RecordingEmitter implements Emitter {
+    private static final class RecordingEmitter {
         private final List<Object> events = new ArrayList<>();
         private boolean denyPrepare;
         private boolean failFileObserver;
 
-        @Override
         public <T> void emit(final T event) {
             events.add(event);
             if (denyPrepare && event instanceof ToolExecutionPrepare) {

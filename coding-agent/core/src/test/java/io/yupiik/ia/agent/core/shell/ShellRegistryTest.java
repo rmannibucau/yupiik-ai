@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -239,15 +240,15 @@ class ShellRegistryTest {
         return new ShellEnv(frontend, null, new ShellSession().sessionId(sessionId), new ConversationTranscript());
     }
 
-    private static Emitter collecting(final List<Object> into) {
-        return new Emitter() {
+    private static EventSender collecting(final List<Object> into) {
+        return new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (into != null) {
                     into.add(event);
                 }
             }
-        };
+        });
     }
 
     private static final class RecordingFrontend implements ShellFrontend {

@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -86,7 +87,7 @@ class ConversationCoordinatorTest {
     }
 
     private ShellRegistry registry(final ConversationCoordinator coordinator) {
-        return new ShellRegistry(new Emitter() {
+        return new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof ShellRegistered registered) {
@@ -95,7 +96,7 @@ class ConversationCoordinatorTest {
                     coordinator.onUnregistered(unregistered);
                 }
             }
-        });
+        }));
     }
 
     private ShellEnv env(final ConversationCoordinator coordinator, final String id) {

@@ -25,10 +25,11 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
+import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
@@ -77,10 +78,10 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
     @TempDir
     Path scratchRoot;
 
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {}
-    };
+    });
 
     @ParameterizedTest
     @EnumSource(AgentMode.class)
@@ -107,19 +108,11 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
             };
             final var tools = tools(configuration, mapper, mode);
             final var policy = policy(mode, names(tools), List.of(), false);
-            final var selection = selection(true);
             final var authorized = new AtomicBoolean();
             final var closed = new AtomicBoolean();
             final var runtime = factory(configuration, mapper, client, service)
                     .createForegroundDelegating(
-                            "session",
-                            client,
-                            selection,
-                            "persona",
-                            tools,
-                            policy,
-                            () -> authorized.set(true),
-                            evidence);
+                            "session", client, "persona", tools, policy, () -> authorized.set(true), evidence);
             try {
                 assertEquals(names(tools), runtime.loop().availableToolNames());
                 assertSame(policy, runtime.sandbox().taskPolicy());
@@ -134,34 +127,22 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
                         IllegalStateException.class,
                         () -> runtime.loop()
                                 .subagentExecution(new SubagentExecution(
-                                        client,
-                                        reserved.get(),
-                                        runtime.usage(),
-                                        runtime.knowledgeSelection(),
-                                        runtime.sandbox())));
+                                        client, reserved.get(), runtime.usage(), runtime.sandbox())));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> runtime.loop()
+                                .subagentExecution(
+                                        new SubagentExecution(client, service, runtime.usage(), runtime.sandbox())));
                 assertThrows(
                         IllegalArgumentException.class,
                         () -> runtime.loop()
                                 .subagentExecution(new SubagentExecution(
-                                        client,
-                                        service,
-                                        runtime.usage(),
-                                        runtime.knowledgeSelection(),
-                                        runtime.sandbox())));
+                                        new ChatClient() {}, reserved.get(), runtime.usage(), runtime.sandbox())));
                 assertThrows(
                         IllegalArgumentException.class,
                         () -> runtime.loop()
                                 .subagentExecution(new SubagentExecution(
-                                        new ChatClient() {},
-                                        reserved.get(),
-                                        runtime.usage(),
-                                        runtime.knowledgeSelection(),
-                                        runtime.sandbox())));
-                assertThrows(
-                        IllegalArgumentException.class,
-                        () -> runtime.loop()
-                                .subagentExecution(new SubagentExecution(
-                                        client, reserved.get(), runtime.usage(), selection(true), runtime.sandbox())));
+                                        client, reserved.get(), runtime.usage(), new DisabledSandbox(root))));
                 runtime.sandbox().own(() -> closed.set(true));
                 assertFalse(closed.get());
             } finally {
@@ -198,14 +179,7 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> factory.createForegroundDelegating(
-                            "session",
-                            new ChatClient() {},
-                            selection(true),
-                            "",
-                            List.of(tool),
-                            policy,
-                            () -> {},
-                            null));
+                            "session", new ChatClient() {}, "", List.of(tool), policy, () -> {}, null));
         }
     }
 
@@ -229,31 +203,30 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
                 final var policy = policy(AgentMode.BUILD, names(tools), List.of(), false);
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> factory.createForegroundDelegating(
-                                "session", client, selection(true), "", tools, policy, () -> {}, null));
+                        () -> factory.createForegroundDelegating("session", client, "", tools, policy, () -> {}, null));
             }
             final var write = new WriteFileTool();
             final var plan = policy(AgentMode.PLAN, Set.of(write.name()), List.of(), false);
             assertThrows(
                     IllegalArgumentException.class,
                     () -> factory.createForegroundDelegating(
-                            "session", client, selection(true), "", List.of(write), plan, () -> {}, null));
+                            "session", client, "", List.of(write), plan, () -> {}, null));
             final var extraCeiling =
                     policy(AgentMode.BUILD, Set.of("spawn_subagent", "check_subagents"), List.of(), false);
             assertThrows(
                     IllegalArgumentException.class,
                     () -> factory.createForegroundDelegating(
-                            "session", client, selection(true), "", List.of(spawn), extraCeiling, () -> {}, null));
+                            "session", client, "", List.of(spawn), extraCeiling, () -> {}, null));
             final var unadmitted = policy(AgentMode.BUILD, Set.of(), List.of(), false);
             assertThrows(
                     IllegalArgumentException.class,
                     () -> factory.createForegroundDelegating(
-                            "session", client, selection(true), "", List.of(spawn), unadmitted, () -> {}, null));
+                            "session", client, "", List.of(spawn), unadmitted, () -> {}, null));
         }
     }
 
     @Test
-    void requiresExplicitCanonicalTurnAndRestrictedMandatoryPolicy(final JsonMapper mapper) throws Exception {
+    void requiresAuthorizationAndRestrictedMandatoryPolicy(final JsonMapper mapper) throws Exception {
         try (final var container =
                         ConfiguringContainer.of().register(new Module()).start();
                 final var instance = container.lookup(CodingAgentConfiguration.class)) {
@@ -264,25 +237,17 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
             final var policy = policy(AgentMode.PLAN, Set.of(), List.of(), false);
             assertThrows(
                     NullPointerException.class,
-                    () -> factory.createForegroundDelegating(
-                            "session", client, selection(true), "", List.of(), null, () -> {}, null));
+                    () -> factory.createForegroundDelegating("session", client, "", List.of(), null, () -> {}, null));
             assertThrows(
                     NullPointerException.class,
-                    () -> factory.createForegroundDelegating(
-                            "session", client, selection(true), "", List.of(), policy, null, null));
-            for (final var pin : List.of(selection(false), CanonicalKnowledgeAccess.Selection.legacy())) {
-                assertThrows(
-                        IllegalArgumentException.class,
-                        () -> factory.createForegroundDelegating(
-                                "session", client, pin, "", List.of(), policy, () -> {}, null));
-            }
+                    () -> factory.createForegroundDelegating("session", client, "", List.of(), policy, null, null));
             for (final var forbidden : List.of(
                     policy(AgentMode.PLAN, Set.of(), List.of("example.org"), false),
                     policy(AgentMode.PLAN, Set.of(), List.of(), true))) {
                 assertThrows(
                         IllegalArgumentException.class,
                         () -> factory.createForegroundDelegating(
-                                "session", client, selection(true), "", List.of(), forbidden, () -> {}, null));
+                                "session", client, "", List.of(), forbidden, () -> {}, null));
             }
         }
     }
@@ -318,7 +283,6 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
                     .createForegroundDelegating(
                             "session",
                             client,
-                            selection(true),
                             "",
                             List.of(),
                             policy(AgentMode.PLAN, Set.of(), List.of(), false),
@@ -384,28 +348,6 @@ class SessionRuntimeFactoryForegroundDelegatingTest {
                 List.of(),
                 domains,
                 repositoryControl);
-    }
-
-    private static CanonicalKnowledgeAccess.Selection selection(final boolean explicit) {
-        return CanonicalKnowledgeAccess.Selection.canonicalRequired(new CanonicalKnowledgeAccess.Access() {
-            @Override
-            public boolean requiresExplicitTurn() {
-                return explicit;
-            }
-
-            @Override
-            public void checkActive() {}
-
-            @Override
-            public String memory(final boolean global, final Path workdir) {
-                return "";
-            }
-
-            @Override
-            public String write(final boolean global, final String fact, final Path workdir) {
-                return "denied";
-            }
-        });
     }
 
     private static SessionRuntimeFactory factory(

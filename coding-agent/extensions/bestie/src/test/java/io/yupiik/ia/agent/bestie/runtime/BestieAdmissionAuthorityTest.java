@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -44,6 +45,7 @@ import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -148,7 +150,8 @@ class BestieAdmissionAuthorityTest {
                         bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class
                                 || bean instanceof ProvidedInstanceBean<?>;
             }
 
@@ -182,8 +185,7 @@ class BestieAdmissionAuthorityTest {
         records = new KnowledgeRecords(new BestieJournal(root.resolve("knowledge")), mapper);
         knowledge = new BestieKnowledgeService(records);
         importMemory("Pinned canonical preference. Inspect tests.");
-        adapter = new BestieKnowledgeAdapter(
-                configuration, knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.OFF);
+        adapter = testAdapter(knowledge, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.OFF);
         final var sandbox = mapper.fromString(SandboxConfiguration.class, """
             {"enabled":true,"trustedIntegrations":[],"environment":{"inherit":[],"set":{}},
              "filesystem":{"allowRead":["/"],"allowWrite":[],"denyRead":[],"denyWrite":[]},
@@ -212,12 +214,12 @@ class BestieAdmissionAuthorityTest {
             """);
         catalog.set(new CoordinatorModels.Catalog(
                 "configuration-v1", Map.of("review", new CoordinatorModels.Task("task-v1", task)), Map.of()));
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 // No application listeners.
             }
-        };
+        });
         final var sessions = new SessionRuntimeFactory(
                 new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 deliveryBus,
@@ -350,7 +352,8 @@ class BestieAdmissionAuthorityTest {
                         (run, route) -> new LearningSources.Setup("tasks", "1", knowledgePolicy, true, false),
                         new SecretRedactor(
                                 new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                                new SecretSessionModes())),
+                                new SecretSessionModes()),
+                        new BestieExecutions()),
                 (provider, request, flavor, body) -> {
                     assertEquals(configuration.provider().providers().getFirst(), provider);
                     assertEquals("https://example.invalid/v1/chat/completions", provider.baseUrl());

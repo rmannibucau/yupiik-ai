@@ -40,12 +40,12 @@ final class BestieSkillJars {
         return !registrations.isEmpty();
     }
 
-    List<BestieSkillAccess.Skill> skills() {
-        final var skills = new ArrayList<BestieSkillAccess.Skill>();
+    List<BestieKnowledgeAdapter.Skill> skills() {
+        final var skills = new ArrayList<BestieKnowledgeAdapter.Skill>();
         registrations.forEach((id, registration) -> {
             final var skill = read(registration, archive::read);
             if (skill != null) {
-                skills.add(new BestieSkillAccess.Skill(id, skill.description()));
+                skills.add(new BestieKnowledgeAdapter.Skill(id, skill.description()));
             }
         });
         return skills;

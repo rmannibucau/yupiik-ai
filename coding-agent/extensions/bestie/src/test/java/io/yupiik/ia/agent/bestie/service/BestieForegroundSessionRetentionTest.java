@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
@@ -21,6 +22,7 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.runtime.BestieChildSessions;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundOwnership;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundRoutes;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundSessionTiming;
@@ -31,6 +33,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
@@ -284,7 +287,9 @@ class BestieForegroundSessionRetentionTest {
             final var original = f.timing(id);
             f.advance(1);
             session.refresh(f.selection(30), null);
-            session.beginTurn().runtime().knowledgeSelection().checkActive();
+            f.executions
+                    .foreground(session.id())
+                    .turn(session.id(), session.beginTurn().id());
             f.store.load(id);
             assertEquals(original.createdAt(), f.timing(id).createdAt());
             assertEquals(original.expiresAt(), f.timing(id).expiresAt());
@@ -390,9 +395,13 @@ class BestieForegroundSessionRetentionTest {
             final var turn = session.beginTurn();
             final var childId = "child-" + UUID.randomUUID();
             final var childTurn = UUID.randomUUID().toString();
-            final var child = turn.knowledge().selection().child(childId, childTurn, "child");
+            final var child = f.executions
+                    .foreground(session.id())
+                    .turn(session.id(), turn.id())
+                    .child(childId, childTurn);
             final var history = f.children.open(
-                    new SubagentSessionHook.Origin(session.id(), childId, childTurn, directory, f.settings, child));
+                    new SubagentSessionHook.Origin(session.id(), childId, childTurn, directory, f.settings, turn.id()),
+                    child);
             history.append(f.entry("private-child"));
             session.close();
             f.advance(7);
@@ -479,9 +488,13 @@ class BestieForegroundSessionRetentionTest {
             f.append(session, turn, "private-root");
             final var childId = "child-" + UUID.randomUUID();
             final var childTurn = UUID.randomUUID().toString();
-            final var authority = turn.knowledge().selection().child(childId, childTurn, "child");
+            final var authority = f.executions
+                    .foreground(session.id())
+                    .turn(session.id(), turn.id())
+                    .child(childId, childTurn);
             final var history = f.children.open(
-                    new SubagentSessionHook.Origin(session.id(), childId, childTurn, directory, f.settings, authority));
+                    new SubagentSessionHook.Origin(session.id(), childId, childTurn, directory, f.settings, turn.id()),
+                    authority);
             history.append(f.entry("private-child"));
             history.close();
             session.close();
@@ -571,6 +584,7 @@ class BestieForegroundSessionRetentionTest {
     }
 
     private static final class Fixture implements AutoCloseable {
+        private final BestieExecutions executions = new BestieExecutions();
         private final ArtifactTestSupport support;
         private final KnowledgeRecords records;
         private final LearningSources sources;
@@ -632,13 +646,12 @@ class BestieForegroundSessionRetentionTest {
             final var providers = new ProviderManager(configuration, mapper);
             final var routes = new BestieForegroundRoutes(providers, mapper);
             destination = routes.destination(settings);
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
             client = new ChatClient(configuration, mapper, providers, clock, null);
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {}
-            };
+            });
             final var factory = new SessionRuntimeFactory(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
@@ -672,12 +685,12 @@ class BestieForegroundSessionRetentionTest {
                     sources,
                     adapter,
                     new BestieForegroundOwnership(directory, support.journal(), mapper),
-                    (id, generation, selected, authority) ->
-                            factory.create(id, id, selected.workdir(), false, authority),
+                    (id, generation, selected, authority) -> factory.create(id, id, selected.workdir(), false),
                     store,
                     (id, generation) -> terminated.get(),
                     clock,
-                    routes);
+                    routes,
+                    executions);
             final var profile = new BestieProductProfile(
                     directory.resolve("ordinary"),
                     directory.resolve("ordinary/configuration.json"),
@@ -701,7 +714,7 @@ class BestieForegroundSessionRetentionTest {
                         }
                     };
             children = new BestieChildSessions(
-                    records, knowledge, sources, store, mapper, clock, childConfiguration, profile);
+                    records, knowledge, sources, store, mapper, clock, childConfiguration, profile, executions);
         }
 
         private KnowledgePolicy policy(final int days) {

@@ -6,7 +6,6 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.json.JsonMapper;
@@ -19,6 +18,7 @@ import io.yupiik.ia.agent.bestie.observability.BestieObservation;
 import io.yupiik.ia.agent.bestie.report.ReportReferences;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,7 +43,7 @@ public class BestieRunDelivery {
     private final JsonMapper mapper;
     private final InboxService inbox;
     private final Clock clock;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final ReentrantLock lock = new ReentrantLock();
 
     /** Required by Fusion's delegating lazy application-scope subclass. */
@@ -60,7 +60,7 @@ public class BestieRunDelivery {
             final JsonMapper mapper,
             final InboxService inbox,
             final Clock clock,
-            final Emitter emitter) {
+            final EventSender emitter) {
         this.journal = Objects.requireNonNull(journal);
         this.mapper = Objects.requireNonNull(mapper);
         this.inbox = Objects.requireNonNull(inbox);

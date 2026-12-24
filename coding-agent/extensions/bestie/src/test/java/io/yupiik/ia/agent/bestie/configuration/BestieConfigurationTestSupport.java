@@ -14,16 +14,19 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.lang.reflect.ParameterizedType;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
 
 /** Model-free fixture: only generated codecs and the core configuration factory are registered. */
@@ -31,6 +34,7 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
     private final RuntimeContainer container;
     private final Instance<JsonMapper> mapper;
     private final BestieRuntimeConfiguration runtime;
+    private final Map<Path, BestieJournal> journals = new ConcurrentHashMap<>();
 
     public static BestieJwtConfiguration statefulJwt() {
         final var defaults = new BestieJwtConfiguration();
@@ -57,7 +61,8 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
                                         && type.getRawType() == JsonCodec.class)
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class
                                 || bean instanceof ProvidedInstanceBean<?>;
                     }
 
@@ -98,7 +103,9 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
 
     /** Services borrow this fixture's mapper and must not outlive it; constraints belong to the service. */
     public BestieConfigurationService service(final BestieProductProfile profile) {
-        return new BestieConfigurationService(profile, mapper.instance(), runtime);
+        final var journal =
+                journals.computeIfAbsent(profile.home(), home -> new BestieJournal(home.resolve("state/journal")));
+        return new BestieConfigurationService(profile, mapper.instance(), runtime, journal);
     }
 
     /** The mapper is borrowed and remains owned by this fixture. */

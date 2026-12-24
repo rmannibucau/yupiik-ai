@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.core.shell.btw;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
@@ -26,6 +25,7 @@ import io.yupiik.ia.agent.core.configuration.BtwConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.HookResult;
 import io.yupiik.ia.agent.core.events.ToolUsePreEvent;
@@ -40,14 +40,16 @@ import io.yupiik.ia.agent.core.llm.ProviderConcurrencyGates;
 import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.session.BeforeTurnEvent;
+import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.session.TurnEvidenceEvent;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
@@ -148,7 +150,7 @@ public class BtwAnswerer {
     private final JsonMapper mapper;
     private final ProviderManager providerManager;
     private final Clock clock;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final EventContextBuilder eventContextBuilder;
     private final ToolCallPairingRepair pairingRepair;
     private final Deque<BtwExchange> exchanges = new ConcurrentLinkedDeque<>();
@@ -173,7 +175,7 @@ public class BtwAnswerer {
             final JsonMapper mapper,
             final ProviderManager providerManager,
             final Clock clock,
-            final Emitter emitter,
+            final EventSender emitter,
             final EventContextBuilder eventContextBuilder,
             final ToolCallPairingRepair pairingRepair,
             final ExtendedHttpClient httpClient,
@@ -217,7 +219,8 @@ public class BtwAnswerer {
     public CompletionStage<BtwAnswer> askPinned(
             final String question,
             final SessionRuntime runtime,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final String sessionId,
+            final String turnId,
             final ChatClient borrowedClient,
             final TaskToolEvidence evidence,
             final Runnable admission,
@@ -225,11 +228,21 @@ public class BtwAnswerer {
         Objects.requireNonNull(borrowedClient, "qualified client");
         Objects.requireNonNull(evidence, "tool evidence");
         Objects.requireNonNull(admission, "operation admission");
-        Objects.requireNonNull(turn, "explicit side turn").check(runtime.knowledgeSelection(), turn.session());
-        if (!turn.selection().canonicalRequired()
-                || !(turn.selection().access() instanceof SessionEvidence authority)
+        requireOpen(runtime);
+        if (turnId == null
+                || turnId.isBlank()
+                || sessionId == null
+                || !sessionId.equals(runtime.systemPromptBuilder().sessionId())
                 || runtime.loop().hasActiveExecution()) {
             throw new IllegalArgumentException("Canonical side question requires its own idle evidence turn");
+        }
+        final var event = new TurnEvidenceEvent(sessionId, turnId);
+        if (emitter != null) {
+            emitter.emit(event);
+        }
+        final var authority = event.evidence();
+        if (authority == null) {
+            throw new IllegalArgumentException("Canonical side question requires explicit turn evidence");
         }
         final var resources = authority.toolResources();
         final var lease = resources.beginExecution();
@@ -242,7 +255,22 @@ public class BtwAnswerer {
                     // either an answer or a failure to the foreground turn owner.
                     try (resources;
                             lease) {
-                        answer = answerPinned(question, runtime, turn, borrowedClient, evidence, admission, cancelled);
+                        requireOpen(runtime);
+                        if (emitter != null) {
+                            emitter.emit(new BeforeTurnEvent(sessionId, turnId));
+                        }
+                        answer = answerPinned(
+                                question,
+                                runtime,
+                                sessionId,
+                                authority.evidenceAppender(sessionId),
+                                sessionStore.load(sessionId),
+                                turnId,
+                                authority,
+                                borrowedClient,
+                                evidence,
+                                admission,
+                                cancelled);
                     }
                     future.complete(answer);
                 } catch (final Throwable failure) {
@@ -260,30 +288,6 @@ public class BtwAnswerer {
         return future;
     }
 
-    private BtwAnswer answerPinned(
-            final String question,
-            final SessionRuntime runtime,
-            final CanonicalKnowledgeAccess.Turn turn,
-            final ChatClient client,
-            final TaskToolEvidence evidence,
-            final Runnable admission,
-            final BooleanSupplier cancelled)
-            throws IOException, InterruptedException {
-        return answerPinned(
-                question,
-                runtime,
-                turn.selection(),
-                turn.session(),
-                () -> turn.check(runtime.knowledgeSelection(), turn.session()),
-                ((SessionEvidence) turn.selection().access()).evidenceAppender(turn.session()),
-                sessionStore.load(turn.session()),
-                turn,
-                client,
-                evidence,
-                admission,
-                cancelled);
-    }
-
     /** Product-owned auxiliary authority and evidence, independent of a running main loop.
      * No authority is inferred from history, identifiers or the ordinary backend configuration.
      * The caller registers resources before submission and closes its evidence descriptor on drain.
@@ -291,7 +295,6 @@ public class BtwAnswerer {
     public CompletionStage<BtwAnswer> askPinnedSide(
             final String question,
             final SessionRuntime runtime,
-            final CanonicalKnowledgeAccess.Selection selection,
             final String session,
             final List<Message> history,
             final Consumer<SessionEntry> append,
@@ -300,11 +303,11 @@ public class BtwAnswerer {
             final TaskToolEvidence evidence,
             final Runnable admission,
             final BooleanSupplier cancelled) {
-        if (!runtime.knowledgeSelection().canonicalRequired()
-                || !selection.canonicalRequired()
-                || selection == runtime.knowledgeSelection()
-                || selection.access() == runtime.knowledgeSelection().access()) {
-            throw new IllegalArgumentException("Side question requires independent canonical child authority");
+        requireOpen(runtime);
+        if (session == null
+                || session.isBlank()
+                || session.equals(runtime.systemPromptBuilder().sessionId())) {
+            throw new IllegalArgumentException("Side question requires its own session ID");
         }
         Objects.requireNonNull(borrowedClient, "qualified client");
         Objects.requireNonNull(append, "evidence appender");
@@ -312,7 +315,7 @@ public class BtwAnswerer {
         Objects.requireNonNull(admission, "final admission");
         final var snapshot = List.copyOf(history);
         SessionEvidence.requirePairedHistory(snapshot);
-        selection.checkActive();
+        admission.run();
         final var lease = resources.beginExecution();
         final var result = new CompletableFuture<BtwAnswer>();
         try {
@@ -324,15 +327,13 @@ public class BtwAnswerer {
                     if (cancelled.getAsBoolean()) {
                         throw new InterruptedException("Side question cancelled before execution");
                     }
-                    admission.run();
                     answer = answerPinned(
                             question,
                             runtime,
-                            selection,
                             session,
-                            selection::checkActive,
                             append,
                             snapshot,
+                            null,
                             null,
                             borrowedClient,
                             evidence,
@@ -369,18 +370,20 @@ public class BtwAnswerer {
     private BtwAnswer answerPinned(
             final String question,
             final SessionRuntime runtime,
-            final CanonicalKnowledgeAccess.Selection selection,
             final String session,
-            final Runnable check,
             final Consumer<SessionEntry> append,
             final List<Message> history,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final String turnId,
+            final SessionEvidence sessionEvidence,
             final ChatClient client,
             final TaskToolEvidence evidence,
             final Runnable admission,
             final BooleanSupplier cancelled)
             throws IOException, InterruptedException {
+        requireOpen(runtime);
+        admission.run();
         final var settings = Objects.requireNonNull(runtime.chatSettings(), "exact route");
+        checkPinnedRoute(session, turnId, settings);
         final var messages = new ArrayList<>(history);
         SessionEvidence.requirePairedHistory(messages);
         messages.addFirst(Message.system(runtime.systemPromptBuilder().build(null, null)));
@@ -394,7 +397,8 @@ public class BtwAnswerer {
                 : List.<EmbeddedTool>of();
         final var registry = ToolRegistry.isolated(tools);
         final var names = tools.stream().map(EmbeddedTool::name).collect(Collectors.toUnmodifiableSet());
-        final var executions = toolExecutionService.withTaskReservation(selection::checkActive, evidence, admission);
+        final var executions =
+                toolExecutionService.withTaskReservation(() -> requireOpen(runtime), evidence, admission);
         final var permissions = new PermissionService(configuration, emitter, null, runtime.workdir());
         permissions.setMode(AgentMode.PLAN);
         permissions.setPermissionMode(PermissionMode.ASK);
@@ -405,8 +409,8 @@ public class BtwAnswerer {
         messages.add(Message.user(input));
         try {
             for (var round = 0; round < (tools.isEmpty() ? 1 : MAX_TOOL_ROUNDS); round++) {
-                check.run();
-                selection.access().checkRoute(settings);
+                requireOpen(runtime);
+                checkPinnedRoute(session, turnId, settings);
                 if (cancelled.getAsBoolean()) {
                     throw new InterruptedException("cancelled");
                 }
@@ -429,7 +433,8 @@ public class BtwAnswerer {
                                 .withSettings(settings),
                         cancelled);
                 runtime.usage().recordAuxiliary(result.usage());
-                selection.checkActive();
+                requireOpen(runtime);
+                admission.run();
                 if (cancelled.getAsBoolean()) {
                     throw new InterruptedException("Side question cancelled before disclosure");
                 }
@@ -464,28 +469,29 @@ public class BtwAnswerer {
                             success = false;
                         } else {
                             final var context = new ToolContext(
-                                            session,
-                                            null,
-                                            null,
-                                            permissions,
-                                            null,
-                                            null,
-                                            null,
-                                            runtime.usage(),
-                                            null,
-                                            cancelled,
-                                            settings,
-                                            null,
-                                            runtime.workdir(),
-                                            sandbox,
-                                            -1,
-                                            names,
-                                            null,
-                                            registry,
-                                            null,
-                                            selection,
-                                            turn)
-                                    .withTaskToolEvidence(evidence);
+                                    session,
+                                    null,
+                                    null,
+                                    permissions,
+                                    null,
+                                    null,
+                                    null,
+                                    runtime.usage(),
+                                    null,
+                                    cancelled,
+                                    settings,
+                                    null,
+                                    runtime.workdir(),
+                                    sandbox,
+                                    -1,
+                                    names,
+                                    null,
+                                    registry,
+                                    null,
+                                    turnId,
+                                    sessionEvidence,
+                                    null,
+                                    evidence);
                             final var toolResult = executions.execute(tool, args, context);
                             output = capIngestionOutput(Objects.requireNonNullElse(toolResult.output(), "(no output)"));
                             success = toolResult.success();
@@ -507,6 +513,19 @@ public class BtwAnswerer {
             if (sandbox != runtime.sandbox() && sandbox.taskPolicy() != null) {
                 sandbox.close();
             }
+        }
+    }
+
+    private static void requireOpen(final SessionRuntime runtime) {
+        if (runtime.isClosed()) {
+            throw new IllegalStateException("Session is closed");
+        }
+    }
+
+    private void checkPinnedRoute(final String sessionId, final String turnId, final ChatSettings settings) {
+        // The separate, product-owned auxiliary path uses the already scoped client and admission callback.
+        if (turnId != null && emitter != null) {
+            emitter.emit(new ProviderRouteEvent(sessionId, turnId, settings));
         }
     }
 
@@ -680,9 +699,8 @@ public class BtwAnswerer {
             final Sandbox sandbox)
             throws IOException, InterruptedException {
         final var conf = configuration();
-        if ((systemPrompt != null && systemPrompt.knowledgeSelection().canonicalRequired())
-                || CanonicalKnowledgeAccess.installed(configuration)) {
-            throw new IllegalArgumentException("Canonical /btw requires explicit pinned execution");
+        if (emitter != null) {
+            emitter.emit(new BeforeTurnEvent(sessionId, null));
         }
         // Snapshot once: neither later marker changes nor tool/model arguments may change this side request's root.
         Objects.requireNonNull(root, "workdir");

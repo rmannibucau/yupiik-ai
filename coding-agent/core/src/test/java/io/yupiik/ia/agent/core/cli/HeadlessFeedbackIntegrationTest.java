@@ -37,6 +37,7 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
@@ -135,13 +136,13 @@ class HeadlessFeedbackIntegrationTest {
                 final var todos = new InMemoryTodoStore();
                 final var status = new StatusReporter();
                 final var events = new ArrayList<AgentEvent>();
-                final var registry = new ShellRegistry(new Emitter() {
+                final var registry = new ShellRegistry(new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         // ShellRegistry's outbound events need no other application observers here.
                     }
-                });
-                final var emitter = new Emitter() {
+                }));
+                final var emitter = new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof AgentEvent agentEvent) {
@@ -149,7 +150,7 @@ class HeadlessFeedbackIntegrationTest {
                             registry.onEvent(agentEvent);
                         }
                     }
-                };
+                });
                 final var agents = new AgentProvider(configuration);
                 final var prompt = new SystemPromptBuilder(
                         new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),

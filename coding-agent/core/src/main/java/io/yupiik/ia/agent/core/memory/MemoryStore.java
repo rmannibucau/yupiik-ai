@@ -17,6 +17,7 @@ package io.yupiik.ia.agent.core.memory;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -55,6 +56,7 @@ public class MemoryStore {
     public static final String HEADER = "# Memory\n\n" + HEADER_LINE + "\n\n";
 
     private final CodingAgentConfiguration configuration;
+    private final EventSender emitter;
 
     /**
      * Cached content fingerprint of the memory files, protected by a last-modified/size guard so an
@@ -77,11 +79,16 @@ public class MemoryStore {
     };
 
     public MemoryStore(final CodingAgentConfiguration configuration) {
+        this(configuration, null);
+    }
+
+    public MemoryStore(final CodingAgentConfiguration configuration, final EventSender emitter) {
         this.configuration = configuration;
+        this.emitter = emitter;
     }
 
     protected MemoryStore() {
-        this.configuration = null;
+        this(null, null);
     }
 
     /**
@@ -93,27 +100,25 @@ public class MemoryStore {
         return Objects.hash(readGlobal(), readProject(root));
     }
 
-    public int version(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
-        return Objects.hash(readGlobal(selection), readProject(root, selection));
+    public int version(final Path root, final String sessionId) {
+        return Objects.hash(readGlobal(sessionId), readProject(root, sessionId));
     }
 
-    /** Canonical content has no Markdown path; inspection must not fabricate one. */
-    public Path globalFile(final CanonicalKnowledgeAccess.Selection selection) {
-        rejectCanonicalFileAccess(selection);
+    /** Managed content has no Markdown path; inspection must not fabricate one. */
+    public Path globalFile(final String sessionId) {
+        requireLocalFiles(true, null, sessionId);
         return globalFile();
     }
 
-    public Path projectMemoryFile(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
-        rejectCanonicalFileAccess(selection);
+    public Path projectMemoryFile(final Path root, final String sessionId) {
+        requireLocalFiles(false, root, sessionId);
         return projectMemoryFile(root);
     }
 
-    private void rejectCanonicalFileAccess(final CanonicalKnowledgeAccess.Selection selection) {
-        Objects.requireNonNull(selection, "knowledgeSelection");
-        if (selection.canonicalRequired()) {
-            throw new UnsupportedOperationException("Canonical knowledge has no raw Markdown path");
+    private void requireLocalFiles(final boolean global, final Path root, final String sessionId) {
+        if (dispatchRead(global, root, sessionId) != null) {
+            throw new UnsupportedOperationException("Managed memory has no raw Markdown path");
         }
-        rejectCanonicalFileAccess();
     }
 
     private static long mtime(final Path file) {
@@ -133,7 +138,6 @@ public class MemoryStore {
     }
 
     public Path globalFile() {
-        rejectCanonicalFileAccess();
         return Path.of(configuration.resolveStorageHome(), "memory", "MEMORY.md");
     }
 
@@ -151,7 +155,6 @@ public class MemoryStore {
      * realpath: this neither follows symlinks nor requires an existing checkout.
      */
     public Path projectMemoryFile(final Path root) {
-        rejectCanonicalFileAccess();
         Objects.requireNonNull(root, "workdir");
         if (configuration == null || configuration.memory().projectMemoryRoot().isBlank()) {
             return projectFile(root);
@@ -169,31 +172,37 @@ public class MemoryStore {
         }
     }
 
-    public String readGlobal(final CanonicalKnowledgeAccess.Selection selection) {
-        Objects.requireNonNull(selection, "knowledgeSelection");
-        return selection.canonicalRequired() ? selection.access().memory(true, null) : readGlobal();
+    public String readGlobal(final String sessionId) {
+        final var response = dispatchRead(true, null, sessionId);
+        return response == null ? read(globalFile()) : response;
     }
 
-    public String readProject(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
-        Objects.requireNonNull(selection, "knowledgeSelection");
-        return selection.canonicalRequired() ? selection.access().memory(false, root) : readProject(root);
+    public String readProject(final Path root, final String sessionId) {
+        final var response = dispatchRead(false, root, sessionId);
+        return response == null ? read(projectMemoryFile(root)) : response;
     }
 
     public String readGlobal() {
-        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
-        if (canonical != null) {
-            return canonical.memory(true, null);
-        }
-        return read(globalFile());
+        return readGlobal(null);
     }
 
     /** Reads the project memory under the given session root, or an empty string. */
     public String readProject(final Path root) {
-        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
-        if (canonical != null) {
-            return canonical.memory(false, root);
+        return readProject(root, null);
+    }
+
+    /** Reads only Markdown for compaction; a listener response or veto suppresses the rewrite. */
+    public String readProjectForCompaction(final Path root, final String sessionId) {
+        return dispatchRead(false, root, sessionId) == null ? read(projectMemoryFile(root)) : "";
+    }
+
+    private String dispatchRead(final boolean global, final Path root, final String sessionId) {
+        if (emitter == null || !emitter.hasListeners(MemoryReadEvent.class)) {
+            return null;
         }
-        return read(projectMemoryFile(root));
+        final var event = new MemoryReadEvent(sessionId, global, root);
+        emitter.emit(event);
+        return event.response();
     }
 
     /**
@@ -212,34 +221,17 @@ public class MemoryStore {
      */
     public String promptSection(
             final String prompt, final int budget, final Path projectRoot, final List<String> currentPaths) {
-        Objects.requireNonNull(projectRoot, "workdir");
-        if (configuration == null || !configuration.memory().enabled() || budget < 500) {
-            return "";
-        }
-        final var global = readGlobal();
-        final var project = readProject(projectRoot);
-        if (global.isBlank() && project.isBlank()) {
-            return "";
-        }
-        return buildMemorySection(global, project, prompt, budget, currentPaths);
+        return promptSection(prompt, budget, projectRoot, currentPaths, null);
     }
 
     public String promptSection(
-            final String prompt,
-            final int budget,
-            final Path root,
-            final List<String> paths,
-            final CanonicalKnowledgeAccess.Selection selection) {
-        Objects.requireNonNull(selection, "knowledgeSelection");
-        if (!selection.canonicalRequired()) {
-            return promptSection(prompt, budget, root, paths);
-        }
+            final String prompt, final int budget, final Path root, final List<String> paths, final String sessionId) {
         Objects.requireNonNull(root, "workdir");
         if (configuration == null || !configuration.memory().enabled() || budget < 500) {
             return "";
         }
-        final var global = readGlobal(selection);
-        final var project = readProject(root, selection);
+        final var global = readGlobal(sessionId);
+        final var project = readProject(root, sessionId);
         return global.isBlank() && project.isBlank() ? "" : buildMemorySection(global, project, prompt, budget, paths);
     }
 
@@ -735,12 +727,29 @@ public class MemoryStore {
      * the <em>next</em> session (or a resume) which rebuilds the snapshot.
      */
     /** Writes project facts under the session root; null retains the configured default. Global storage is unchanged. */
-    public synchronized List<String> append(final boolean global, final List<String> facts, final Path root) {
-        rejectCanonicalFileAccess();
+    public List<String> append(final boolean global, final List<String> facts, final Path root) {
+        return append(global, facts, root, null);
+    }
+
+    /** Dispatches each fact before persisting the unclaimed local facts as one Markdown batch. */
+    public List<String> append(
+            final boolean global, final List<String> facts, final Path root, final String sessionId) {
         Objects.requireNonNull(root, "workdir");
         if (facts == null || facts.isEmpty()) {
             return List.of();
         }
+        final var local = new ArrayList<String>(facts.size());
+        for (final var fact : facts) {
+            final var stripped = fact.strip();
+            if (!stripped.isEmpty() && canonicalWrite(global, textOf(stripped), root, sessionId) == null) {
+                local.add(stripped);
+            }
+        }
+        return local.isEmpty() ? List.of() : appendLocal(global, local, root);
+    }
+
+    private synchronized List<String> appendLocal(final boolean global, final List<String> facts, final Path root) {
+        Objects.requireNonNull(root, "workdir");
         final var file = global ? globalFile() : projectMemoryFile(root);
         try {
             Files.createDirectories(file.getParent());
@@ -825,7 +834,7 @@ public class MemoryStore {
     }
 
     /**
-     * Caps the store at {@code memory.maxLines} per scope, evicting lowest priority first then
+     * Caps the store at {@code memory.maxLines} per sessionId, evicting lowest priority first then
      * oldest date (never a hand-written plain line's text - only the order in which an over-cap
      * store is trimmed). When the count of {@code p==5} "keep" bullets exceeds
      * {@code memory.maxKeepLines}, the oldest keep bullet is demoted to p4 (not dropped) before the
@@ -881,8 +890,11 @@ public class MemoryStore {
     }
 
     /** Stores a free-text memory block (eg. a compressed conversation snippet), split into bullet lines. */
-    /** Root-aware free-text write, with the same normalization and bounds as {@link #appendText(boolean, String)}. */
-    public synchronized List<String> appendText(final boolean global, final String text, final Path root) {
+    public List<String> appendText(final boolean global, final String text, final Path root) {
+        return appendText(global, text, root, null);
+    }
+
+    public List<String> appendText(final boolean global, final String text, final Path root, final String sessionId) {
         Objects.requireNonNull(root, "workdir");
         if (text == null || text.isBlank()) {
             return List.of();
@@ -890,7 +902,8 @@ public class MemoryStore {
         return append(
                 global,
                 text.lines().map(String::strip).filter(l -> !l.isEmpty()).toList(),
-                root);
+                root,
+                sessionId);
     }
 
     /**
@@ -943,9 +956,16 @@ public class MemoryStore {
      * @return the number of bytes written, or -1 when the rewrite was rejected
      */
     /** Root-aware atomic replacement, including a backup beside the selected memory file. */
-    public synchronized long replace(final boolean global, final List<String> bullets, final Path root) {
-        rejectCanonicalFileAccess();
+    public long replace(final boolean global, final List<String> bullets, final Path root) {
+        return replace(global, bullets, root, null);
+    }
+
+    public synchronized long replace(
+            final boolean global, final List<String> bullets, final Path root, final String sessionId) {
         Objects.requireNonNull(root, "workdir");
+        if (dispatchRead(global, global ? null : root, sessionId) != null) {
+            return -1;
+        }
         try {
             final var file = global ? globalFile() : projectMemoryFile(root);
             Files.createDirectories(file.getParent());
@@ -973,31 +993,46 @@ public class MemoryStore {
         }
     }
 
-    /** Null means the ordinary coding backend; otherwise the result describes a durable canonical decision. */
+    /** Compatibility entry point: only an unclaimed ordinary write returns {@code null}. */
     public String canonicalWrite(final boolean global, final String fact, final Path root) {
-        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
-        return canonical == null
-                ? null
-                : Objects.requireNonNull(canonical.write(global, fact, root), "Canonical write returned no decision");
+        return canonicalWrite(global, fact, root, null);
+    }
+
+    public String canonicalWrite(final boolean global, final String fact, final Path root, final String sessionId) {
+        return canonicalWrite(global, fact, root, sessionId, null);
     }
 
     public String canonicalWrite(
-            final boolean global,
-            final String fact,
-            final Path root,
-            final CanonicalKnowledgeAccess.Selection selection) {
-        Objects.requireNonNull(selection, "knowledgeSelection");
-        return selection.canonicalRequired()
-                ? Objects.requireNonNull(
-                        selection.access().write(global, fact, root), "Canonical write returned no decision")
-                : canonicalWrite(global, fact, root);
+            final boolean global, final String fact, final Path root, final String sessionId, final String turnId) {
+        if (emitter == null || !emitter.hasListeners(MemoryWriteEvent.class)) {
+            return null;
+        }
+        final var event = new MemoryWriteEvent(sessionId, turnId, global, root, fact);
+        emitter.emit(event);
+        return event.result();
     }
 
-    private void rejectCanonicalFileAccess() {
-        if (CanonicalKnowledgeAccess.resolve(configuration) != null) {
-            throw new UnsupportedOperationException(
-                    "Canonical knowledge requires publication, not raw Markdown access");
+    /** Dispatches a fact once; the stored representation is only used for the ordinary default. */
+    public String write(
+            final boolean global, final String fact, final String stored, final Path root, final String sessionId) {
+        return write(global, fact, stored, root, sessionId, null);
+    }
+
+    public String write(
+            final boolean global,
+            final String fact,
+            final String stored,
+            final Path root,
+            final String sessionId,
+            final String turnId) {
+        final var result = canonicalWrite(global, fact, root, sessionId, turnId);
+        if (result != null) {
+            return result.isEmpty() ? "Already remembered (or skipped)." : result;
         }
+        final var added = appendLocal(global, List.of(stored), root);
+        return added.isEmpty()
+                ? "Already remembered (or skipped)."
+                : "Remembered (" + (global ? "global" : "project") + "): " + added.getFirst();
     }
 
     private void write(final Path file, final LinkedHashSet<String> lines) throws IOException {

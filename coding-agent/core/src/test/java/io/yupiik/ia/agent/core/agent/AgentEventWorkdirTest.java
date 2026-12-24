@@ -23,8 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.container.FusionListener;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.context.CompactionResult;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.CompactionDoneEvent;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.HookResponse;
@@ -121,10 +121,10 @@ class AgentEventWorkdirTest {
                     router.onEvent(event);
                 }))
                 .start()) {
-            final var a = loop(bus, "A", null, root.resolve("a"));
-            final var b = loop(bus, "B", null, root.resolve("b"));
-            final var childA = loop(bus, "A", "child-A", root.resolve("child-a"));
-            final var childB = loop(bus, "B", "child-B", root.resolve("child-b"));
+            final var a = loop(new EventSender(bus), "A", null, root.resolve("a"));
+            final var b = loop(new EventSender(bus), "B", null, root.resolve("b"));
+            final var childA = loop(new EventSender(bus), "A", "child-A", root.resolve("child-a"));
+            final var childB = loop(new EventSender(bus), "B", "child-B", root.resolve("child-b"));
             final List<AgentEvent> expected = List.of(
                     a.notice(AgentEvent.Notice.Level.WARN, "parent A"),
                     new AgentEvent.SubagentStarted("task B", "B", "child-B", "worker", childB.sessionWorkdir),
@@ -171,8 +171,8 @@ class AgentEventWorkdirTest {
                     router.onEvent(event);
                 }))
                 .start()) {
-            final var parent = loop(bus, "A", null, root.resolve("parent"));
-            final var child = loop(bus, "B", "child", root.resolve("child"));
+            final var parent = loop(new EventSender(bus), "A", null, root.resolve("parent"));
+            final var child = loop(new EventSender(bus), "B", "child", root.resolve("child"));
             final var result = new CompactionResult(List.of(), CompactionResult.Mode.SUMMARY, "");
             for (final var owner : List.of(parent, child)) {
                 final var before = observed.size();
@@ -213,10 +213,10 @@ class AgentEventWorkdirTest {
                         .start();
                 final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var actors = List.of(
-                    loop(bus, "A", null, root.resolve("a")),
-                    loop(bus, "B", null, root.resolve("b")),
-                    loop(bus, "A", "child-A", root.resolve("child-a")),
-                    loop(bus, "B", "child-B", root.resolve("child-b")));
+                    loop(new EventSender(bus), "A", null, root.resolve("a")),
+                    loop(new EventSender(bus), "B", null, root.resolve("b")),
+                    loop(new EventSender(bus), "A", "child-A", root.resolve("child-a")),
+                    loop(new EventSender(bus), "B", "child-B", root.resolve("child-b")));
             final var barrier = new CyclicBarrier(actors.size());
             final var futures = new ArrayList<Future<?>>();
             for (final var actor : actors) {
@@ -256,7 +256,7 @@ class AgentEventWorkdirTest {
         }
     }
 
-    private AgentLoop loop(final Emitter emitter, final String session, final String child, final Path root) {
+    private AgentLoop loop(final EventSender emitter, final String session, final String child, final Path root) {
         final var loop = new AgentLoop(
                 new SubagentDeliveryBus(),
                 null,

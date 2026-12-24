@@ -28,6 +28,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.MemoryConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatClient.StructuredResult;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -37,9 +38,11 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCall.FunctionCall;
 import io.yupiik.ia.agent.core.llm.Usage;
+import io.yupiik.ia.agent.core.memory.MemoryBackgroundEvent;
 import io.yupiik.ia.agent.core.memory.MemoryCompactor;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
+import io.yupiik.ia.agent.core.memory.MemoryWriteEvent;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -182,8 +185,21 @@ class MemoryExtractorTest {
         @Test
         void asyncExtractionPropagatesRootToCompactionAndCloseKeepsThatRoot() throws Exception {
             final var config = configuration;
-            final var store = new MemoryStore(config);
             final var root = home.resolve("session-project");
+            final var writes = new ArrayList<String>();
+            final var store = new MemoryStore(config, new EventSender(new Emitter() {
+                @Override
+                public <T> void emit(final T event) {
+                    if (event instanceof MemoryWriteEvent write) {
+                        assertEquals(root, write.workdir());
+                        assertEquals("root-test", write.sessionId());
+                        writes.add(write.fact());
+                        if ("async deployment rule".equals(write.fact())) {
+                            write.veto();
+                        }
+                    }
+                }
+            }));
             final var file = MemoryStore.projectFile(root);
             final var original = MemoryStore.HEADER + "- old durable project observation\n".repeat(2400);
             Files.createDirectories(file.getParent());
@@ -196,7 +212,7 @@ class MemoryExtractorTest {
                         final String schemaName,
                         final Map<String, Object> schema) {
                     final var facts = extractionCalls.getAndIncrement() == 0
-                            ? "{\"facts\":[]}"
+                            ? "{\"facts\":[{\"text\":\"async deployment rule\",\"scope\":\"project\"}]}"
                             : "{\"facts\":[{\"text\":\"close-time deployment rule\",\"scope\":\"project\"}]}";
                     return new StructuredResult(
                             new ChatResult(Message.assistant(facts, null), new Usage(0, 0, 0)), true);
@@ -233,7 +249,36 @@ class MemoryExtractorTest {
             assertTrue(extractor.forceExtractNow(List.of(
                     Message.user("a durable project decision"), Message.user("another durable decision at close"))));
             assertTrue(store.readProject(root).contains("close-time deployment rule"));
+            assertFalse(store.readProject(root).contains("async deployment rule"));
+            assertEquals(List.of("async deployment rule", "close-time deployment rule"), writes);
             assertTrue(store.readProject(config.resolveWorkingDir()).isBlank());
+
+            final var managedRoot = home.resolve("managed-project");
+            final var managedExtractor = new MemoryExtractor(
+                    chat,
+                    config,
+                    null,
+                    store,
+                    mapper,
+                    EXECUTOR,
+                    AgentEventTestSupport.forwardTo(event -> {
+                        if (event instanceof MemoryBackgroundEvent background) {
+                            background.veto();
+                        }
+                    }),
+                    Clock.systemUTC(),
+                    null,
+                    "managed-test",
+                    compactor,
+                    null,
+                    null,
+                    managedRoot);
+            final var messages = List.of(Message.user("a managed project decision"));
+            managedExtractor.asyncExtractNow(messages);
+            EXECUTOR.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertFalse(managedExtractor.forceExtractNow(messages));
+            assertEquals(2, extractionCalls.get());
+            assertFalse(Files.exists(MemoryStore.projectFile(managedRoot)));
         }
 
         @Test
@@ -268,7 +313,7 @@ class MemoryExtractorTest {
                     store,
                     null, // mapper unused by the fallback path
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent agentEvent) {
@@ -276,7 +321,7 @@ class MemoryExtractorTest {
                             }
                             done.countDown();
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-test",
@@ -343,14 +388,14 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent agentEvent) {
                                 events.add(agentEvent);
                             }
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-test",
@@ -406,14 +451,14 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent agentEvent) {
                                 events.add(agentEvent);
                             }
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-test",
@@ -471,7 +516,7 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent agentEvent) {
@@ -479,7 +524,7 @@ class MemoryExtractorTest {
                             }
                             done.countDown();
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-test",
@@ -536,12 +581,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-delta",
@@ -596,12 +641,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-meta",
@@ -646,12 +691,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-disabled",
@@ -694,12 +739,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-async",
@@ -969,12 +1014,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-gating",
@@ -1118,12 +1163,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-min",
@@ -1140,12 +1185,12 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-min",
@@ -1187,14 +1232,14 @@ class MemoryExtractorTest {
                     store,
                     mapper,
                     EXECUTOR,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent agentEvent) {
                                 events.add(agentEvent);
                             }
                         }
-                    },
+                    }),
                     Clock.systemUTC(),
                     null,
                     "s-forced",

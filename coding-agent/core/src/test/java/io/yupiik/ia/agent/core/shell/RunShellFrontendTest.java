@@ -23,6 +23,7 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.tools.FileMutation;
@@ -200,10 +201,10 @@ class RunShellFrontendTest {
                 return sink;
             }
         };
-        final var registry = new ShellRegistry(new Emitter() {
+        final var registry = new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         final var env = new ShellEnv(frontend, null, new ShellSession().sessionId("same"), null);
         registry.register(env);
         registry.onEvent(new AgentEvent.SubagentInvocationChanged(
@@ -234,10 +235,10 @@ class RunShellFrontendTest {
                 delivered.add(event);
             }
         };
-        final var registry = new ShellRegistry(new Emitter() {
+        final var registry = new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         for (int i = 0; i < 130; i++) {
             final var id = "session-" + i;
             final var env = new ShellEnv(frontend, null, new ShellSession().sessionId(id), null);

@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
@@ -15,6 +16,7 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessionTiming;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessions;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
@@ -195,8 +197,7 @@ class BestieTaskSourceDeadlineRetentionTest {
             gate = new ServiceAdmissionGate(directory, support.journal(), mapper);
             store = new FileSessionStore(configuration, mapper, support.clock());
             final var knowledge = new BestieKnowledgeService(records);
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF);
             final var destination = new KnowledgePolicy.Destination("test", "exact-provider");
             final var pin = knowledge.pin(
                     KnowledgeRecords.transaction(),
@@ -224,7 +225,8 @@ class BestieTaskSourceDeadlineRetentionTest {
                     (run, route) -> new LearningSources.Setup("tasks", "1", policy(7), true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             session = sessions.open(spec, bound, new ChatSettings("p", "m", null, null), () -> true);
             Files.setPosixFilePermissions(store.dir(), PosixFilePermissions.fromString("rwx------"));
             session.evidenceAppender(session.id())

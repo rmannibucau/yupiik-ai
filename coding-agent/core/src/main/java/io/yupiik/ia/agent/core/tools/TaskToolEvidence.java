@@ -107,9 +107,8 @@ public final class TaskToolEvidence implements AutoCloseable {
                         || type == CheckSubagentsTool.class
                         || type == ListSubagentOptionsTool.class)
                 && context.subagentExecution() != null
-                && context.knowledgeSelection().canonicalRequired()
-                && context.knowledgeSelection().access().requiresExplicitTurn()
-                && context.knowledgeTurn() != null;
+                && context.turnId() != null
+                && context.sessionEvidence() != null;
         lock.lock();
         try {
             if (closed) {

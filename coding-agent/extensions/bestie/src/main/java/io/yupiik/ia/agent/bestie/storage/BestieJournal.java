@@ -10,6 +10,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.toSet;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt.LockAcquisitionFailure;
 import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt.LockReason;
 import java.io.ByteArrayInputStream;
@@ -42,6 +43,7 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.AbstractList;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -61,6 +63,7 @@ import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.logging.Logger;
 import java.util.zip.CRC32C;
@@ -83,6 +86,8 @@ public final class BestieJournal {
     private static final long MAX_JOURNAL = 64L * 1024 * 1024;
     private static final long MAX_STORAGE = 1024L * 1024 * 1024;
     private static final int MAX_STORAGE_BATCH = 256;
+    private static final int ROUTINE_STORAGE_BATCH = 128;
+    private static final long ROUTINE_STORAGE_NANOS = Duration.ofMillis(50).toNanos();
     private static final long ADMISSION_RESERVE = 128L * 1024 * 1024;
     // Keep room for a checkpoint and one maximum preparation cleanup, even after ordinary writes.
     private static final long CLEANUP_RESERVE = MAX_JOURNAL + (MAX_STORAGE_BATCH + 2L) * MAX_FRAME;
@@ -92,17 +97,19 @@ public final class BestieJournal {
     private static final String COMPACTION_CURSOR = "compaction.cursor";
     private static final String COMPACTION_PENDING = "compaction.pending";
     private static final int MAX_INSPECTION_ENTRIES = 10000;
-    private static final ReentrantLock[] LOCKS = createLocks();
+    private final LocalState localState;
 
     private final Path directory;
     private final DirectorySync directorySync;
     private final CoordinatorBlobStore blobStore;
+    private final BooleanSupplier executionPending;
     // Accessed only under the journal writer lock. Never persisted or reused after an external
     // change.
     private ValidatedPrefix validatedPrefix;
     private ReadStamp durableRead;
     private ExclusionStamp appliedExclusions;
 
+    /** Create once per directory in this JVM. Concurrent users must share this root or derive views from it. */
     public BestieJournal(final Path directory) {
         this(directory, path -> {
             try (final var channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
@@ -113,6 +120,30 @@ public final class BestieJournal {
 
     /** Allows an OS-specific durable namespace implementation; failures always stop the operation. */
     public BestieJournal(final Path directory, final DirectorySync directorySync) {
+        this(directory, directorySync, null, new LocalState());
+    }
+
+    /** Reopen with independent read caches while retaining local exclusion and acquisition policy. */
+    public BestieJournal newView() {
+        return new BestieJournal(directory, directorySync, executionPending, localState);
+    }
+
+    /** Same files and writer exclusion, independent read caches and non-queueing acquisitions. */
+    public BestieJournal forMaintenance(final BooleanSupplier executionPending) {
+        return new BestieJournal(directory, directorySync, Objects.requireNonNull(executionPending), localState);
+    }
+
+    public StorageLocks newLockBudget() {
+        return new StorageLocks(executionPending);
+    }
+
+    private BestieJournal(
+            final Path directory,
+            final DirectorySync directorySync,
+            final BooleanSupplier executionPending,
+            final LocalState localState) {
+        this.localState = localState;
+        this.executionPending = executionPending;
         if (!directory.isAbsolute() || !directory.normalize().equals(directory)) {
             throw new IllegalArgumentException("State directory must be absolute and normalized");
         }
@@ -474,7 +505,7 @@ public final class BestieJournal {
         return locked(channel -> {
             final var state = recover(channel);
             requireRevision(state, expectedRevision);
-            return purgePreparations(channel, state, maximum, false);
+            return purgePreparations(channel, state, maximum);
         });
     }
 
@@ -484,8 +515,7 @@ public final class BestieJournal {
         }
     }
 
-    private CleanupResult purgePreparations(
-            final FileChannel channel, final Recovered state, final int maximum, final boolean routine)
+    private CleanupResult purgePreparations(final FileChannel channel, final Recovered state, final int maximum)
             throws IOException {
         final var known = state.prefix().committedDigests;
         final var preparations = new HashSet<String>();
@@ -505,19 +535,10 @@ public final class BestieJournal {
             }
         }
         if (selected.isEmpty()) {
-            try {
-                blobStore.sweep(maximum);
-            } catch (final IOException held) {
-                if (!routine) {
-                    throw held;
-                }
-                // Optional physical cleanup is independent of journal-backed preparation holds.
-                // Do not surface filenames, digests, contents or causes through routine maintenance.
-                LOGGER.warning("COORDINATOR_PART_SWEEP_HELD: physical cleanup deferred");
-            }
+            blobStore.sweep(maximum);
             return new CleanupResult(state.revision(), Set.of(), blocked, 0);
         }
-        return purgeSelectedPreparations(channel, state, selected, blocked);
+        return purgeSelectedPreparations(channel, state.revision(), known, selected, blocked);
     }
 
     private void selectPreparation(
@@ -561,14 +582,18 @@ public final class BestieJournal {
     }
 
     private CleanupResult purgeSelectedPreparations(
-            final FileChannel channel, final Recovered state, final Set<String> selected, final Set<String> blocked)
+            final FileChannel channel,
+            final long initialRevision,
+            final Set<String> known,
+            final Set<String> selected,
+            final Set<String> blocked)
             throws IOException {
         ensureCapacity(channel, (selected.size() + 2L) * MAX_FRAME);
-        long revision = state.revision();
+        long revision = initialRevision;
         long bytes = 0;
         for (final var hash : selected.stream().sorted().toList()) {
             bytes += requirePrivateFile(blobPath(hash));
-            if (!state.prefix().committedDigests.contains(hash)) {
+            if (!known.contains(hash)) {
                 try (final var file = FileChannel.open(
                         directory.resolve("blobs").resolve(hash),
                         StandardOpenOption.WRITE,
@@ -595,6 +620,10 @@ public final class BestieJournal {
                 "preparation-retention",
                 digest(String.join(":", selected.stream().sorted().toList()).getBytes(UTF_8)));
         return new CleanupResult(done.sequence(), selected, blocked, bytes);
+    }
+
+    public void provision(final StorageLocks admission) {
+        locked(channel -> recover(channel).snapshot(), false, true, admission.nested());
     }
 
     public Snapshot snapshot() {
@@ -740,8 +769,8 @@ public final class BestieJournal {
      * writer fence and a 32 MiB aggregate budget; observations are not deletion authority.
      */
     public <T> T inspect(final Function<Inspection, T> observation) {
-        final var local = LOCKS[Math.floorMod(directory.hashCode(), LOCKS.length)];
-        local.lock();
+        final var local = localState.writer;
+        final var locks = acquireLocal(local);
         try {
             if (!directory.toRealPath().equals(directory)
                     || !directory.resolve("blobs").toRealPath().equals(directory.resolve("blobs"))) {
@@ -751,7 +780,7 @@ public final class BestieJournal {
             requirePrivateFile(lockPath);
             try (final var lockChannel =
                             FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-                    final var ignored = acquireWriterLock(lockChannel, false)) {
+                    final var ignored = acquireWriterLock(locks, lockChannel, false)) {
                 final var path = directory.resolve("journal.bin");
                 requirePrivateFile(path);
                 try (final var channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
@@ -768,6 +797,7 @@ public final class BestieJournal {
             throw new JournalException("not-ready", "Storage observation unavailable", failure);
         } finally {
             local.unlock();
+            locks.released("journal");
         }
     }
 
@@ -1034,8 +1064,8 @@ public final class BestieJournal {
     /** Physical file bytes and a conservative estimate from at most four recent coordinator blobs.
      * Does not initialize or recover storage. */
     public StorageUsage storageUsage() {
-        final var local = LOCKS[Math.floorMod(directory.hashCode(), LOCKS.length)];
-        local.lock();
+        final var local = localState.writer;
+        final var locks = acquireLocal(local);
         try {
             if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
                 return new StorageUsage(0, MAX_STORAGE, ADMISSION_RESERVE, 0);
@@ -1050,7 +1080,7 @@ public final class BestieJournal {
             requirePrivateFile(lockPath);
             try (final var lockChannel =
                             FileChannel.open(lockPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
-                    final var _ = acquireWriterLock(lockChannel, true)) {
+                    final var _ = acquireWriterLock(locks, lockChannel, true)) {
                 if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
                     return new StorageUsage(storageBytes(0), MAX_STORAGE, ADMISSION_RESERVE, 0);
                 }
@@ -1065,6 +1095,7 @@ public final class BestieJournal {
             throw new JournalException("not-ready", "Storage usage unavailable", failure);
         } finally {
             local.unlock();
+            locks.released("journal");
         }
     }
 
@@ -1245,17 +1276,7 @@ public final class BestieJournal {
                 return new CleanupResult(state.revision(), Set.copyOf(previous.digests()), Set.of(), 0);
             }
             requireRevision(state, expectedRevision);
-            return retain(
-                    channel,
-                    state,
-                    transactionId,
-                    rules,
-                    now,
-                    manifest,
-                    maxBlobs,
-                    requestDigest,
-                    new BackupDeadline(),
-                    mode);
+            return retain(channel, state, transactionId, rules, now, manifest, maxBlobs, requestDigest, mode);
         });
     }
 
@@ -1419,47 +1440,271 @@ public final class BestieJournal {
     }
 
     /**
-     * Controller housekeeping for journal-owned backups and orphan preparations only. An empty
-     * owner manifest keeps every ordinary PUT protected. Returns the preparation cleanup result.
-     * The two phases share freshly recovered state only under the same writer fence and only if
-     * backup retention did not write. Otherwise preparation cleanup starts with fresh recovery.
+     * Controller housekeeping for journal-owned backups and orphan preparations only.
+     * Ordinary PUTs remain protected. Returns the preparation cleanup result.
      */
     public CleanupResult maintainStorage(final RetentionRules rules, final Instant now, final int maximum) {
         return sweepStorage(rules, now, maximum).preparations();
     }
 
-    public record StorageSweep(CleanupResult preparations, Instant nextBackupExpiry) {}
-
-    private static final class BackupDeadline {
-        private Instant next = Instant.MAX;
-    }
+    public record StorageSweep(CleanupResult preparations, Instant nextBackupExpiry, boolean pending) {}
 
     public StorageSweep sweepStorage(final RetentionRules rules, final Instant now, final int maximum) {
-        final var deadline = new BackupDeadline();
         Objects.requireNonNull(rules);
         Objects.requireNonNull(now);
         requirePreparationBound(maximum);
-        final Map<String, RetentionTarget> manifest = Map.of();
-        final var requestDigest = retentionRequestDigest(rules, now, maximum, manifest);
-        final var preparations = locked(channel -> {
-            final var state = recover(channel);
-            final var backups = retain(
-                    channel,
-                    state,
-                    UUID.randomUUID().toString(),
-                    rules,
-                    now,
-                    manifest,
-                    maximum,
-                    requestDigest,
-                    deadline,
-                    RetentionMode.ROUTINE);
-            return backups.deleted().isEmpty() ? purgePreparations(channel, state, maximum, true) : null;
-        });
-        final var result = preparations != null
-                ? preparations
-                : locked(channel -> purgePreparations(channel, recover(channel), maximum, true));
-        return new StorageSweep(result, deadline.next);
+        return sweepStorage(snapshot(), rules, now, maximum);
+    }
+
+    /** Reuses an existing immutable observation. Only a positive plan needs a writer fence. */
+    public StorageSweep sweepStorage(
+            final Snapshot observed, final RetentionRules rules, final Instant now, final int maximum) {
+        Objects.requireNonNull(rules);
+        Objects.requireNonNull(now);
+        requirePreparationBound(maximum);
+        final var limit = Math.min(maximum, ROUTINE_STORAGE_BATCH);
+        final StoragePlan plan;
+        try {
+            plan = planStorage(observed, rules, now, limit);
+        } catch (final IOException | UncheckedIOException unavailable) {
+            throw new JournalException("not-ready", "Storage discovery unavailable", unavailable);
+        }
+        if (plan.items().isEmpty() && !plan.possibleOrphanParts()) {
+            return new StorageSweep(
+                    new CleanupResult(observed.revision(), Set.of(), plan.blocked(), 0),
+                    plan.nextBackupExpiry(),
+                    false);
+        }
+        final var requestDigest = retentionRequestDigest(rules, now, maximum, Map.of());
+        return locked(channel -> applyStorage(channel, observed, plan, rules, now, limit, requestDigest));
+    }
+
+    private record StorageItem(String root, Set<String> digests, boolean backup) {
+        private StorageItem {
+            digests = Set.copyOf(digests);
+        }
+    }
+
+    private record StoragePlan(
+            List<StorageItem> items, Set<String> blocked, Instant nextBackupExpiry, boolean possibleOrphanParts) {
+        private StoragePlan {
+            items = List.copyOf(items);
+            blocked = Set.copyOf(blocked);
+        }
+    }
+
+    private StoragePlan planStorage(
+            final Snapshot observed, final RetentionRules rules, final Instant now, final int limit)
+            throws IOException {
+        final var known = new HashSet<String>();
+        final var preparations = new HashSet<String>();
+        final var backups = new HashSet<String>();
+        final var ordinary = new HashSet<String>();
+        final var nonPreparation = new HashSet<String>();
+        final var protectedContent = new HashSet<String>();
+        final var dependents = new HashMap<String, Set<String>>();
+        for (final var entry : observed.entries()) {
+            if (entry.operation() == Operation.DEPENDENCIES
+                    && !observed.exclusions().contains(entry.entityId())) {
+                for (final var parent : entry.digests()) {
+                    dependents
+                            .computeIfAbsent(parent, ignored -> new HashSet<>())
+                            .add(entry.entityId());
+                }
+            } else if (entry.operation() == Operation.PUT) {
+                final var hash = entry.digests().getFirst();
+                known.add(hash);
+                if ("storage-preparation".equals(entry.kind())) {
+                    preparations.add(hash);
+                } else {
+                    nonPreparation.add(hash);
+                    if (!"storage-backup".equals(entry.kind())) {
+                        protectedContent.add(hash);
+                    }
+                }
+                if (!observed.exclusions().contains(hash)) {
+                    if ("storage-backup".equals(entry.kind())) {
+                        backups.add(hash);
+                    } else {
+                        ordinary.add(hash);
+                    }
+                }
+            }
+        }
+        final var items = new ArrayList<StorageItem>();
+        final var blocked = new HashSet<String>();
+        var next = Instant.MAX;
+        for (final var hash : backups.stream().sorted().toList()) {
+            final var expiry = backupExpiry(decodeBackup(checkedBlob(hash)), rules, now);
+            if (now.isBefore(expiry)) {
+                if (expiry.isBefore(next)) {
+                    next = expiry;
+                }
+            } else if (!ordinary.contains(hash)) {
+                final var closure = storageClosure(hash, dependents, limit);
+                if (!closure.isEmpty() && backups.containsAll(closure) && Collections.disjoint(closure, ordinary)) {
+                    items.add(new StorageItem(hash, closure, true));
+                } else {
+                    blocked.add(hash);
+                }
+            }
+        }
+        requirePrivateDirectory(directory.resolve("blobs"));
+        try (final var files = Files.list(directory.resolve("blobs"))) {
+            final var names = files.map(path -> path.getFileName().toString())
+                    .filter(hash -> !known.contains(hash) || preparations.contains(hash))
+                    .sorted()
+                    .iterator();
+            while (names.hasNext()) {
+                final var hash = names.next();
+                if (!isDigest(hash)) {
+                    blocked.add(digest(hash.getBytes(UTF_8)));
+                } else if (nonPreparation.contains(hash)
+                        || observed.exclusions().contains(hash)) {
+                    blocked.add(hash);
+                } else {
+                    final var closure = storageClosure(hash, dependents, limit);
+                    if (closure.isEmpty() || !Collections.disjoint(closure, protectedContent)) {
+                        blocked.add(hash);
+                    } else {
+                        items.add(new StorageItem(hash, closure, false));
+                    }
+                }
+            }
+        }
+        try {
+            return new StoragePlan(items, blocked, next, blobStore.possibleOrphanParts());
+        } catch (final IOException held) {
+            logPartSweepHold();
+            return new StoragePlan(items, blocked, next, false);
+        }
+    }
+
+    private Set<String> storageClosure(final String root, final Map<String, Set<String>> dependents, final int limit) {
+        final var pending = new ArrayDeque<String>();
+        final var selected = new HashSet<String>();
+        pending.add(root);
+        selected.add(root);
+        while (!pending.isEmpty()) {
+            for (final var child : dependents.getOrDefault(pending.remove(), Set.of())) {
+                if (selected.add(child)) {
+                    if (selected.size() > limit) {
+                        return Set.of();
+                    }
+                    pending.add(child);
+                }
+            }
+        }
+        return selected;
+    }
+
+    private StorageSweep applyStorage(
+            final FileChannel channel,
+            final Snapshot observed,
+            final StoragePlan plan,
+            final RetentionRules rules,
+            final Instant now,
+            final int limit,
+            final String requestDigest)
+            throws IOException {
+        final var started = System.nanoTime();
+        final var state = recover(channel);
+        // Full equality also rejects divergence at the same revision; checkpointing alone is fine.
+        // We may subsequently remove our own exclusions from a closure, but no writer can add
+        // aliases or dependencies between the comparison and its application.
+        if (!state.snapshot().equals(observed)) {
+            return new StorageSweep(new CleanupResult(state.revision(), Set.of(), Set.of(), 0), Instant.MAX, true);
+        }
+        final var removed = new HashSet<String>();
+        final var preparations = new HashSet<String>();
+        var revision = state.revision();
+        long preparationBytes = 0;
+        var pending = false;
+        final var known = state.prefix().committedDigests;
+        for (final var item : plan.items()) {
+            if (removed.contains(item.root())) {
+                continue;
+            }
+            final var selected = new HashSet<>(item.digests());
+            selected.removeAll(removed);
+            if (selected.size() + removed.size() > limit || yieldStorage(started, !removed.isEmpty())) {
+                pending = true;
+                break;
+            }
+            if (item.backup()) {
+                if (now.isBefore(backupExpiry(decodeBackup(checkedBlob(item.root())), rules, now))) {
+                    pending = true;
+                    continue;
+                }
+                for (final var hash : selected) {
+                    requirePrivateFile(blobPath(hash));
+                }
+                revision = purgeSelected(
+                                channel,
+                                revision,
+                                UUID.randomUUID().toString(),
+                                selected.stream().sorted().toList(),
+                                "retention",
+                                requestDigest)
+                        .sequence();
+            } else {
+                // A failed/untracked publication does not advance the revision. Recheck the
+                // actual names and their content identities before publishing any disposal PUT.
+                try {
+                    for (final var hash : selected) {
+                        checkedBlob(hash);
+                    }
+                } catch (final NoSuchFileException disappeared) {
+                    pending = true;
+                    continue;
+                } catch (final IOException held) {
+                    throw new JournalException("reconciliation-required", "Preparation identity is held", held);
+                }
+                final var result = purgeSelectedPreparations(channel, revision, known, selected, Set.of());
+                revision = result.revision();
+                preparations.addAll(result.deleted());
+                preparationBytes += result.deletedBytes();
+            }
+            removed.addAll(selected);
+        }
+        if (plan.possibleOrphanParts()) {
+            if (removed.size() == limit || yieldStorage(started, !removed.isEmpty())) {
+                pending = true;
+            } else {
+                try {
+                    pending |= blobStore.sweepRoutineParts(
+                            limit - removed.size(), !removed.isEmpty(), () -> yieldStorage(started, true));
+                } catch (final IOException held) {
+                    // Retry damaged references on the regular part scan, not the faster batch cadence.
+                    logPartSweepHold();
+                }
+            }
+        }
+        return new StorageSweep(
+                new CleanupResult(revision, preparations, plan.blocked(), preparationBytes),
+                plan.nextBackupExpiry(),
+                pending);
+    }
+
+    private boolean yieldStorage(final long started, final boolean progressed) {
+        return progressed
+                && (System.nanoTime() - started >= ROUTINE_STORAGE_NANOS
+                        || (executionPending != null && executionPending.getAsBoolean()));
+    }
+
+    private void logPartSweepHold() {
+        // Optional physical cleanup is independent of journal-backed preparation holds.
+        LOGGER.warning("COORDINATOR_PART_SWEEP_HELD: physical cleanup deferred");
+    }
+
+    private Instant backupExpiry(final BackupPayload backup, final RetentionRules rules, final Instant now) {
+        if (!now.isBefore(backup.expiresAt())) {
+            return backup.expiresAt();
+        }
+        final var decision =
+                rules.evaluate(RetentionRules.Category.ROUTINE_HISTORY, backup.createdAt(), null, now, false, false);
+        final var ceiling = Instant.parse(decision.expiresAt());
+        return ceiling.isBefore(backup.expiresAt()) ? ceiling : backup.expiresAt();
     }
 
     private String retentionRequestDigest(
@@ -1489,7 +1734,6 @@ public final class BestieJournal {
             final Map<String, RetentionTarget> manifest,
             final int maxBlobs,
             final String requestDigest,
-            final BackupDeadline deadline,
             final RetentionMode mode)
             throws IOException {
         for (final var targetId : manifest.keySet()) {
@@ -1518,22 +1762,9 @@ public final class BestieJournal {
                             runContentTarget(entry, target) && !target.pinned() && !target.unresolvedSafety();
                     };
             if (entry.kind().equals("storage-backup")) {
-                final var backup = decodeBackup(checkedBlob(hash));
                 controlledCopies.add(hash);
-                expired = false;
-                if (mode == RetentionMode.ROUTINE) {
-                    expired = !now.isBefore(backup.expiresAt());
-                    if (!expired) {
-                        final var decision = rules.evaluate(
-                                RetentionRules.Category.ROUTINE_HISTORY, backup.createdAt(), null, now, false, false);
-                        expired = decision.eligible();
-                        final var ceiling = Instant.parse(decision.expiresAt());
-                        final var expiry = ceiling.isBefore(backup.expiresAt()) ? ceiling : backup.expiresAt();
-                        if (!expired && expiry.isBefore(deadline.next)) {
-                            deadline.next = expiry;
-                        }
-                    }
-                }
+                final var backup = decodeBackup(checkedBlob(hash));
+                expired = mode == RetentionMode.ROUTINE && !now.isBefore(backupExpiry(backup, rules, now));
             }
             if (expired) {
                 eligible.add(hash);
@@ -2845,8 +3076,13 @@ public final class BestieJournal {
     }
 
     private <T> T locked(final Work<T> work, final boolean allowRollover, final boolean reading) {
-        final var local = LOCKS[Math.floorMod(directory.hashCode(), LOCKS.length)];
-        local.lock();
+        return locked(work, allowRollover, reading, newLockBudget());
+    }
+
+    private <T> T locked(
+            final Work<T> work, final boolean allowRollover, final boolean reading, final StorageLocks budget) {
+        final var local = localState.writer;
+        final var locks = acquireLocal(local, budget);
         try {
             final var blobs = directory.resolve("blobs");
             if (reading && Files.exists(blobs, LinkOption.NOFOLLOW_LINKS)) {
@@ -2864,7 +3100,7 @@ public final class BestieJournal {
             }
             try (final var lockChannel =
                             FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-                    final var _ = acquireWriterLock(lockChannel, false)) {
+                    final var _ = acquireWriterLock(locks, lockChannel, false)) {
                 final var journal = directory.resolve("journal.bin");
                 if (reading && Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) {
                     requirePrivateFile(journal);
@@ -2903,12 +3139,26 @@ public final class BestieJournal {
                     "not-ready", "Durable state operation failed; recovery is required before retry", exception);
         } finally {
             local.unlock();
+            locks.released("journal");
         }
     }
 
-    private FileLock acquireWriterLock(final FileChannel channel, final boolean shared) {
+    private StorageLocks acquireLocal(final ReentrantLock local) {
+        return acquireLocal(local, newLockBudget());
+    }
+
+    private StorageLocks acquireLocal(final ReentrantLock local, final StorageLocks locks) {
         try {
-            return channel.lock(0, Long.MAX_VALUE, shared);
+            locks.acquire(local);
+            return locks;
+        } catch (final FileLockInterruptionException interrupted) {
+            throw new WriterLockException(LockReason.INTERRUPTED);
+        }
+    }
+
+    private FileLock acquireWriterLock(final StorageLocks locks, final FileChannel channel, final boolean shared) {
+        try {
+            return locks.acquire(channel, shared);
         } catch (final FileLockInterruptionException | ClosedByInterruptException failure) {
             throw new WriterLockException(LockReason.INTERRUPTED);
         } catch (final ClosedChannelException failure) {
@@ -3109,12 +3359,24 @@ public final class BestieJournal {
         }
     }
 
-    private static ReentrantLock[] createLocks() {
-        final var locks = new ReentrantLock[64];
-        for (int i = 0; i < locks.length; i++) {
-            locks[i] = new ReentrantLock();
-        }
-        return locks;
+    public ServiceAdmissionGate.LocalState admissionState() {
+        return localState.admission;
+    }
+
+    public ReentrantLock reportLock() {
+        return localState.reports;
+    }
+
+    public ReentrantLock configurationLock() {
+        return localState.configuration;
+    }
+
+    // One application journal per home. All views share exclusion, never caches or acquisition budgets.
+    private static final class LocalState {
+        private final ReentrantLock writer = new ReentrantLock();
+        private final ReentrantLock reports = new ReentrantLock();
+        private final ReentrantLock configuration = new ReentrantLock();
+        private final ServiceAdmissionGate.LocalState admission = new ServiceAdmissionGate.LocalState();
     }
 
     public enum Operation {

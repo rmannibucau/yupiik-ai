@@ -93,10 +93,10 @@ public class SkillTool implements EmbeddedTool {
         try {
             final var requestedResource = arg(args, "resource");
             final var resource = requestedResource == null || requestedResource.isBlank() ? null : requestedResource;
-            final var selection = context.knowledgeSelection();
+            final var sessionId = context.sessionId();
             final var body = resource == null
-                    ? skillLocator.skill(configuration, name, workingDir, selection)
-                    : skillLocator.skillResource(configuration, name, resource, workingDir, selection);
+                    ? skillLocator.skill(configuration, name, workingDir, sessionId)
+                    : skillLocator.skillResource(configuration, name, resource, workingDir, sessionId);
             return body == null
                     ? ToolResult.error(
                             resource != null
@@ -104,12 +104,7 @@ public class SkillTool implements EmbeddedTool {
                                     : "Skill not found: " + name + ". Available: "
                                             + String.join(
                                                     ", ",
-                                                    skillLocator
-                                                            .catalog(
-                                                                    configuration,
-                                                                    workingDir,
-                                                                    context.knowledgeSelection())
-                                                            .stream()
+                                                    skillLocator.catalog(configuration, workingDir, sessionId).stream()
                                                             .map(SkillLocator.SkillDescriptor::name)
                                                             .toList()))
                     : ToolResult.ok(body);

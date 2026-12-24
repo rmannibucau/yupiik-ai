@@ -37,7 +37,6 @@ import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 /**
  * Trusted controller API. Adapters MUST authorize callers and derive Context, transaction identity
@@ -57,8 +56,6 @@ public final class ReportService {
     private final Budget budget;
     private final Path home;
     private final PrivateArtifacts files;
-    private static final ReentrantLock[] HOME_LOCKS =
-            IntStream.range(0, 64).mapToObj(i -> new ReentrantLock()).toArray(ReentrantLock[]::new);
     private final ReentrantLock lock;
     private volatile Instant highWater = Instant.MIN;
     // Guarded by the home lock. Nested expiry repair must retain the outer OS fence.
@@ -83,6 +80,10 @@ public final class ReportService {
                 () -> Duration.ofMillis(policy.retentionMillis()));
     }
 
+    public ReportService forMaintenance(final BestieJournal maintenance) {
+        return new ReportService(maintenance, mapper, clock, sanitizer, policy, budget, home, retentionCeiling);
+    }
+
     public ReportService(
             final BestieJournal journal,
             final JsonMapper mapper,
@@ -101,7 +102,7 @@ public final class ReportService {
         this.budget = Objects.requireNonNull(budget);
         this.home = Objects.requireNonNull(home);
         this.files = new PrivateArtifacts(home);
-        this.lock = HOME_LOCKS[Math.floorMod(home.hashCode(), HOME_LOCKS.length)];
+        this.lock = journal.reportLock();
         if (policy.maxReportBytes() < 1024
                 || policy.maxReportBytes() > 7 * 1024 * 1024
                 || policy.maxReportsPerRun() < 1

@@ -20,7 +20,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 
-/** A source of skills outside the canonical knowledge authority. */
+/** An ordered source for default local skill discovery and loading. */
 public interface SkillLoader {
     /** Lists declarations in discovery order, including those whose contents are not yet available. */
     List<SkillLocator.SkillDescriptor> catalog(CodingAgentConfiguration configuration, Path workdir) throws IOException;

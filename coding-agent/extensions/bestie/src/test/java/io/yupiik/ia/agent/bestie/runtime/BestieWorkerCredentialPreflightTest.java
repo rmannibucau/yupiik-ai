@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -16,13 +17,11 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
@@ -32,6 +31,7 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.tools.builtin.BashTool;
@@ -66,7 +66,8 @@ class BestieWorkerCredentialPreflightTest {
                         bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class;
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class;
             }
 
             @Override
@@ -150,8 +151,8 @@ class BestieWorkerCredentialPreflightTest {
             final var knowledgePin =
                     service.pin("knowledge", "worker", "project", "", destination, Set.of(), 24000, Instant.now());
             final var workspace = root.resolve("workspace");
-            final var knowledge = new BestieKnowledgeAdapter(
-                            config, service, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.REVIEW)
+            final var knowledge = testAdapter(
+                            service, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.REVIEW)
                     .bind(knowledgePin, workspace, "admission", "0", policy, null);
             final var factory = new BestieWorkerSessionFactory(
                     new SessionRuntimeFactory() {},

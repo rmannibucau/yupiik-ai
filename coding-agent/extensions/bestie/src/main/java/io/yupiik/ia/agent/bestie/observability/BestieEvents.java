@@ -6,13 +6,13 @@
  */
 package io.yupiik.ia.agent.bestie.observability;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Run;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.State;
 import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.runtime.WorkerSessionPin;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -36,7 +36,7 @@ public final class BestieEvents {
         }
     }
 
-    public static void emit(final Emitter emitter, final BestieObservation event) {
+    public static void emit(final EventSender emitter, final BestieObservation event) {
         try {
             emitter.emit(event);
         } catch (final RuntimeException unavailable) {
@@ -46,7 +46,7 @@ public final class BestieEvents {
 
     /** Reads only the already-retained RunSpec, never configuration, a worker or a provider. */
     public static void workerOwner(
-            final Emitter emitter,
+            final EventSender emitter,
             final JsonMapper mapper,
             final Run run,
             final Instant observedAt,
@@ -90,7 +90,7 @@ public final class BestieEvents {
         return value > 0 && value <= Integer.MAX_VALUE ? (int) value : null;
     }
 
-    public static void committed(final Emitter emitter, final State previous, final State next) {
+    public static void committed(final EventSender emitter, final State previous, final State next) {
         next.runs().forEach((key, run) -> {
             final var old = previous.runs().get(key);
             if (old == null
@@ -113,7 +113,7 @@ public final class BestieEvents {
     }
 
     public static void budget(
-            final Emitter emitter,
+            final EventSender emitter,
             final RunBudgetLedger.State previous,
             final RunBudgetLedger.State next,
             final long revision) {
@@ -136,7 +136,7 @@ public final class BestieEvents {
     }
 
     public static void uncertain(
-            final Emitter emitter, final Run run, final RunBudgetLedger.State budget, final long revision) {
+            final EventSender emitter, final Run run, final RunBudgetLedger.State budget, final long revision) {
         if (run.status() != RunStatus.RECONCILIATION_REQUIRED || budget == null) {
             return;
         }

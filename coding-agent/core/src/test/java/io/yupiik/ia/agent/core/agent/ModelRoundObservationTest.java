@@ -22,6 +22,7 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -65,7 +66,7 @@ class ModelRoundObservationTest {
                     ModelRoundProcessor.Observer.class.getClassLoader(),
                     new Class<?>[] {ModelRoundProcessor.Observer.class},
                     (proxy, method, arguments) -> null);
-            TurnObservation.run(events::add, "session", "child", true, turnOwner -> {
+            TurnObservation.run(new EventSender(events::add), "session", "child", true, turnOwner -> {
                 try {
                     processor.stream(
                             new ChatCompletionRequest("m", List.of(), null, null, null, null, null, null, null, null)

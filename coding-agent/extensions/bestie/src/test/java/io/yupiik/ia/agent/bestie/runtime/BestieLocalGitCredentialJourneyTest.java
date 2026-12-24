@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -14,7 +15,6 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.internal.framework.JsonModule;
 import io.yupiik.ia.agent.bestie.BestieModule;
@@ -24,7 +24,6 @@ import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
@@ -40,6 +39,7 @@ import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -181,7 +181,8 @@ class BestieLocalGitCredentialJourneyTest {
                                                 .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                             }
 
                             @Override
@@ -267,12 +268,9 @@ class BestieLocalGitCredentialJourneyTest {
                     throw new AssertionError("Unexpected vault access");
                 },
                 mapper);
-        final Emitter emitter = new Emitter() {
-            @Override
-            public <T> void emit(final T event) {
-                /* Never log credentials, argv, events or pins. */
-            }
-        };
+        final var executions = new BestieExecutions();
+        final var emitter =
+                BestieExecutionTestSupport.forwardTo(event -> BestieExecutionTestSupport.dispatch(executions, event));
         final var core = new SessionRuntimeFactory(
                 new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 bus,
@@ -351,8 +349,7 @@ class BestieLocalGitCredentialJourneyTest {
         };
         final var selected = new BashTool(emitter, null);
         assertEquals(BashTool.class, selected.getClass(), "Actual builtin, no proxy or replacement implementation");
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
+        try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
             final var sources = new LearningSources(records, mapper);
             final var store = new FileSessionStore(configuration, mapper, clock);
             final var taskSessions = new BestieTaskSessions(
@@ -364,7 +361,8 @@ class BestieLocalGitCredentialJourneyTest {
                     mapper,
                     clock,
                     (run, route) -> new LearningSources.Setup("test-only", "1", policy, true, false),
-                    new SecretRedactor(secrets, new SecretSessionModes()));
+                    new SecretRedactor(secrets, new SecretSessionModes()),
+                    executions);
             final var workers = new BestieWorkerComposition(
                     core,
                     client,

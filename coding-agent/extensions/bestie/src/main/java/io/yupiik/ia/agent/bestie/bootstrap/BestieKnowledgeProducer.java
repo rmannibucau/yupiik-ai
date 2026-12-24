@@ -92,7 +92,6 @@ public class BestieKnowledgeProducer {
     @Bean
     @ApplicationScoped
     public BestieKnowledgeAdapter adapter(
-            final CodingAgentConfiguration runtime,
             final BestieKnowledgeService knowledge,
             final KnowledgeRecords records,
             final Clock clock,
@@ -101,7 +100,6 @@ public class BestieKnowledgeProducer {
             final SkillJar archive,
             final SkillsJarConfiguration skillsJars) {
         return new BestieKnowledgeAdapter(
-                runtime,
                 knowledge,
                 records,
                 clock,

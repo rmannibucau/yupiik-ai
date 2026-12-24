@@ -6,9 +6,9 @@
  */
 package io.yupiik.ia.agent.bestie.worker;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
 import io.yupiik.ia.agent.core.session.SessionCreated;
 import java.nio.charset.StandardCharsets;
@@ -192,7 +192,7 @@ public final class WorkerObservationReceiver {
     }
 
     /** Dispatch only reconstructed facts; do not replay worker YcaEvent hooks in the owner. */
-    public static void emit(final Emitter emitter, final WorkerObservations.Received received) {
+    public static void emit(final EventSender emitter, final WorkerObservations.Received received) {
         try {
             emitter.emit(received);
         } catch (final RuntimeException ignored) {

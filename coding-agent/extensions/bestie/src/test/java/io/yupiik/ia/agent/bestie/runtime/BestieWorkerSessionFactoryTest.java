@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -19,6 +20,8 @@ import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.internal.framework.JsonModule;
+import io.yupiik.ia.agent.bestie.BestieModule;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
@@ -40,6 +43,7 @@ import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
+import io.yupiik.ia.agent.core.YcaCoreModule;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
@@ -52,6 +56,7 @@ import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration;
 import io.yupiik.ia.agent.core.configuration.SkillsConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -99,6 +104,7 @@ import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.Usage;
+import io.yupiik.llm.client.openai.OpenAiModule;
 import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -189,7 +195,7 @@ class BestieWorkerSessionFactoryTest {
 
     @BeforeEach
     void setup() {
-        // Discover only codecs and the three builtin beans; never start the application or a worker.
+        // Include the OpenAI codecs for the real loop's local context measurement without starting the application.
         final var selected = new FusionModule() {
             @Override
             public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
@@ -197,7 +203,8 @@ class BestieWorkerSessionFactoryTest {
                         || bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                         || bean.type() == JsonMapper.class
                         || bean.type() == Configuration.class
-                        || bean.type() == Emitter.class
+                        || bean.type() == RuntimeContainer.class
+                        || bean.type() == EventSender.class
                         || bean instanceof ProvidedInstanceBean<?>;
             }
 
@@ -207,6 +214,8 @@ class BestieWorkerSessionFactoryTest {
             }
         };
         container = ConfiguringContainer.of()
+                .disableAutoDiscovery(true)
+                .register(new YcaCoreModule(), new BestieModule(), new OpenAiModule(), new JsonModule())
                 .register(selected)
                 .register(new ProvidedInstanceBean<>(
                         DefaultScoped.class, CodingAgentConfiguration.class, () -> configuration))
@@ -358,10 +367,10 @@ class BestieWorkerSessionFactoryTest {
                 "Offline build fixture.",
                 knowledgePolicy,
                 Set.of());
-        final var core = offlineRuntime(providers, new Emitter() {
+        final var core = offlineRuntime(providers, new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         final var credentials = BestieWorkerCredentials.unavailable(mapper);
         final var transcripts = taskSources();
         final var scratch = new BestieScratch(
@@ -637,10 +646,10 @@ class BestieWorkerSessionFactoryTest {
                 return taskClient;
             }
         };
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         final var core = offlineRuntime(providers, emitter);
         final var factory = new BestieWorkerSessionFactory(
                 core,
@@ -699,7 +708,7 @@ class BestieWorkerSessionFactoryTest {
         assertTrue(operations.contains("resources_closed"));
     }
 
-    private SessionRuntimeFactory offlineRuntime(final ProviderManager providers, final Emitter emitter) {
+    private SessionRuntimeFactory offlineRuntime(final ProviderManager providers, final EventSender emitter) {
         return new SessionRuntimeFactory(
                 new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 deliveryBus,
@@ -793,12 +802,12 @@ class BestieWorkerSessionFactoryTest {
         final var toolReservation = new AtomicReference<Runnable>();
         final var toolEvidence = new AtomicReference<TaskToolEvidence>();
         final var events = new ArrayList<>();
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 events.add(event);
             }
-        };
+        });
         final var coreFactory = new SessionRuntimeFactory(
                 new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 deliveryBus,
@@ -881,9 +890,8 @@ class BestieWorkerSessionFactoryTest {
             final var scope = factory.openTask(spec, control, taskSources());
             try {
                 final var runtime = scope.runtime();
-                final var transcript = assertInstanceOf(
-                        BestieTaskSessions.Session.class,
-                        runtime.systemPromptBuilder().knowledgeSelection().access());
+                final var transcript = bestieExecutions.task(scope.sessionId());
+                assertNotNull(transcript);
                 final var access = transcript.access();
                 assertEquals(scope.sessionId(), access.session());
                 assertEquals("invocation", access.turn());
@@ -912,7 +920,7 @@ class BestieWorkerSessionFactoryTest {
                                             control::cancelled,
                                             null,
                                             null,
-                                            runtime.knowledgeSelection().turn(scope.sessionId(), "invocation")),
+                                            "invocation"),
                             events::toString);
                 }
                 assertThrows(
@@ -1141,10 +1149,10 @@ class BestieWorkerSessionFactoryTest {
         assertEquals("Linux", System.getProperty("os.name"), "This qualification is Linux-specific");
         Files.createDirectories(root.resolve("task"));
         final var workspace = Files.createDirectories(root.resolve("workspace"));
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         final var bash = new BashTool(emitter, null);
         final var factory = factory(configuration, configuration, List.of(bash));
         final var denied = pin(factory, configuration, configuration, List.of("bash"));
@@ -1635,10 +1643,8 @@ class BestieWorkerSessionFactoryTest {
                 return taskClient;
             }
         };
-        final Emitter emitter = new Emitter() {
-            @Override
-            public <T> void emit(final T event) {}
-        };
+        final var emitter = BestieExecutionTestSupport.forwardTo(
+                event -> BestieExecutionTestSupport.dispatch(bestieExecutions, event));
         final var core = new SessionRuntimeFactory(
                 new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 deliveryBus,
@@ -1749,7 +1755,7 @@ class BestieWorkerSessionFactoryTest {
                                         control::cancelled,
                                         null,
                                         null,
-                                        scope.runtime().knowledgeSelection().turn(scope.sessionId(), "invocation"));
+                                        "invocation");
                         final var successful = Set.of(
                                         "committed",
                                         "projectionPending",
@@ -2208,12 +2214,12 @@ class BestieWorkerSessionFactoryTest {
             }
         };
         final var events = new ArrayList<>();
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 events.add(event);
             }
-        };
+        });
         final var clock = Clock.systemUTC();
         final var core = new SessionRuntimeFactory(
                 new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
@@ -2276,7 +2282,7 @@ class BestieWorkerSessionFactoryTest {
                                     () -> stop.get() || control.cancelled(),
                                     null,
                                     null,
-                                    runtime.knowledgeSelection().turn(scope.sessionId(), "invocation"));
+                                    "invocation");
                     assertTrue(summaries.get() > before, events::toString);
                     if (cancelSummary.get()) {
                         assertTrue(stop.get());
@@ -2456,7 +2462,7 @@ class BestieWorkerSessionFactoryTest {
             final CodingAgentConfiguration config,
             final CodingAgentConfiguration providerConfig,
             final List<EmbeddedTool> tools,
-            final BestieKnowledgeAdapter.BoundAccess access) {
+            final BestieKnowledgeAdapter.Snapshot access) {
         return new BestieWorkerSessionFactory(
                 new SessionRuntimeFactory() {},
                 new ChatClient() {
@@ -2514,6 +2520,8 @@ class BestieWorkerSessionFactoryTest {
         };
     }
 
+    private final BestieExecutions bestieExecutions = new BestieExecutions();
+
     private BestieTaskSessions taskSources() {
         final var clock = Clock.systemUTC();
         final var storage = mapper.fromString(
@@ -2528,11 +2536,11 @@ class BestieWorkerSessionFactoryTest {
                 clock,
                 (run, route) -> new LearningSources.Setup("tasks", "1", knowledgePolicy, true, false),
                 new SecretRedactor(
-                        new SecretRegistry(storage, List.of(), new SecretVault(), List.of()),
-                        new SecretSessionModes()));
+                        new SecretRegistry(storage, List.of(), new SecretVault(), List.of()), new SecretSessionModes()),
+                bestieExecutions);
     }
 
-    private BestieKnowledgeAdapter.BoundAccess canonicalKnowledge(final CodingAgentConfiguration config) {
+    private BestieKnowledgeAdapter.Snapshot canonicalKnowledge(final CodingAgentConfiguration config) {
         if (knowledgeService == null) {
             knowledgeRecords = new KnowledgeRecords(new BestieJournal(root.resolve("knowledge")), mapper);
             knowledgeService = new BestieKnowledgeService(knowledgeRecords);
@@ -2568,8 +2576,7 @@ class BestieWorkerSessionFactoryTest {
         }
         final var adapter = knowledgeAdapters.computeIfAbsent(
                 config,
-                selected -> new BestieKnowledgeAdapter(
-                        selected,
+                selected -> testAdapter(
                         knowledgeService,
                         knowledgeRecords,
                         Clock.systemUTC(),

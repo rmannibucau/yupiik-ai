@@ -9,7 +9,6 @@ package io.yupiik.ia.agent.bestie.coordinator;
 import static io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.*;
 import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog.claimDigest;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.connection.ManagedHttpsEvidence;
 import io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation;
@@ -50,6 +49,7 @@ import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
 import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -80,6 +80,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -99,7 +100,7 @@ public final class BestieCoordinator implements AutoCloseable {
     private static final String LEARNING_DISABLED = "@disabled";
     private static final String LEARNING_RECEIPT = "builtin-learning|";
     private final BestieJournal journal;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final ServiceAdmissionGate serviceGate;
     private final JsonMapper mapper;
     private final CoordinatorRecords records;
@@ -148,7 +149,7 @@ public final class BestieCoordinator implements AutoCloseable {
             final int maxWorkers,
             final int maxRuns,
             final io.yupiik.ia.agent.bestie.git.BestieGitService git,
-            final Emitter emitter) {
+            final EventSender emitter) {
         this(journal, mapper, clock, catalog, authority, workers, sanitizer, maxWorkers, maxRuns, null, git, emitter);
     }
 
@@ -164,7 +165,7 @@ public final class BestieCoordinator implements AutoCloseable {
             final int maxRuns,
             final ReportFactory reportFactory,
             final io.yupiik.ia.agent.bestie.git.BestieGitService git,
-            final Emitter emitter) {
+            final EventSender emitter) {
         this(
                 journal,
                 mapper,
@@ -194,7 +195,7 @@ public final class BestieCoordinator implements AutoCloseable {
             final ReportFactory reportFactory,
             final io.yupiik.ia.agent.bestie.git.BestieGitService git,
             final BestieCustomTools customTools,
-            final Emitter emitter) {
+            final EventSender emitter) {
         this.journal = Objects.requireNonNull(journal);
         this.emitter = Objects.requireNonNull(emitter);
         this.serviceGate = new ServiceAdmissionGate(workers.home(), journal, mapper);
@@ -277,6 +278,14 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     public boolean retireExpiredRun(final String runId, final boolean deletion) {
+        return retireExpiredRun(runId, deletion, null);
+    }
+
+    public boolean retireExpiredRun(final String runId, final boolean deletion, final BooleanSupplier pending) {
+        final var journal = pending == null ? this.journal : this.journal.forMaintenance(pending);
+        final var serviceGate =
+                pending == null ? this.serviceGate : new ServiceAdmissionGate(this.serviceGate.home(), journal, mapper);
+        final var records = pending == null ? this.records : new CoordinatorRecords(journal, mapper);
         Objects.requireNonNull(runId, "runId");
         lock.lock();
         try (final var admission = serviceGate.exclusive()) {
@@ -291,17 +300,19 @@ public final class BestieCoordinator implements AutoCloseable {
                 }
                 try {
                     if (retention.rolloverCandidate(loaded.revision(), runId::equals, deletion) == null
-                            || !settledReportStaging(loaded.state().runs().get(runId), loaded.revision(), false)) {
+                            || !settledReportStaging(
+                                    journal, loaded.state().runs().get(runId), loaded.revision(), false)) {
                         return false;
                     }
                     final var terminals = new LinkedHashMap<>(loaded.terminals());
-                    final var retirement = prepareRetirement(loaded.revision(), loaded.state(), terminals, runId);
+                    final var retirement =
+                            prepareRetirement(records, loaded.revision(), loaded.state(), terminals, runId);
                     final var revision = records.publishRetirement(
                             observed,
                             retirement.archive(),
                             retirement.remaining().receipts(),
                             terminals);
-                    expireRetiredArchive(revision, retirement);
+                    expireRetiredArchive(records, revision, retirement);
                     return true;
                 } catch (final BestieJournal.JournalException conflict) {
                     if (!"stale-revision".equals(conflict.code())) {
@@ -2364,10 +2375,10 @@ public final class BestieCoordinator implements AutoCloseable {
                 customInvocations.remove(attempt);
             }
         }
-        closeReportStaging(reportAttempts.get(attempt));
+        closeReportStaging(journal, reportAttempts.get(attempt));
     }
 
-    private void closeReportStaging(final ReportAttempt reports) {
+    private void closeReportStaging(final BestieJournal journal, final ReportAttempt reports) {
         if (reports == null) {
             return; // Missing random staging ownership is not positive deletion evidence.
         }
@@ -2383,7 +2394,7 @@ public final class BestieCoordinator implements AutoCloseable {
                         "report-staging-cleanup",
                         binding,
                         mapper.toBytes(Map.of("version", 1, "binding", binding, "deleted", true)));
-                require(reportCleanupComplete(run), "revoked", "Report cleanup receipt unavailable");
+                require(reportCleanupComplete(journal, run), "revoked", "Report cleanup receipt unavailable");
                 reportAttempts.remove(run.attempt(), reports);
                 return;
             } catch (final BestieJournal.JournalException conflict) {
@@ -2397,11 +2408,20 @@ public final class BestieCoordinator implements AutoCloseable {
 
     /** Retry only exact, retained report owners after the terminal transition has settled. */
     public boolean cleanupSettledReportStaging(final String runId, final long generation, final String specification) {
+        return cleanupSettledReportStaging(runId, generation, specification, null);
+    }
+
+    public boolean cleanupSettledReportStaging(
+            final String runId, final long generation, final String specification, final BooleanSupplier pending) {
+        final var journal = pending == null ? this.journal : this.journal.forMaintenance(pending);
+        final var serviceGate =
+                pending == null ? this.serviceGate : new ServiceAdmissionGate(this.serviceGate.home(), journal, mapper);
+        final var records = pending == null ? this.records : new CoordinatorRecords(journal, mapper);
         lock.lock();
         try (final var admission = serviceGate.exclusive()) {
             verifyAdmission(admission);
             open();
-            final var loaded = load();
+            final var loaded = records.read();
             final var run = loaded.state().runs().get(runId);
             final var terminal = loaded.terminals().get(runId);
             return run != null
@@ -2411,13 +2431,14 @@ public final class BestieCoordinator implements AutoCloseable {
                     && run.status().terminal()
                     && !run.claimsHeld()
                     && specification.equals(BestieConfigurationFingerprint.digest(mapper, run.spec()))
-                    && settledReportStaging(run, loaded.revision(), true);
+                    && settledReportStaging(journal, run, loaded.revision(), true);
         } finally {
             lock.unlock();
         }
     }
 
-    private boolean settledReportStaging(final Run run, final long revision, final boolean cleanup) {
+    private boolean settledReportStaging(
+            final BestieJournal journal, final Run run, final long revision, final boolean cleanup) {
         if (run.generation() == 0 && run.invocation() == 0 && run.attempt() == null) {
             return true;
         }
@@ -2429,15 +2450,15 @@ public final class BestieCoordinator implements AutoCloseable {
         }
         final var snapshot = journal.snapshot();
         require(snapshot.revision() == revision, "stale-revision", "Report staging authority changed");
-        final var attempts = reportStagingAttempts(run, snapshot);
+        final var attempts = reportStagingAttempts(journal, run, snapshot);
         if (attempts.isEmpty()) {
             return false;
         }
         for (final var attempt : attempts.values()) {
             final var binding = reportCleanupBinding(attempt);
-            final var tracked = reportStagingRecord(snapshot, "report-staging-tracked", binding, false);
-            final var intent = reportStagingRecord(snapshot, "report-staging-intent", binding, false);
-            var deleted = reportStagingRecord(snapshot, "report-staging-cleanup", binding, true);
+            final var tracked = reportStagingRecord(journal, snapshot, "report-staging-tracked", binding, false);
+            final var intent = reportStagingRecord(journal, snapshot, "report-staging-intent", binding, false);
+            var deleted = reportStagingRecord(journal, snapshot, "report-staging-cleanup", binding, true);
             final var owned = reportAttempts.get(attempt.attempt());
             if (intent == null) {
                 // Only tracked attempts can establish that no staging authority was issued.
@@ -2454,8 +2475,8 @@ public final class BestieCoordinator implements AutoCloseable {
                 if (!cleanup || !binding.equals(reportCleanupBinding(owned.run()))) {
                     return false;
                 }
-                closeReportStaging(owned);
-                deleted = reportStagingRecord(journal.snapshot(), "report-staging-cleanup", binding, true);
+                closeReportStaging(journal, owned);
+                deleted = reportStagingRecord(journal, journal.snapshot(), "report-staging-cleanup", binding, true);
             }
             if (deleted == null || deleted.sequence() <= intent.sequence()) {
                 return false;
@@ -2466,7 +2487,8 @@ public final class BestieCoordinator implements AutoCloseable {
 
     // The hot run contains only its last invocation. An earlier unreceipted intent must not be
     // forgotten after a continuation or restart. Do not guess missing historical attempt owners.
-    private Map<Long, Run> reportStagingAttempts(final Run run, final BestieJournal.Snapshot snapshot) {
+    private Map<Long, Run> reportStagingAttempts(
+            final BestieJournal journal, final Run run, final BestieJournal.Snapshot snapshot) {
         if (run.attempt() == null || run.generation() < 1 || run.invocation() != run.generation()) {
             return Map.of();
         }
@@ -2530,12 +2552,20 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     private boolean reportCleanupComplete(final Run run) {
+        return reportCleanupComplete(journal, run);
+    }
+
+    private boolean reportCleanupComplete(final BestieJournal journal, final Run run) {
         final var binding = reportCleanupBinding(run);
-        return reportStagingRecord(journal.snapshot(), "report-staging-cleanup", binding, true) != null;
+        return reportStagingRecord(journal, journal.snapshot(), "report-staging-cleanup", binding, true) != null;
     }
 
     private BestieJournal.Entry reportStagingRecord(
-            final BestieJournal.Snapshot snapshot, final String kind, final String binding, final boolean deleted) {
+            final BestieJournal journal,
+            final BestieJournal.Snapshot snapshot,
+            final String kind,
+            final String binding,
+            final boolean deleted) {
         final var transaction = hash(kind + ":" + binding);
         final var entries = snapshot.entries().stream()
                 .filter(e -> e.transactionId().equals(transaction)
@@ -3843,10 +3873,10 @@ public final class BestieCoordinator implements AutoCloseable {
                                                     <= maxRuns * 8);
                     require(id != null, "capacity-exhausted", "Protected run/receipt capacity exhausted");
                     require(
-                            settledReportStaging(proposed.runs().get(id), revision, false),
+                            settledReportStaging(journal, proposed.runs().get(id), revision, false),
                             "capacity-exhausted",
                             "Report staging cleanup is unverified");
-                    final var retirement = prepareRetirement(revision, proposed, terminals, id);
+                    final var retirement = prepareRetirement(records, revision, proposed, terminals, id);
                     revision = retirement.archive().sequence();
                     next = retirement.remaining();
                 }
@@ -3898,6 +3928,7 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     private Retirement prepareRetirement(
+            final CoordinatorRecords records,
             final long revision,
             final State proposed,
             final Map<String, TerminalTransition> terminals,
@@ -3922,7 +3953,8 @@ public final class BestieCoordinator implements AutoCloseable {
                 new State(runs, proposed.schedules(), receipts), archive, terminal, Set.copyOf(retained.keySet()));
     }
 
-    private void expireRetiredArchive(final long revision, final Retirement retirement) {
+    private void expireRetiredArchive(
+            final CoordinatorRecords records, final long revision, final Retirement retirement) {
         if (clock.instant()
                 .isBefore(Instant.parse(retirement.terminal().terminalAt()).plus(RetentionRules.TERMINAL_REPLAY_AGE))) {
             return;

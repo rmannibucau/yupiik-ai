@@ -57,6 +57,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.InBandToolCallExtractor;
@@ -1097,12 +1098,12 @@ class TuiCommandRenderTest {
 
     private static ShellRegistry testRegistry(final SubagentRegistry subagents) {
         return new ShellRegistry(
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         // no-op: events are dispatched through ShellRegistry.onEvent in tests
                     }
-                },
+                }),
                 subagents);
     }
 

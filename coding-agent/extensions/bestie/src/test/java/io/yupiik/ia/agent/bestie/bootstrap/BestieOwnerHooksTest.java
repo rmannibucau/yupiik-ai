@@ -13,7 +13,6 @@ import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.main.Args;
 import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
@@ -32,6 +31,7 @@ import io.yupiik.ia.agent.bestie.ui.BestieActivityOwners;
 import io.yupiik.ia.agent.bestie.worker.FixtureJsonMappers;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.io.DataInputStream;
@@ -168,7 +168,7 @@ public class BestieOwnerHooksTest {
                                         if (bean.type() == WorkerLauncher.class) {
                                             return new ProvidedInstanceBean<>(
                                                     DefaultScoped.class, WorkerLauncher.class, () -> {
-                                                        try (final var emitter = runtime.lookup(Emitter.class)) {
+                                                        try (final var emitter = runtime.lookup(EventSender.class)) {
                                                             return WorkerLauncher.create(
                                                                     home.resolve("control"),
                                                                     support.mapper(),
@@ -209,7 +209,7 @@ public class BestieOwnerHooksTest {
                             .start();
                     final var owner = container.lookup(BestieActivityOwners.class);
                     final var coordinator = container.lookup(BestieCoordinator.class);
-                    final var emitter = container.lookup(Emitter.class)) {
+                    final var emitter = container.lookup(EventSender.class)) {
                 // beanMapper sees definitions, not construction; actual model lookup is forbidden below by fixture
                 // scope.
                 assertTrue(((List<?>) owner.instance().snapshot().get("records")).isEmpty());

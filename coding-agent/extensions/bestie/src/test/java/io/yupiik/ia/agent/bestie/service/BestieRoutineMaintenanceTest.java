@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
+import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog.claimDigest;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -501,6 +502,36 @@ class BestieRoutineMaintenanceTest {
             maintenance.run();
             assertFalse(Files.exists(projection));
             assertThrows(BestieJournal.JournalException.class, () -> reports.content(report.reportId()));
+        }
+    }
+
+    @Test
+    void busyStorageWorkIsRetriedAtTheMaintenanceDeadline(@TempDir final Path directory) throws IOException {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            journal.snapshot();
+            final var content = "untracked preparation";
+            final var orphan = directory.resolve("journal/blobs").resolve(claimDigest(content));
+            Files.createFile(
+                    orphan, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            Files.writeString(orphan, content);
+            final var pending = new AtomicBoolean(true);
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal.forMaintenance(pending::get),
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+
+            maintenance.run();
+            pending.set(false);
+            assertTrue(Files.exists(orphan));
+            assertEquals(Instant.ofEpochMilli(61_000), maintenance.nextDeadline());
+            support.clock().set(61_000);
+            maintenance.run();
+            assertFalse(Files.exists(orphan));
         }
     }
 

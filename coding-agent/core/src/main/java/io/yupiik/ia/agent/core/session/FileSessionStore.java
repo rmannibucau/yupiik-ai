@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.core.session;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.lifecycle.Start;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
@@ -27,6 +26,7 @@ import io.yupiik.fusion.json.spi.Parser;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.Message;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -74,7 +74,7 @@ import java.util.zip.GZIPOutputStream;
 
 @ApplicationScoped
 public class FileSessionStore implements SessionStore {
-    private Emitter observationEmitter;
+    private EventSender observationEmitter;
     private final CodingAgentConfiguration configuration;
     private final JsonMapper mapper;
     private final Clock clock;
@@ -94,7 +94,7 @@ public class FileSessionStore implements SessionStore {
         this.clock = null;
     }
 
-    public void onStart(@OnEvent final Start start, final Emitter emitter) {
+    public void onStart(@OnEvent final Start start, final EventSender emitter) {
         observationEmitter = emitter;
         if (configuration.sessions() != null && !configuration.sessions().startupCleanup()) {
             return;

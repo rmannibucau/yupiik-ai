@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.cli.MarkdownColorizer;
 import io.yupiik.ia.agent.core.cli.Symbols;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.todo.TodoItem;
@@ -67,10 +68,10 @@ class AnsiShellFrontendTest {
         frontend.subagentOutput(SubagentOutputMode.INLINE);
         final var subagents = new SubagentRegistry(null, null);
         final var registry = new ShellRegistry(
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {}
-                },
+                }),
                 subagents);
         final var env = new ShellEnv(frontend, null, new ShellSession().sessionId("s"), null);
         registry.register(env);
@@ -182,10 +183,10 @@ class AnsiShellFrontendTest {
     @Test
     void registryRetiresQueuedDisplayWorkAndRebindsReusedCliFrontend() {
         final var frontend = frontend(false, false);
-        final var registry = new ShellRegistry(new Emitter() {
+        final var registry = new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         // More owner lifetimes than the cache's session bound must still render without saturation.
         for (int i = 0; i < 130; i++) {
             final var id = "session-" + i;

@@ -18,6 +18,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionTitleGenerator;
@@ -121,14 +122,14 @@ class TaskDispatchBudgetTest {
                 null,
                 List.of(),
                 null,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof ProviderRequestObservation observation) {
                             observations.add(observation);
                         }
                     }
-                });
+                }));
         task = ordinary.forTask(budget);
     }
 
@@ -302,7 +303,7 @@ class TaskDispatchBudgetTest {
             assertThrows(
                     IOException.class,
                     () -> ProviderObservations.call(
-                            records::add,
+                            new EventSender(records::add),
                             request,
                             "test",
                             ProviderRequestObservation.Kind.MAIN,

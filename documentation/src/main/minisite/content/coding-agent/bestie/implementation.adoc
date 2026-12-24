@@ -271,11 +271,14 @@ For filesystem recovery and downgrade precautions, see xref:service-lifecycle.ad
 
 === Routine retention
 
-The explicitly owned controller runs model-free run-content, report and controlled-backup retention before dispatching new work, at most once per successful minute in that controller process.
+The controller dispatches due work before starting optional run-content, report and controlled-backup retention.
+In serve mode, one background pass can run at a time, so new tasks can start while Bestie checks for expired data.
+Storage cleanup rechecks deletion candidates under the journal lock and yields between items rather than interrupting a deletion.
 Newly separated run summaries/checkpoints can be physically reclaimed under committed terminal-age metadata and revision-bound holds; historical mixed snapshots remain protected, as described in xref:run-retention.adoc[run-content retention].
 Restart may repeat this idempotent sweep.
 Routine maintenance holds are logged and deferred, not treated as successful cleanup or as proof that dispatch is fenced; independent readiness and dispatch checks still apply.
-Failures that propagate out of maintenance prevent the affected iteration from dispatching new work.
+Optional maintenance defers on admission or journal contention instead of queuing behind execution.
+Foreground acquisition waits up to five seconds for each of these locks; the limit does not interrupt work already protected by a lock.
 Report bytes expire independently of pins or unresolved effects; independent safety/accounting receipts remain untouched.
 Report access and publication re-read the trusted retention ceiling, so lowering the current ceiling can shorten existing reports and an observed expiry cannot be reversed by clock rollback or raising the ceiling.
 Diagnostic publication and inspection also use the current trusted diagnostics retention ceiling, capped by the original admitted expiry.
@@ -424,10 +427,12 @@ The shared `ChatClient.forTask` prerequisite accepts explicit non-streaming comp
 Local HTTP regression tests cover reservation ordering, request limits, immutable transmitted payloads, function-call/result pairing, cancellation, error responses and conservative usage settlement.
 Streaming, structured-output and other provider routes remain deliberately rejected rather than treated as qualified worker execution.
 `WorkerDispatchBudget` retains the actual output ceiling per reservation, rejects ambiguous usage, and serializes settlement so duplicate receipts cannot settle twice.
-The worker-only factory accepts an explicit `BestieKnowledgeAdapter.BoundAccess` before constructing the prompt or runtime.
+The worker-only factory accepts an explicit `BestieKnowledgeAdapter.Snapshot` before constructing the prompt or runtime.
 The admitted run must name that immutable pin under `bestie.worker-knowledge.v1`, and its workspace and provider-configuration/model destination must match.
 Use `BestieWorkerSessionFactory.knowledgeDestination(providerId, providerDigest, model)` when resolving the trusted disclosure destination; a mutable provider alias alone is insufficient.
-The factory derives a fresh worker identity without protected-remember authority and supplies the same `CanonicalKnowledgeAccess.Selection` to the prompt and tool runtime.
+The factory registers the worker's Bestie session with a retained snapshot that cannot carry protected-remember authority.
+Bestie answers synchronous memory and skill events using the session ID and checks the retained snapshot before use.
+Outside Bestie-owned sessions, unanswered events retain ordinary YCA defaults.
 Pinned memory and skill bodies are included as canonical context, never loaded from ordinary project/user discovery.
 Revoked or purged snapshots stop further prompt construction and runtime-authorized provider/tool dispatch; settlement of already incurred usage remains permitted.
 Shared core also revalidates canonical authority before reusing cached memory/skill prompt content, launching tools, and starting subsequent model rounds.

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -45,7 +46,7 @@ class TurnObservationTest {
         first.setStackTrace(new StackTraceElement[] {frame, frame});
         second.setStackTrace(new StackTraceElement[] {frame, frame});
         final var events = new ArrayList<Object>();
-        final var result = TurnObservation.runResult(events::add, "s", null, false, state -> {
+        final var result = TurnObservation.runResult(new EventSender(events::add), "s", null, false, state -> {
             state.failInternal(failure);
             return null;
         });
@@ -126,10 +127,11 @@ class TurnObservationTest {
     @Test
     void pairsResumedTurnsAndUsesExistingTerminalFactsWithoutContent() {
         final var events = new ArrayList<Object>();
-        assertEquals("private answer", TurnObservation.run(events::add, "session", null, true, state -> {
-            state.observe(new AgentEvent.TurnDone("private answer", "session", ROOT));
-            return "private answer";
-        }));
+        assertEquals(
+                "private answer", TurnObservation.run(new EventSender(events::add), "session", null, true, state -> {
+                    state.observe(new AgentEvent.TurnDone("private answer", "session", ROOT));
+                    return "private answer";
+                }));
         final var started = (TurnObservation) events.getFirst();
         final var ended = (TurnObservation) events.getLast();
         assertEquals(2, events.size());
@@ -145,10 +147,10 @@ class TurnObservationTest {
     @Test
     void nestedChildrenCannotCompleteTheirParent() {
         final var events = new ArrayList<Object>();
-        TurnObservation.run(events::add, "s", null, false, state -> {
+        TurnObservation.run(new EventSender(events::add), "s", null, false, state -> {
             final var parent = state.identity();
             state.observe(new AgentEvent.TurnDone("child", "s", "child", null, ROOT));
-            TurnObservation.run(events::add, "s", "child", false, child -> {
+            TurnObservation.run(new EventSender(events::add), "s", "child", false, child -> {
                 assertNotEquals(parent.turnId(), child.identity().turnId());
                 child.observe(new AgentEvent.TurnCancelled("s", "child", null, ROOT));
                 return null;
@@ -168,14 +170,14 @@ class TurnObservationTest {
                 failure,
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> TurnObservation.run(events::add, "s", null, false, state -> {
+                        () -> TurnObservation.run(new EventSender(events::add), "s", null, false, state -> {
                             throw failure;
                         })));
         assertEquals(2, events.size());
         assertEquals(TurnObservation.Outcome.FAILED, ((TurnObservation) events.getLast()).outcome());
         assertFalse(events.toString().contains("private error"));
         events.clear();
-        TurnObservation.run(events::add, "s", null, false, state -> null);
+        TurnObservation.run(new EventSender(events::add), "s", null, false, state -> null);
         assertEquals(TurnObservation.Outcome.STOPPED, ((TurnObservation) events.getLast()).outcome());
     }
 
@@ -184,12 +186,12 @@ class TurnObservationTest {
         assertEquals(
                 "ok",
                 TurnObservation.run(
-                        new Emitter() {
+                        new EventSender(new Emitter() {
                             @Override
                             public <T> void emit(final T event) {
                                 throw new IllegalStateException();
                             }
-                        },
+                        }),
                         "s",
                         null,
                         false,

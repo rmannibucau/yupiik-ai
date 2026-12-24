@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog.claimDigest;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -32,7 +33,6 @@ import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
@@ -437,8 +437,7 @@ class BestieTaskPurgeManagementTest {
                     Set.of(item),
                     24000,
                     support.clock().instant());
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF);
             final var bound = adapter.bind(pin, home, "admitted", "invocation", policy, null);
             final var task = support.mapper()
                     .fromString(
@@ -467,7 +466,8 @@ class BestieTaskPurgeManagementTest {
                     (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             session = sessions.open(spec, bound, new ChatSettings("p", "m", null, null), () -> true);
             Files.setPosixFilePermissions(store.dir(), PosixFilePermissions.fromString("rwx------"));
             session.evidenceAppender(session.id())
@@ -502,25 +502,19 @@ class BestieTaskPurgeManagementTest {
                             support.mapper(),
                             new BestieRuntimeConfiguration(
                                     configuration.storageHome(), configuration.memory(), configuration.skills())),
-                    childProfile);
+                    childProfile,
+                    new BestieExecutions());
             final var settings = new ChatSettings("p", "m", null, null);
-            final var child = session.child("runtime-child", "child-turn", "untrusted-policy");
-            try (final var history = children.open(new SubagentSessionHook.Origin(
-                    session.id(),
-                    "runtime-child",
-                    "child-turn",
-                    home,
-                    settings,
-                    CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
+            final var child = session.child("runtime-child", "child-turn");
+            try (final var history = children.open(
+                    new SubagentSessionHook.Origin(session.id(), "runtime-child", "child-turn", home, settings, null),
+                    child)) {
                 history.append(SessionEntry.of(2, "assistant", "Derived child advice", null, null, null));
-                final var grandchild = child.child("runtime-grandchild", "grandchild-turn", "untrusted-policy");
-                try (final var nested = children.open(new SubagentSessionHook.Origin(
-                        "runtime-child",
-                        "runtime-grandchild",
-                        "grandchild-turn",
-                        home,
-                        settings,
-                        CanonicalKnowledgeAccess.Selection.canonicalRequired(grandchild)))) {
+                final var grandchild = child.child("runtime-grandchild", "grandchild-turn");
+                try (final var nested = children.open(
+                        new SubagentSessionHook.Origin(
+                                "runtime-child", "runtime-grandchild", "grandchild-turn", home, settings, null),
+                        grandchild)) {
                     nested.append(SessionEntry.of(3, "assistant", "Derived grandchild advice", null, null, null));
                 }
             }

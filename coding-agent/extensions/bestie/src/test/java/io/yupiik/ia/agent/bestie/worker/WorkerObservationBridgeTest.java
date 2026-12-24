@@ -12,6 +12,7 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.SessionEndedEvent;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.events.YcaEvent;
@@ -338,14 +339,14 @@ class WorkerObservationBridgeTest {
     @Test
     void ownerDispatchWaitsWithoutATimerResumesOnObservationAndStopsWhileIdle() throws Exception {
         final var deliveries = new LinkedBlockingQueue<Thread>();
-        final var emitter = new Emitter() {
+        final var emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof WorkerObservations.Received) {
                     deliveries.add(Thread.currentThread());
                 }
             }
-        };
+        });
         final Thread dispatch;
         try (final var _ = new WorkerObservationServer(directory.resolve("obs.sock"), emitter, auth -> CORRELATION);
                 final var channel = connect();
@@ -371,7 +372,7 @@ class WorkerObservationBridgeTest {
     void ownerCloseHasFiniteDrainEvenWithAnUnresponsiveObserverAndPartialFrame() throws Exception {
         final var entered = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
-        final var blocked = new Emitter() {
+        final var blocked = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 entered.countDown();
@@ -381,7 +382,7 @@ class WorkerObservationBridgeTest {
                     Thread.currentThread().interrupt();
                 }
             }
-        };
+        });
         final var server = new WorkerObservationServer(directory.resolve("obs.sock"), blocked, auth -> CORRELATION);
         try (final var channel = connect();
                 final var output = new DataOutputStream(Channels.newOutputStream(channel))) {

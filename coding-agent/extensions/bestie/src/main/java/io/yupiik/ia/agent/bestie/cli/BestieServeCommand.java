@@ -18,7 +18,7 @@ import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -35,9 +35,10 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
     private final BestieServeWake wake;
     private final Clock clock;
     private final ReentrantLock lifecycle = new ReentrantLock();
-    private final CountDownLatch stopped = new CountDownLatch(1);
+    private final ArrayBlockingQueue<Boolean> wakeSignals = new ArrayBlockingQueue<>(1);
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private boolean viewerClosed;
 
     public BestieServeCommand(
             final Conf options,
@@ -75,51 +76,64 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
         }
         final var hook = new Thread(this::close, "bestie-controller-shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
+        boolean interrupted = false;
         try {
             lifecycle.lock();
             try {
                 if (closed.get()) {
                     throw new IllegalStateException("Bestie serve is closed");
                 }
-                controller.startServing();
+                controller.startServing(() -> wakeSignals.offer(Boolean.TRUE));
                 viewer.startDaemon();
             } finally {
                 lifecycle.unlock();
             }
+            boolean localWake = false;
             while (!closed.get()) {
                 final var now = clock.instant();
-                wake.poll(now, System.nanoTime(), (changed, fallback) -> controller.daemonTick(now, changed, fallback));
-                if (stopped.await(options.intervalMillis(), TimeUnit.MILLISECONDS)) {
-                    break;
-                }
+                wake.poll(
+                        now,
+                        System.nanoTime(),
+                        localWake,
+                        (changed, fallback) -> controller.daemonTick(now, changed, fallback));
+                localWake = wakeSignals.poll(options.intervalMillis(), TimeUnit.MILLISECONDS) != null;
             }
-        } catch (final InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
+        } catch (final InterruptedException stop) {
+            interrupted = true;
         } finally {
-            close();
             try {
-                Runtime.getRuntime().removeShutdownHook(hook);
-            } catch (final IllegalStateException ignored) {
-                // JVM shutdown already owns the hook.
+                close();
+            } finally {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(hook);
+                } catch (final IllegalStateException ignored) {
+                    // JVM shutdown already owns the hook.
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }
 
     @Override
     public void close() {
-        if (closed.compareAndSet(false, true)) {
-            controller.beginClose();
-            stopped.countDown();
-            lifecycle.lock();
+        closed.set(true);
+        controller.beginClose();
+        wakeSignals.offer(Boolean.TRUE);
+        lifecycle.lock();
+        try {
             try {
-                try {
+                if (!viewerClosed) {
+                    viewerClosed = true;
                     viewer.close();
-                } finally {
-                    controller.close();
                 }
             } finally {
-                lifecycle.unlock();
+                // Retry a bounded controller join if a prior close retained ownership.
+                controller.close();
             }
+        } finally {
+            lifecycle.unlock();
         }
     }
 

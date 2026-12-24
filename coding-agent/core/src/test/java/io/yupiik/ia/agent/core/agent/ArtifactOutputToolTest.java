@@ -16,10 +16,10 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ToolCall;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
@@ -61,10 +61,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 @ExtendWith(TestJsonMapper.class)
 class ArtifactOutputToolTest {
-    private static final Emitter NOOP = new Emitter() {
+    private static final EventSender NOOP = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {}
-    };
+    });
     private static final Map<String, Object> PAYLOAD = Map.of(
             "html", "<!doctype html><p>Report</p>", "title", "Report", "summary", "Done", "retryKey", "stable-1");
 
@@ -72,7 +72,6 @@ class ArtifactOutputToolTest {
     void absentAuthorityAndLegacyContextsNeverFallBack(@TempDir final Path root) {
         final var context = ToolContext.empty(root, new DisabledSandbox(root));
         assertNull(context.artifactOutput());
-        final var pin = CanonicalKnowledgeAccess.Selection.legacy();
         final var child = new ToolContext(
                 "child",
                 "child",
@@ -93,9 +92,9 @@ class ArtifactOutputToolTest {
                 null,
                 null,
                 null,
-                pin,
+                null,
                 null);
-        assertSame(pin, child.knowledgeSelection());
+        assertNull(child.sessionEvidence());
         assertNull(child.artifactOutput(), "Existing child constructors cannot implicitly inherit output authority");
         assertFalse(new ArtifactOutputTool().execute(PAYLOAD, child).success());
         assertFalse(new ArtifactOutputTool().execute(PAYLOAD, context).success());
@@ -137,7 +136,6 @@ class ArtifactOutputToolTest {
             final var tool = new ArtifactOutputTool();
             final var providers = new ProviderManager(configuration, mapper);
             final var memory = new MemoryStore(configuration);
-            final var pin = CanonicalKnowledgeAccess.Selection.legacy();
             final Supplier<SystemPromptBuilder> prompt = () -> new SystemPromptBuilder(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     configuration,
@@ -149,8 +147,7 @@ class ArtifactOutputToolTest {
                     new TodoPromptResolver(),
                     null,
                     null,
-                    root,
-                    pin);
+                    root);
             final var profiles = new AgentProvider(configuration);
             final var first = new ArrayList<ArtifactOutput.Request>();
             final var second = new ArrayList<ArtifactOutput.Request>();
@@ -196,13 +193,7 @@ class ArtifactOutputToolTest {
                 assertFalse(ToolExecutionService.admittedTaskTool(spoof(), task));
                 final var toolEvidence = new TaskToolEvidence();
                 final var wiring = new SessionRuntimeFactory.TaskRuntimeWiring(
-                        new ChatClient() {},
-                        prompt.get(),
-                        profiles,
-                        attempts::incrementAndGet,
-                        pin,
-                        producer,
-                        toolEvidence);
+                        new ChatClient() {}, prompt.get(), profiles, attempts::incrementAndGet, producer, toolEvidence);
                 final var one =
                         factory.createTask("one", "one", List.of(tool, spoof()), configuration.sandbox(), task, wiring);
                 final var two = factory.createTask(
@@ -212,12 +203,7 @@ class ArtifactOutputToolTest {
                         configuration.sandbox(),
                         task,
                         new SessionRuntimeFactory.TaskRuntimeWiring(
-                                new ChatClient() {},
-                                prompt.get(),
-                                profiles,
-                                attempts::incrementAndGet,
-                                pin,
-                                second::add));
+                                new ChatClient() {}, prompt.get(), profiles, attempts::incrementAndGet, second::add));
                 final var denied = factory.createTask(
                         "denied",
                         "denied",
@@ -225,7 +211,7 @@ class ArtifactOutputToolTest {
                         configuration.sandbox(),
                         task,
                         new SessionRuntimeFactory.TaskRuntimeWiring(
-                                new ChatClient() {}, prompt.get(), profiles, attempts::incrementAndGet, pin));
+                                new ChatClient() {}, prompt.get(), profiles, attempts::incrementAndGet));
                 try {
                     assertFalse(one.loop()
                             .runTool(call(mapper, PAYLOAD), Cancellations.NEVER, ChatSettings.EMPTY)
@@ -298,7 +284,6 @@ class ArtifactOutputToolTest {
                                 prompt.get(),
                                 profiles,
                                 attempts::incrementAndGet,
-                                pin,
                                 producer,
                                 toolEvidence));
                 try {

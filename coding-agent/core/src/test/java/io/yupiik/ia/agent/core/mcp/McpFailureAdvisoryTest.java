@@ -31,6 +31,7 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.McpConfiguration;
 import io.yupiik.ia.agent.core.configuration.McpServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -316,14 +317,14 @@ class McpFailureAdvisoryTest {
         final var diagnostics = new ArrayList<AgentEvent.ToolDiagnostic>();
         final var executor = new ToolExecutionService(
                 configuration,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof AgentEvent.ToolDiagnostic diagnostic) {
                             diagnostics.add(diagnostic);
                         }
                     }
-                },
+                }),
                 List.of());
         final var result = executor.execute(tools.getFirst(), Map.of(), context);
         assertEquals("success".equals(response), result.success());

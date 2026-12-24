@@ -11,6 +11,7 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -63,7 +64,6 @@ class SubagentSessionHookTest {
         final var origins = new CopyOnWriteArrayList<SubagentSessionHook.Origin>();
         final SubagentSessionHook hook = origin -> {
             origins.add(origin);
-            assertFalse(origin.knowledge().canonicalRequired());
             assertEquals(root, origin.workdir());
             return new SubagentSessionHook.History() {
                 @Override
@@ -93,10 +93,10 @@ class SubagentSessionHookTest {
         };
         final var providers = new ProviderManager(configuration, mapper);
         final var registry = new SubagentRegistry(configuration, providers);
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var runner = new SubagentRunner(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),

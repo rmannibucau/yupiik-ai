@@ -38,6 +38,7 @@ import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.OpenTelemetryConfiguration;
 import io.yupiik.ia.agent.core.context.CompactionResult;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.SessionEndedEvent;
 import io.yupiik.ia.agent.core.events.hooks.AgentEventHookRouter;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
@@ -189,10 +190,11 @@ class OpenTelemetryObserversTest {
                 try {
                     observer.onStart(new Start());
                     assertEquals(before.size() + 1, Logger.getLogger("").getHandlers().length);
-                    container.emit(new SessionCreated("session-a"));
+                    final var sender = new EventSender(container);
+                    sender.emit(new SessionCreated("session-a"));
                     observer.onStart(new Start());
                     assertEquals(before.size() + 1, Logger.getLogger("").getHandlers().length);
-                    container.emit(new TurnObservation(
+                    sender.emit(new TurnObservation(
                             "session-a",
                             null,
                             "turn-a",
@@ -201,7 +203,7 @@ class OpenTelemetryObserversTest {
                             null,
                             0,
                             clock.instant()));
-                    container.emit(new ProviderRequestObservation(
+                    sender.emit(new ProviderRequestObservation(
                             "request-a",
                             "turn-a",
                             "session-a",
@@ -219,7 +221,7 @@ class OpenTelemetryObserversTest {
                             clock.instant(),
                             -1,
                             -1));
-                    container.emit(new ProviderRequestObservation(
+                    sender.emit(new ProviderRequestObservation(
                             "request-a",
                             "turn-a",
                             "session-a",
@@ -237,15 +239,15 @@ class OpenTelemetryObserversTest {
                             clock.instant().plusNanos(2_000_000),
                             1_000_000,
                             500_000));
-                    container.emit(new AgentEvent.LlmRequestCompleted(
+                    sender.emit(new AgentEvent.LlmRequestCompleted(
                             new Usage(7, 3, 10), "model", 1, "session-a", Path.of("/private/workdir")));
-                    container.emit(new AgentEvent.UsageUpdated(
+                    sender.emit(new AgentEvent.UsageUpdated(
                             new Usage(700, 300, 1_000), 1_000, 50, "session-a", Path.of("/private/workdir")));
-                    container.emit(new AgentEvent.ToolDiagnostic(
+                    sender.emit(new AgentEvent.ToolDiagnostic(
                             "read", "PRIVATE-DIAGNOSTIC", 1, "session-a", null, null, Path.of("/private/workdir")));
-                    container.emit(new AgentEvent.ToolTimingEvent(
+                    sender.emit(new AgentEvent.ToolTimingEvent(
                             "read", 12, 12, false, "session-a", Path.of("/private/workdir")));
-                    container.emit(new AgentEvent.CompactionPass(
+                    sender.emit(new AgentEvent.CompactionPass(
                             "compact-a",
                             AgentEvent.CompactionPass.Status.STARTED,
                             CompactionResult.Mode.SUMMARY,
@@ -254,7 +256,7 @@ class OpenTelemetryObserversTest {
                             null,
                             null,
                             Path.of("/private/workdir")));
-                    container.emit(new AgentEvent.CompactionPass(
+                    sender.emit(new AgentEvent.CompactionPass(
                             "compact-a",
                             AgentEvent.CompactionPass.Status.FAILED,
                             CompactionResult.Mode.SUMMARY,
@@ -267,7 +269,7 @@ class OpenTelemetryObserversTest {
                             .log(SessionAwareLogRecord.of(
                                     Logger.getLogger("otel.test"), "session-a", Level.INFO, "active-turn-log"));
                     Logger.getLogger("").log(new LogRecord(Level.INFO, "global-log"));
-                    container.emit(new TurnObservation(
+                    sender.emit(new TurnObservation(
                             "session-a",
                             "child-a",
                             "child-turn",
@@ -279,7 +281,7 @@ class OpenTelemetryObserversTest {
                     Logger.getLogger("")
                             .log(SessionAwareLogRecord.of(
                                     Logger.getLogger("otel.test"), "session-a", Level.INFO, "ambiguous-log"));
-                    container.emit(new ProviderRequestObservation(
+                    sender.emit(new ProviderRequestObservation(
                             "aux-request",
                             "child-turn",
                             "session-a",
@@ -297,7 +299,7 @@ class OpenTelemetryObserversTest {
                             clock.instant(),
                             -1,
                             -1));
-                    container.emit(new ProviderRequestObservation(
+                    sender.emit(new ProviderRequestObservation(
                             "aux-request",
                             "child-turn",
                             "session-a",
@@ -315,7 +317,7 @@ class OpenTelemetryObserversTest {
                             clock.instant().plusNanos(1_000_000),
                             0,
                             -1));
-                    container.emit(new TurnObservation(
+                    sender.emit(new TurnObservation(
                             "session-a",
                             "child-a",
                             "child-turn",
@@ -324,7 +326,7 @@ class OpenTelemetryObserversTest {
                             TurnObservation.Outcome.FAILED,
                             2_000_000,
                             clock.instant().plusNanos(2_000_000)));
-                    container.emit(new TurnObservation(
+                    sender.emit(new TurnObservation(
                             "session-a",
                             null,
                             "overlapping-turn",
@@ -333,7 +335,7 @@ class OpenTelemetryObserversTest {
                             null,
                             0,
                             clock.instant()));
-                    container.emit(new TurnObservation(
+                    sender.emit(new TurnObservation(
                             "session-a",
                             null,
                             "turn-a",
@@ -342,7 +344,7 @@ class OpenTelemetryObserversTest {
                             TurnObservation.Outcome.SUCCESS,
                             20_000_000,
                             clock.instant().plusNanos(20_000_000)));
-                    container.emit(new TurnObservation(
+                    sender.emit(new TurnObservation(
                             "session-a",
                             null,
                             "overlapping-turn",
@@ -365,7 +367,7 @@ class OpenTelemetryObserversTest {
                     observer.observe(
                             "bestie.budget",
                             Map.of("bestie.run.id", "a".repeat(64), "bestie.budget.stage", "RESERVED"));
-                    container.emit(new AgentEvent.LlmRequestCompleted(
+                    sender.emit(new AgentEvent.LlmRequestCompleted(
                             null, "model", 1, "session-a", Path.of("/private/workdir")));
                     Logger.getLogger("")
                             .log(SessionAwareLogRecord.of(

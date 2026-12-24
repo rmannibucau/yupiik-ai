@@ -23,9 +23,9 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.function.BiPredicate;
@@ -67,7 +67,7 @@ public class TestWebJsonMapper implements ParameterResolver {
                             return (runtimeContainer, bean) -> isA(bean.type(), JsonCodec.class)
                                     || isA(bean.type(), JsonMapper.class)
                                     || isA(bean.type(), Configuration.class)
-                                    || isA(bean.type(), Emitter.class)
+                                    || isA(bean.type(), EventSender.class)
                                     || isA(bean.type(), RuntimeContainer.class);
                         }
 

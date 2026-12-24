@@ -492,7 +492,10 @@ class RunBudgetLedgerTest {
 
     @Test
     void concurrentRunsCannotOverspendDailyAllowance() throws Exception {
-        final var ledger = dailyLedger(now, "UTC", 5, 50, 25);
+        final var journal = new BestieJournal(directory.resolve("state"));
+        final var clock = Clock.fixed(now, ZoneOffset.UTC);
+        final var ledger = new RunBudgetLedger(journal, clock);
+        ledger.pinDailyLimits("daily-policy", new RunBudgetLedger.DailyLimits("UTC", 5, 50, 25));
         for (int i = 0; i < 12; i++) {
             openDailyRun(ledger, "r" + i);
         }
@@ -501,8 +504,7 @@ class RunBudgetLedgerTest {
             for (int i = 0; i < 12; i++) {
                 final var runId = "r" + i;
                 operations.add(() -> {
-                    final var concurrent = new RunBudgetLedger(
-                            new BestieJournal(directory.resolve("state")), Clock.fixed(now, ZoneOffset.UTC));
+                    final var concurrent = new RunBudgetLedger(journal.newView(), clock);
                     try {
                         concurrent.reserveRequest("reserve-" + runId, runId, "op", 10, 5);
                         return true;
@@ -684,14 +686,14 @@ class RunBudgetLedgerTest {
 
     @Test
     void concurrentDuplicateDispatchReservesOnlyOneSlot() throws Exception {
-        final var state = directory.resolve("state");
-        final var ledger = new RunBudgetLedger(new BestieJournal(state), Clock.fixed(now, ZoneOffset.UTC));
+        final var journal = new BestieJournal(directory.resolve("state"));
+        final var clock = Clock.fixed(now, ZoneOffset.UTC);
+        final var ledger = new RunBudgetLedger(journal, clock);
         ledger.open("admit", "r", new RunBudgetLedger.Limits(now.plusSeconds(60).toString(), 1, 1, 10, 10, 1));
         try (final var executor = Executors.newFixedThreadPool(4)) {
             final var operations = new ArrayList<Callable<RunBudgetLedger.State>>();
             for (int i = 0; i < 16; i++) {
-                operations.add(() -> new RunBudgetLedger(new BestieJournal(state), Clock.fixed(now, ZoneOffset.UTC))
-                        .beginInvocation("same", "r"));
+                operations.add(() -> new RunBudgetLedger(journal.newView(), clock).beginInvocation("same", "r"));
             }
             for (final var receipt : executor.invokeAll(operations)) {
                 assertEquals(1, receipt.get().invocations());

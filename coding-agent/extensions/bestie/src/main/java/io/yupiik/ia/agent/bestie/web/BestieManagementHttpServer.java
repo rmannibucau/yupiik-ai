@@ -12,13 +12,12 @@ import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.httpserver.jre.JreHttpServer;
 import io.yupiik.fusion.httpserver.jre.JreHttpServerConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieManagementEndpoints;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
 import io.yupiik.ia.agent.web.WebEndpointDispatcher;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -91,7 +90,7 @@ public final class BestieManagementHttpServer implements AutoCloseable {
             final List<Endpoint> foregroundEndpoints,
             final JsonMapper mapper,
             final Supplier<BestieConfigurationService> configuration,
-            final Supplier<Path> ownerHome) {
+            final Supplier<ServiceAdmissionGate> ownerGate) {
         if (host == null || !Set.of("127.0.0.1", "::1", "[::1]").contains(host)) {
             throw new IllegalArgumentException("Bestie management requires an explicit loopback literal binding");
         }
@@ -109,7 +108,7 @@ public final class BestieManagementHttpServer implements AutoCloseable {
                         configuration,
                         capabilities::permits,
                         capabilities::revoke,
-                        ownerHome)
+                        ownerGate)
                 .endpoints());
         endpoints.addAll(Objects.requireNonNull(resources).managementEndpoints());
         final var security = new BestieWebSecurity(capabilities, endpoints, mapper);
@@ -169,8 +168,8 @@ public final class BestieManagementHttpServer implements AutoCloseable {
                         }
                     },
                     () -> {
-                        try (final var profile = container.lookup(BestieProductProfile.class)) {
-                            return profile.instance().home();
+                        try (final var gate = container.lookup(ServiceAdmissionGate.class)) {
+                            return gate.instance();
                         }
                     });
             listener.foregroundLookup = lookup;

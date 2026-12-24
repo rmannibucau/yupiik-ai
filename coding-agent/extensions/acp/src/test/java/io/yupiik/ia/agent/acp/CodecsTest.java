@@ -24,12 +24,12 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.mapper.DelegatingMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.fusion.mcp.model.Content;
 import io.yupiik.fusion.mcp.model.ToolResponse;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.llm.client.codex.model.CodexTokenStore;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -67,7 +67,7 @@ class CodecsTest {
                             }
                             return JsonMapper.class.isAssignableFrom(type)
                                     || Configuration.class.isAssignableFrom(type)
-                                    || Emitter.class.isAssignableFrom(type)
+                                    || EventSender.class.isAssignableFrom(type)
                                     || RuntimeContainer.class.isAssignableFrom(type);
                         };
                     }

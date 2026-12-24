@@ -707,8 +707,9 @@ class ServiceControlIntegrationTest {
     @Test
     void sameHomeInstancesRetainExclusionAcrossNestedLeasesAndFailedTries() throws Exception {
         final var home = root.resolve("same-home");
-        final var first = gate(home);
-        final var second = gate(home);
+        final var journal = new BestieJournal(home.resolve("state/journal"));
+        final var first = new ServiceAdmissionGate(home, journal, mapper);
+        final var second = new ServiceAdmissionGate(home, journal.newView(), mapper);
         try (final var executor = Executors.newSingleThreadExecutor()) {
             for (var attempt = 0; attempt < 3; attempt++) {
                 try (final var outer = first.exclusive()) {

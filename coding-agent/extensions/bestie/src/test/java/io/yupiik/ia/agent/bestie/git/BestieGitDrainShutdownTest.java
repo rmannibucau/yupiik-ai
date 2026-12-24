@@ -306,8 +306,8 @@ class BestieGitDrainShutdownTest {
                             .anyMatch(frame -> frame.getClassName().equals(BestieGitService.class.getName())
                                     && frame.getMethodName().equals("fenceAll"))
                     && Arrays.stream(stack)
-                            .anyMatch(frame -> frame.getMethodName().equals("lock")
-                                    && frame.getClassName().contains("FileChannel"))) {
+                            .anyMatch(frame -> frame.getMethodName().equals("acquire")
+                                    && frame.getClassName().endsWith(".StorageLocks"))) {
                 System.out.println("OWNED_GATE_WAIT\n" + closing.stack());
                 assertEquals(1, closing.done.getCount(), "Close must remain pending under the peer lease");
                 return;

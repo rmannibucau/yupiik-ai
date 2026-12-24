@@ -11,6 +11,7 @@
  */
 package io.yupiik.ia.agent.bestie.learning;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static java.util.stream.Collectors.joining;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -22,16 +23,14 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.qualification.HeldOutUtilityCorpus;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
@@ -93,7 +92,8 @@ class BestieLearningCorpusConsumerTest {
                                 bean.type() instanceof ParameterizedType type && type.getRawType() == JsonCodec.class
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class
                                         || bean instanceof ProvidedInstanceBean<?>;
                     }
 
@@ -477,7 +477,6 @@ class BestieLearningCorpusConsumerTest {
     }
 
     private Consumption consumeThroughAdapter(final String id, final BestieKnowledgeService.Pin pin) {
-        final var configuration = mapper.fromString(CodingAgentConfiguration.class, "{}");
         final var runtimePolicy = new KnowledgePolicy(List.of(new KnowledgePolicy.Binding(
                 "local-consumer",
                 "1",
@@ -485,8 +484,7 @@ class BestieLearningCorpusConsumerTest {
                 false,
                 true,
                 now.plusSeconds(3600).toEpochMilli())));
-        try (final var adapter = new BestieKnowledgeAdapter(
-                configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.AUTOMATIC)) {
+        try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.AUTOMATIC)) {
             final var access = adapter.bind(pin, temporary, pin.id(), "follow-up", runtimePolicy, null);
             final var text = new StringBuilder(access.memory(false, temporary));
             for (final var skill : access.skills(temporary)) {

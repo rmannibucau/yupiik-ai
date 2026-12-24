@@ -22,6 +22,7 @@ import io.yupiik.ia.agent.core.configuration.SandboxHelperConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxNetworkConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxUnixConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxUnixSocketBridgeConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -320,7 +321,7 @@ class LinuxSandboxAcceptanceTest {
         final var evidence = new TaskToolEvidence();
         final var entered = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 entered.countDown();
@@ -337,7 +338,7 @@ class LinuxSandboxAcceptanceTest {
                     Thread.currentThread().interrupt();
                 }
             }
-        };
+        });
         try (final var sandbox = new SessionSandbox(rootPolicy, new PermissionService(configured, project), policy)) {
             final var context = ToolContext.empty(project, sandbox).withTaskToolEvidence(evidence);
             final var future = new FutureTask<ToolResult>(() -> evidence.execute(

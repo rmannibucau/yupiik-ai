@@ -20,13 +20,14 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.context.ContextBudget;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ModelsResponse;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
+import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
 import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -69,6 +70,7 @@ public class SystemPromptBuilder {
     private final TodoPromptResolver todoPromptResolver;
     private final MavenRepositoryKnowledgeService mavenRepositoryKnowledge;
     private final SecretRedactor secretRedactor;
+    private final EventSender emitter;
     private String sessionId;
 
     /** Bind before rendering any prompt content; a builder belongs to exactly one session. */
@@ -91,10 +93,8 @@ public class SystemPromptBuilder {
      */
     private final Path workdir;
 
-    private final CanonicalKnowledgeAccess.Selection knowledgeSelection;
-
-    public final CanonicalKnowledgeAccess.Selection knowledgeSelection() {
-        return knowledgeSelection;
+    public final String sessionId() {
+        return sessionId;
     }
 
     /**
@@ -175,6 +175,12 @@ public class SystemPromptBuilder {
                 > resolvedSystemPromptCap(selection)) {
             throw new IllegalArgumentException("Selected model cannot accommodate the session instructions");
         }
+        if (sessionId != null
+                && selection != null
+                && emitter != null
+                && emitter.hasListeners(ProviderRouteEvent.class)) {
+            emitter.emit(new ProviderRouteEvent(sessionId, null, selection));
+        }
     }
 
     private long requiredContextBudget(final String context, final boolean keepDefaults, final ChatSettings selection) {
@@ -243,7 +249,7 @@ public class SystemPromptBuilder {
                 mavenRepositoryKnowledge,
                 secretRedactor,
                 workdir,
-                CanonicalKnowledgeAccess.capture(configuration));
+                null);
     }
 
     public SystemPromptBuilder(
@@ -258,9 +264,42 @@ public class SystemPromptBuilder {
             final MavenRepositoryKnowledgeService mavenRepositoryKnowledge,
             final SecretRedactor secretRedactor,
             final Path workdir,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+            final String sessionId) {
+        this(
+                skillLocator,
+                configuration,
+                memoryStore,
+                todoStore,
+                permissionService,
+                agentProvider,
+                providerManager,
+                todoPromptResolver,
+                mavenRepositoryKnowledge,
+                secretRedactor,
+                workdir,
+                sessionId,
+                null);
+    }
+
+    public SystemPromptBuilder(
+            final SkillLocator skillLocator,
+            final CodingAgentConfiguration configuration,
+            final MemoryStore memoryStore,
+            final TodoStore todoStore,
+            final PermissionService permissionService,
+            final AgentProvider agentProvider,
+            final ProviderManager providerManager,
+            final TodoPromptResolver todoPromptResolver,
+            final MavenRepositoryKnowledgeService mavenRepositoryKnowledge,
+            final SecretRedactor secretRedactor,
+            final Path workdir,
+            final String sessionId,
+            final EventSender emitter) {
         this.skillLocator = Objects.requireNonNull(skillLocator, "skillLocator");
-        this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
+        if (sessionId != null) {
+            attachSession(sessionId);
+        }
+        this.emitter = emitter;
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = configuration;
         this.memoryStore = memoryStore;
@@ -274,12 +313,15 @@ public class SystemPromptBuilder {
     }
 
     protected SystemPromptBuilder(final Path workdir) {
-        this(workdir, CanonicalKnowledgeAccess.Selection.legacy());
+        this(workdir, null);
     }
 
-    protected SystemPromptBuilder(final Path workdir, final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+    protected SystemPromptBuilder(final Path workdir, final String sessionId) {
         this.skillLocator = null;
-        this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
+        if (sessionId != null) {
+            attachSession(sessionId);
+        }
+        this.emitter = null;
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = null;
         this.memoryStore = null;
@@ -465,10 +507,10 @@ public class SystemPromptBuilder {
             final var blocks = new ArrayList<String>();
             List<SkillLocator.SkillDescriptor> skills;
             try {
-                skills = skillLocator.catalog(configuration, workdir, knowledgeSelection);
+                skills = skillLocator.catalog(configuration, workdir, sessionId);
             } catch (final IOException e) {
                 blocks.add("\nExternal skills could not be listed: " + e.getMessage());
-                skills = skillLocator.filesystemSkills(configuration, workdir, knowledgeSelection);
+                skills = skillLocator.filesystemSkills(configuration, workdir, sessionId);
             }
             final var catalog = skillLocator.renderCatalog(skills);
             if (!catalog.isEmpty()) {
@@ -481,7 +523,6 @@ public class SystemPromptBuilder {
 
     private RenderedPrompt render(
             final String prompt, final AgentConfiguration agent, final boolean includeDroppedText) {
-        knowledgeSelection.checkActive();
         final var selection = settings;
         validateChatSettings(selection);
         final var cap = resolvePromptCap(selection);
@@ -815,7 +856,6 @@ public class SystemPromptBuilder {
      * relevant to the active plan surface even when the last user message is terse.
      */
     public String memorySection(final String prompt) {
-        knowledgeSelection.checkActive();
         if (memoryStore == null) {
             return "";
         }
@@ -827,7 +867,7 @@ public class SystemPromptBuilder {
             }
         }
         return memoryStore.promptSection(
-                query.toString(), resolvedMemoryBudget(), workdir, currentPaths(query.toString()), knowledgeSelection);
+                query.toString(), resolvedMemoryBudget(), workdir, currentPaths(query.toString()), sessionId);
     }
 
     /**

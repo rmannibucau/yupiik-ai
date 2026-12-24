@@ -18,10 +18,10 @@ package io.yupiik.ia.agent.core.tools.builtin;
 import static io.yupiik.ia.agent.core.tools.ToolArgs.arg;
 import static io.yupiik.ia.agent.core.tools.ToolArgs.optInt;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.Schemas;
@@ -51,7 +51,7 @@ public class BashTool implements EmbeddedTool {
     /** Default command timeout in seconds (120s + 5s headroom so `sleep 120` is not killed on the bound). */
     static final int DEFAULT_TIMEOUT_SECONDS = 125;
 
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final ProcessService processes;
     private final int maxOutputChars;
 
@@ -59,7 +59,7 @@ public class BashTool implements EmbeddedTool {
     private final ShellResolver shellResolver;
 
     public BashTool(
-            final Emitter emitter,
+            final EventSender emitter,
             final ProcessService processes,
             final CodingAgentConfiguration configuration,
             final BashOverride bashOverride) {
@@ -72,7 +72,7 @@ public class BashTool implements EmbeddedTool {
     }
 
     public BashTool(
-            final Emitter emitter, final ProcessService processes, final CodingAgentConfiguration configuration) {
+            final EventSender emitter, final ProcessService processes, final CodingAgentConfiguration configuration) {
         this(
                 emitter,
                 processes,
@@ -83,7 +83,7 @@ public class BashTool implements EmbeddedTool {
                         Executors.newVirtualThreadPerTaskExecutor()));
     }
 
-    public BashTool(final Emitter emitter, final ProcessService processes) {
+    public BashTool(final EventSender emitter, final ProcessService processes) {
         this.emitter = emitter;
         this.processes = processes;
         this.maxOutputChars = 65536;

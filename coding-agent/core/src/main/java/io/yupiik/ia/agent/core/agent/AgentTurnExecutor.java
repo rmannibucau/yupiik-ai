@@ -31,13 +31,15 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.InboundLlmResponse;
 import io.yupiik.ia.agent.core.security.OutboundLlmRequest;
+import io.yupiik.ia.agent.core.session.BeforeTurnEvent;
+import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionTitleGenerator;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
+import io.yupiik.ia.agent.core.session.TurnEvidenceEvent;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
 import io.yupiik.llm.client.ContextWindowExceededException;
@@ -71,6 +73,10 @@ import java.util.stream.Collectors;
  * collaborators through it. The host owns session state shared across successive turns.
  */
 public class AgentTurnExecutor implements AutoCloseable {
+    private record Turn(String id, SessionEvidence evidence) {}
+
+    private static final Turn LOCAL_TURN = new Turn(null, null);
+
     private final SubagentDeliveryBus deliveryBus;
     private final AgentLoop host;
     private final SessionTitleGenerator titleGenerator;
@@ -148,7 +154,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final boolean[] roundRefused,
             final Set<String> roundCoverage,
             final boolean[] roundMutatingBash,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final Turn turn) {
         // a refused doom-loop call is NOT delivered as a failed tool result (that shape reads as "the
         // tool errored, retry it" and feeds the very loop we are stopping): it only nudges the model at
         // the round boundary and surfaces a UI event. So skip the conversation/session mutation entirely.
@@ -159,7 +165,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             if (roundRefused != null) {
                 roundRefused[0] = true;
             }
-            if (turn != null && turn.selection().access() instanceof SessionEvidence) {
+            if (turn.evidence() != null) {
                 // An evidence transcript must retain the call/result pair even when the ordinary
                 // loop uses only a round-boundary nudge. Do not persist tool diagnostics here.
                 final var output = "Tool execution was not run.";
@@ -243,7 +249,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 && outcome.coverage().isEmpty()) {
             roundMutatingBash[0] = true;
         }
-        if (outcome.persist() || (turn != null && turn.selection().access() instanceof SessionEvidence)) {
+        if (outcome.persist() || turn.evidence() != null) {
             appendConversation(
                     sessionId,
                     turn,
@@ -289,6 +295,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final ContextView.Directive directive,
             final int toolsTokens,
             final BooleanSupplier cancelled,
+            final Turn turn,
             final TurnObservation.State observation) {
         final var beforeDirectiveContext = host.usageTracker.estimateContext(messages, toolsTokens);
         final var result = "prune".equals(directive.action())
@@ -319,7 +326,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 result.mode().name(),
                 AgentLoop.compactionTokens(
                         beforeDirectiveContext, host.usageTracker.estimateContext(messages, toolsTokens))));
-        persistContext(sessionId, messages);
+        persistContext(sessionId, messages, turn);
         host.emit(host.notice(
                 AgentEvent.Notice.Level.INFO,
                 "Context " + directive.action()
@@ -348,7 +355,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final int toolsTokens,
             final ChatSettings settings,
             final BooleanSupplier cancelled) {
-        checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled, null);
+        checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled, LOCAL_TURN, null);
     }
 
     private void checkRoundBudget(
@@ -357,6 +364,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final int toolsTokens,
             final ChatSettings settings,
             final BooleanSupplier cancelled,
+            final Turn turn,
             final TurnObservation.State observation) {
         if (host.contextManager == null) {
             return;
@@ -375,7 +383,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 messages.addAll(pruned.messages());
                 appliedKinds.add("round-prune");
                 appliedModes.add(pruned.mode());
-                persistContext(sessionId, messages);
+                persistContext(sessionId, messages, turn);
                 host.usageTracker.clearAnchor();
             }
         }
@@ -397,7 +405,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 messages.addAll(compacted.messages());
                 appliedKinds.add("round-compact");
                 appliedModes.add(compacted.mode());
-                persistContext(sessionId, messages);
+                persistContext(sessionId, messages, turn);
                 host.usageTracker.clearAnchor();
             }
         }
@@ -508,7 +516,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final String turnId) {
         return runResult(
                         promptForBuilding,
                         userMessage,
@@ -518,7 +526,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         cancelled,
                         queuedPrompt,
                         explicitModel,
-                        turn)
+                        turnId)
                 .answer();
     }
 
@@ -531,22 +539,23 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final String turnId) {
+        final var effectiveSessionId = sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId;
         return TurnObservation.runResult(
                 host.emitter,
-                sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId,
+                effectiveSessionId,
                 host.subagentId,
                 userMessage == null,
                 observation -> doRunWithResources(
                         promptForBuilding,
                         userMessage,
                         agentName,
-                        sessionId,
+                        effectiveSessionId,
                         history,
                         cancelled,
                         queuedPrompt,
                         explicitModel,
-                        turn,
+                        turnId,
                         observation));
     }
 
@@ -559,22 +568,29 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final String turnId,
             final TurnObservation.State observation) {
-        if (turn != null) {
-            turn.check(host.systemPromptBuilder.knowledgeSelection(), sessionId);
+        if (turnId != null && turnId.isBlank()) {
+            throw new IllegalArgumentException("Turn identity must not be blank");
         }
-        final var resources = turn != null && turn.selection().access() instanceof SessionEvidence evidence
-                ? evidence.toolResources()
-                : null;
-        if (resources != null) {
-            SessionEvidence.requirePairedHistory(history);
+        if (host.closed) {
+            throw new IllegalStateException("Session is closed");
         }
+        final var request = new TurnEvidenceEvent(sessionId, turnId);
+        if (host.emitter != null) {
+            host.emitter.emit(new BeforeTurnEvent(sessionId, turnId));
+            host.emitter.emit(request);
+        }
+        final var turn = new Turn(turnId, request.evidence());
+        final var resources = turn.evidence() == null ? null : turn.evidence().toolResources();
         final var execution = resources == null ? null : resources.beginExecution();
         host.executingTurns.incrementAndGet();
         try {
             if (host.closed) {
                 throw new IllegalStateException("Session is closed");
+            }
+            if (turn.evidence() != null) {
+                SessionEvidence.requirePairedHistory(history);
             }
             return doRunOwned(
                     promptForBuilding,
@@ -601,6 +617,12 @@ public class AgentTurnExecutor implements AutoCloseable {
         }
     }
 
+    private void checkRoute(final String sessionId, final String turnId, final ChatSettings settings) {
+        if (host.emitter != null) {
+            host.emitter.emit(new ProviderRouteEvent(sessionId, turnId, settings));
+        }
+    }
+
     private String doRunOwned(
             final String promptForBuilding,
             final String userMessage,
@@ -610,23 +632,10 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final Turn turn,
             final TurnObservation.State observation) {
-        final var selectedKnowledge = host.systemPromptBuilder.knowledgeSelection();
-        if (turn == null
-                && selectedKnowledge.canonicalRequired()
-                && selectedKnowledge.access().requiresExplicitTurn()) {
-            throw new IllegalArgumentException("This runtime requires an explicit foreground turn");
-        }
-        if (turn != null) {
-            turn.check(
-                    host.systemPromptBuilder.knowledgeSelection(),
-                    sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId);
-            // A queue contains unrelated human prompts with no authority identity of their own.
-            if (queuedPrompt != null) {
-                throw new IllegalArgumentException(
-                        "Explicit canonical turns require separate requests, not queued prompts");
-            }
+        if (queuedPrompt != null && (turn.id() != null || turn.evidence() != null)) {
+            throw new IllegalArgumentException("Explicit turns require separate requests, not queued prompts");
         }
         // a probe is always a real supplier: every downstream use (loop iterations, compaction,
         // streaming, the tool context) dereferences it. A caller holding no interrupt flag passes
@@ -654,9 +663,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 !host.skipConfiguredAgentModel && useProfileModel && (explicitModel == null || explicitModel.isBlank())
                         ? agent.model()
                         : contextualAgentTuning;
-        if (turn != null && turn.selection().canonicalRequired()) {
-            turn.selection().access().checkRoute(runSettings);
-        }
+        checkRoute(sessionId, turn.id(), runSettings);
         if (host.structuralCodeGraph != null) {
             host.structuralCodeGraph.ensureReadyAsync(host.sessionWorkdir);
         }
@@ -699,7 +706,8 @@ public class AgentTurnExecutor implements AutoCloseable {
                 messages.add(message);
                 appendConversation(
                         sessionId, turn, SessionEntry.of(at, "user", userMessage, null, null, null, metadata));
-                if (host.subagentId == null
+                if (turn.evidence() == null
+                        && host.subagentId == null
                         && (history == null || history.stream().allMatch(m -> "system".equals(m.role())))) {
                     titleGenerator.generate(sessionId, userMessage, runSettings, host.sessionWorkdir);
                 }
@@ -803,7 +811,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             // lastTurnEndedWithContent false: there is nothing durable to mine (the excerpt gate
             // would filter empty deltas anyway), and extraction while the app is already idle
             // waiting for the next input means the close paths never need to block on it.
-            if (host.memoryExtractor != null && host.lastTurnEndedWithContent) {
+            if (turn.evidence() == null && host.memoryExtractor != null && host.lastTurnEndedWithContent) {
                 // Mode-driven extraction cadence. The prompt prefix is built once per session and
                 // never re-read mid-session, so the memory.mode governs only the durability cadence,
                 // not what the current turn sees. LAZY extracts only at a natural milestone (all
@@ -872,7 +880,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final boolean[] roundRefused,
             final Set<String> roundCoverage,
             final boolean[] roundMutatingBash,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final Turn turn,
             final TurnObservation.State observation)
             throws InterruptedException {
         return host.toolCallCoordinator.execute(
@@ -884,8 +892,8 @@ public class AgentTurnExecutor implements AutoCloseable {
                 call -> {
                     // Workers never touch ToolRepeats: register the signature on this loop thread first.
                     repeats.register(call, host::normalizedArguments);
-                    return host.executor.submit(
-                            () -> host.toolExecution.runTool(call, cancelled, settings, turn, callerTools));
+                    return host.executor.submit(() -> host.toolExecution.runTool(
+                            call, cancelled, settings, turn.id(), turn.evidence(), callerTools));
                 },
                 outcome -> appendToolResult(
                         sessionId,
@@ -898,7 +906,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         roundMutatingBash,
                         turn),
                 host::awaitTool,
-                () -> checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled, observation),
+                () -> checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled, turn, observation),
                 () -> host.precisionDurationMarker.now(),
                 elapsedMs -> host.turnState.toolWallMs += elapsedMs,
                 () -> roundInformative[0]);
@@ -973,23 +981,15 @@ public class AgentTurnExecutor implements AutoCloseable {
         }
     }
 
-    private void appendConversation(
-            final String session, final CanonicalKnowledgeAccess.Turn turn, final SessionEntry entry) {
-        if (turn != null && turn.selection().access() instanceof SessionEvidence evidence) {
+    private void appendConversation(final String session, final Turn turn, final SessionEntry entry) {
+        if (turn.evidence() != null) {
             // The trusted callback owns persistence. Never append a second time, including on failure.
-            evidence.evidenceAppender(session).accept(SessionEvidence.protocolEntry(entry));
+            final var committed = SessionEvidence.protocolEntry(entry);
+            turn.evidence().evidenceAppender(session).accept(committed);
+            host.committed(committed);
             return;
         }
-        final var append = turn == null || !turn.selection().canonicalRequired()
-                ? null
-                : turn.selection().access().conversationAppender(session);
-        if (append != null && (entry.toolCalls() == null || entry.toolCalls().isEmpty())) {
-            // Construct the exact plain entry here. Provider-authored metadata is never evidence authority.
-            // Tool-call messages and synthetic subagent deliveries retain their ordinary persistence path.
-            append.accept(SessionEntry.of(entry.at(), entry.role(), entry.content(), null, null));
-        } else {
-            host.sessionStore.append(session, entry);
-        }
+        host.sessionStore.append(session, entry);
     }
 
     private boolean integrateQueuedPrompt(
@@ -1000,9 +1000,6 @@ public class AgentTurnExecutor implements AutoCloseable {
         final var prompt = queuedPrompt.get();
         if (prompt == null || prompt.isBlank()) {
             return false;
-        }
-        if (evidenceOwned()) {
-            throw new IllegalArgumentException("unsupported-capability: evidence-owned queued prompt");
         }
         final var text = prompt.strip();
         final var at = host.clock.millis();
@@ -1023,10 +1020,7 @@ public class AgentTurnExecutor implements AutoCloseable {
     }
 
     private boolean integrateSubagentDeliveries(
-            final String sessionId,
-            final List<Message> messages,
-            final CanonicalKnowledgeAccess.Turn turn,
-            final boolean allowResume) {
+            final String sessionId, final List<Message> messages, final Turn turn, final boolean allowResume) {
         final var deliveries = deliveryBus.drain(sessionId);
         for (final var delivery : deliveries) {
             var text = delivery.message();
@@ -1050,7 +1044,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                                     host.sessionWorkdir,
                                     host.clock.millis(),
                                     delivery.identity()),
-                            turn == null ? host.systemPromptBuilder.knowledgeSelection() : turn.selection(),
+                            turn.id(),
                             sessionId + "-subagent-" + delivery.subagentId());
                 }
             }
@@ -1081,7 +1075,7 @@ public class AgentTurnExecutor implements AutoCloseable {
     private boolean awaitSubagentDeliveries(
             final String sessionId,
             final List<Message> messages,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final Turn turn,
             final BooleanSupplier cancelled,
             final boolean allowResume)
             throws IOException, InterruptedException {
@@ -1126,7 +1120,7 @@ public class AgentTurnExecutor implements AutoCloseable {
     private void emitFailureAfterSubagents(
             final String sessionId,
             final List<Message> messages,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final Turn turn,
             final BooleanSupplier cancelled,
             final TurnObservation.State observation,
             final String error) {
@@ -1181,7 +1175,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final boolean useProfileModel,
             final ChatSettings runSettings,
             final ModelVariantConfiguration runTuning,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final Turn turn,
             final TurnObservation.State observation)
             throws IOException, InterruptedException {
         final var retryOnOverflow = host.configuration.llm().retryOnContextOverflow();
@@ -1258,7 +1252,7 @@ public class AgentTurnExecutor implements AutoCloseable {
         // heal interrupted/cancelled history before the first request: an assistant tool_use whose
         // result never landed (turn ended mid-tool via cancel/interrupt/host.error) must be answered by a
         // lost-result marker so Anthropic's tool_use -> tool_result contiguity rule holds on the wire.
-        repairInterruptedToolCalls(sessionId, messages);
+        repairInterruptedToolCalls(sessionId, messages, turn);
 
         // Reset turn-local counters and reasoning flags before starting this run.
         host.turnState.reset();
@@ -1280,6 +1274,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 // Pin the provider selection and its projected registry for this request and every tool dispatch.
                 final var requestSettings =
                         useProfileModel && !host.skipConfiguredAgentModel ? runSettings : host.chatSettings;
+                checkRoute(sessionId, turn.id(), requestSettings);
                 final var callerTools = host.effectiveToolRegistry(requestSettings);
                 final var tools = host.wireTools(callerTools);
                 final var toolsTokens = host.toolTokens(tools);
@@ -1304,7 +1299,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     final var directive = host.contextView.poll();
                     if (directive != null) {
                         toolDirectiveApplied = true;
-                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled, observation);
+                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled, turn, observation);
                     }
                 }
                 // zero-LLM DCP-style strategies (dedup, write superseding, host.error-input purge) run only at
@@ -1329,7 +1324,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         appliedKinds.addAll(applyZeroLlmStrategies(messages));
                         if (!appliedKinds.isEmpty()) {
                             host.contextManager.resetSpeculation();
-                            persistContext(sessionId, messages);
+                            persistContext(sessionId, messages, turn);
                             host.usageTracker.clearAnchor();
                             appliedModes.add(CompactionResult.Mode.CLEARED);
                         }
@@ -1340,7 +1335,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         messages.addAll(pruned.messages());
                         appliedKinds.add("prune");
                         appliedModes.add(pruned.mode());
-                        persistContext(sessionId, messages);
+                        persistContext(sessionId, messages, turn);
                         compactedThisTurn = true;
                     }
                 }
@@ -1354,7 +1349,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         if (!structural.isEmpty()) {
                             appliedKinds.addAll(structural);
                             host.contextManager.resetSpeculation();
-                            persistContext(sessionId, messages);
+                            persistContext(sessionId, messages, turn);
                             host.usageTracker.clearAnchor();
                             if (!compactedThisTurn) {
                                 appliedModes.add(CompactionResult.Mode.CLEARED);
@@ -1401,7 +1396,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                             // the digest replaces the history the blocks pointed at: never re-apply them
                             host.contextView.compression().absorbAll();
                         }
-                        persistContext(sessionId, messages);
+                        persistContext(sessionId, messages, turn);
                         compactedThisTurn = true;
                     }
                 }
@@ -1461,7 +1456,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                             if (host.contextView != null) {
                                 host.contextView.compression().absorbAll();
                             }
-                            persistContext(sessionId, messages);
+                            persistContext(sessionId, messages, turn);
                             compactedThisTurn = true;
                         } else {
                             // 2) no summarizer progress: LLM-free local spill of pre-digest tool
@@ -1473,7 +1468,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                                 messages.addAll(spilled.messages());
                                 appliedKinds.add("compact-spill");
                                 appliedModes.add(spilled.mode());
-                                persistContext(sessionId, messages);
+                                persistContext(sessionId, messages, turn);
                                 compactedThisTurn = true;
                             }
                         }
@@ -1554,13 +1549,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                 // carries the pruned/compacted list and the volatile tail, and copied because the
                 // live list keeps growing (messages/tools are immutable, so a shallow copy is enough)
                 // The window caps stay the turn's ones; the selection was captured at this round's safe start.
-                host.systemPromptBuilder.knowledgeSelection().checkActive();
-                if (turn != null) {
-                    turn.check(host.systemPromptBuilder.knowledgeSelection(), sessionId);
-                    if (turn.selection().canonicalRequired()) {
-                        turn.selection().access().checkRoute(requestSettings);
-                    }
-                }
+                checkRoute(sessionId, turn.id(), requestSettings);
                 attachSessionSettings(requestSettings);
                 final var model = host.requestModel(resolved, requestSettings);
                 // secret redaction: let observer(s) (the default SecretRedactor, or custom
@@ -1635,9 +1624,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                             new ModelRoundProcessor.Observer() {
                                 @Override
                                 public void begin() {
-                                    host.systemPromptBuilder
-                                            .knowledgeSelection()
-                                            .checkActive();
+                                    checkRoute(sessionId, turn.id(), requestSettings);
                                     host.feedbackTiming.reset();
                                     host.turnState.lastRequestProducedReasoning = false;
                                     host.resetInlineSplitter();
@@ -1719,7 +1706,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     if (host.contextManager.ignoreLlm(runSettings)
                             && !applyZeroLlmStrategies(messages).isEmpty()) {
                         host.contextManager.resetSpeculation();
-                        persistContext(sessionId, messages);
+                        persistContext(sessionId, messages, turn);
                         host.usageTracker.clearAnchor();
                     }
                     final var beforeOverflowContext = host.usageTracker.estimateContext(messages, toolsTokens);
@@ -1734,7 +1721,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                                 AgentLoop.compactionTokens(
                                         beforeOverflowContext,
                                         host.usageTracker.estimateContext(messages, toolsTokens))));
-                        persistContext(sessionId, messages);
+                        persistContext(sessionId, messages, turn);
                         overflowRetried = true;
                         continue;
                     }
@@ -1755,7 +1742,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     // streaming path, already short-circuits the generic retry budget before it reaches here.
                     if (!toolPairingRepaired && ToolCallPairingRepair.isPairingRejection(e)) {
                         toolPairingRepaired = true;
-                        if (!repairInterruptedToolCalls(sessionId, messages)) {
+                        if (!repairInterruptedToolCalls(sessionId, messages, turn)) {
                             throw e;
                         }
                         host.emit(
@@ -2113,6 +2100,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                             observation.fail(TurnObservation.Failure.EXPLORATION_PLATEAU);
                             persistStopNotice(
                                     sessionId,
+                                    turn,
                                     "Exploration plateau: the model made " + plateauCap
                                             + " consecutive read-only tool rounds re-covering only already-seen files/results.");
                             emitObserved(
@@ -2155,7 +2143,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     final var directive = host.contextView.poll();
                     if (directive != null) {
                         toolDirectiveApplied = true;
-                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled, observation);
+                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled, turn, observation);
                     }
                 }
             }
@@ -2177,6 +2165,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final var capReached = maxIterations > 0;
             persistStopNotice(
                     sessionId,
+                    turn,
                     capReached
                             ? "Maximum iterations reached (" + maxIterations
                                     + "): turn stopped; resume starts a fresh window."
@@ -2199,23 +2188,18 @@ public class AgentTurnExecutor implements AutoCloseable {
         return null;
     }
 
-    private boolean evidenceOwned() {
-        return host.systemPromptBuilder != null
-                && host.systemPromptBuilder.knowledgeSelection().access() instanceof SessionEvidence;
-    }
-
-    private void persistStopNotice(final String sessionId, final String message) {
+    private void persistStopNotice(final String sessionId, final Turn turn, final String message) {
         // Stop diagnostics are already emitted to the frontend. Evidence-owned transcripts accept
         // protocol text through their turn appender only, never raw synthetic system notices.
-        if (!evidenceOwned()) {
+        if (turn.evidence() == null) {
             host.persistStopNotice(sessionId, message);
         }
     }
 
-    private void persistContext(final String sessionId, final List<Message> messages) {
+    private void persistContext(final String sessionId, final List<Message> messages, final Turn turn) {
         // Context transformations are provider-local. Replacing the evidence store would bypass
         // per-entry exposure admission and could silently overwrite paired protocol evidence.
-        if (evidenceOwned()) {
+        if (turn.evidence() != null) {
             return;
         }
         if (host.sessionStore == null || sessionId == null || messages.isEmpty()) {
@@ -2297,8 +2281,8 @@ public class AgentTurnExecutor implements AutoCloseable {
         host.turnNotificationReporter.recordThroughput(assistant, usage, activeMs);
     }
 
-    private boolean repairInterruptedToolCalls(final String sessionId, final List<Message> messages) {
-        if (messages == null || messages.isEmpty()) {
+    private boolean repairInterruptedToolCalls(final String sessionId, final List<Message> messages, final Turn turn) {
+        if (turn.evidence() != null || messages == null || messages.isEmpty()) {
             return false;
         }
         final var result = host.pairingRepair.repairAndPersist(sessionId, messages);
@@ -2316,7 +2300,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final AgentLoop.ToolRepeats repeats,
             final BooleanSupplier cancelled,
             final ChatSettings settings,
-            final CanonicalKnowledgeAccess.Turn turn,
+            final Turn turn,
             final ToolRegistry callerTools) {
         // register the callId -> signature mapping on the loop thread (before any dispatch) so record()
         // can match the result back for reads too, feeding the per-signature no-progress decision.
@@ -2324,14 +2308,14 @@ public class AgentTurnExecutor implements AutoCloseable {
         // the doom-loop guard targets state-changing/bash calls only: read-only rounds are owned by
         // the exploration-plateau guard (semantic re-coverage), so a read is never signature-refused here.
         if (host.isReadOnly(call)) {
-            return host.toolExecution.runTool(call, cancelled, settings, turn, callerTools);
+            return host.toolExecution.runTool(call, cancelled, settings, turn.id(), turn.evidence(), callerTools);
         }
         final var repeated = repeats.rejectIfRepeated(call, host::normalizedArguments);
         if (repeated != null) {
             host.emit(toolFinished(repeated.name(), repeated.output(), false, false, -1));
             return repeated;
         }
-        return host.toolExecution.runTool(call, cancelled, settings, turn, callerTools);
+        return host.toolExecution.runTool(call, cancelled, settings, turn.id(), turn.evidence(), callerTools);
     }
 
     private String scrub(final String text) {
@@ -2570,11 +2554,11 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final String turnId) {
         if (host.notificationService != null && host.subagentId == null) {
             host.notificationService.onSessionInteraction(sessionId);
         }
-        return doRun(prompt, prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turn);
+        return doRun(prompt, prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turnId);
     }
 
     /** The per-session provider/model selection rides the session's {@link ChatSettings}; make the tracker see it. */

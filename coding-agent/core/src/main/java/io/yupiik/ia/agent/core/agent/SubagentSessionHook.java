@@ -6,7 +6,6 @@
 package io.yupiik.ia.agent.core.agent;
 
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import java.nio.file.Path;
 
@@ -23,7 +22,7 @@ public interface SubagentSessionHook {
             String turn,
             Path workdir,
             ChatSettings settings,
-            CanonicalKnowledgeAccess.Selection knowledge) {}
+            String parentTurn) {}
 
     interface History extends AutoCloseable {
         /** Exact append entry, before visibility in the child's in-memory history. Replacements are not evidence. */

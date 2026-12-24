@@ -16,6 +16,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.tools.SandboxIntegration;
@@ -57,10 +58,10 @@ class AcpSandboxIntegrationTest {
             permissions.setPermissionMode(PermissionMode.YOLO);
             final var service = new ToolExecutionService(
                     config,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {}
-                    },
+                    }),
                     List.of());
             try (final var sandbox =
                     new SessionSandbox(config.sandbox(), root, root, permissions, root.resolve("scratch"))) {

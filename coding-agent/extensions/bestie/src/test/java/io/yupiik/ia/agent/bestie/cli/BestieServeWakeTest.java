@@ -34,6 +34,21 @@ class BestieServeWakeTest {
     Path root;
 
     @Test
+    void localMaintenanceCompletionRecomputesDeadlineWithoutClaimingDurableChange() {
+        final var wake = new BestieServeWake(List.of(root.resolve("journal.bin")));
+        final var changes = new ArrayList<Boolean>();
+        final BestieServeWake.Tick tick = (changed, fallback) -> {
+            changes.add(changed);
+            return Instant.MAX;
+        };
+        wake.poll(Instant.EPOCH, 0, tick);
+        wake.poll(Instant.EPOCH, 1, tick);
+        wake.poll(Instant.EPOCH, 2, true, tick);
+        wake.poll(Instant.EPOCH, 3, tick);
+        assertEquals(List.of(true, false), changes);
+    }
+
+    @Test
     void liveAdmissionChangeWakesIdleController() throws Exception {
         final var journalPath = root.resolve("journal");
         final var journal = new BestieJournal(journalPath);

@@ -10,6 +10,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
 import io.yupiik.ia.agent.bestie.coordinator.LegacyOrphanAbandonment;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.StorageLocks;
 import io.yupiik.ia.agent.bestie.worker.LocalWorkerContainment;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -35,6 +36,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -52,9 +54,7 @@ public final class ServiceAdmissionGate {
         ServiceAdmissionGate serviceGate();
     }
 
-    private static final Map<Path, LocalLock> LOCKS = new ConcurrentHashMap<>();
-    private static final ThreadLocal<Map<Path, Hold>> HELD = ThreadLocal.withInitial(HashMap::new);
-    private static final Map<Path, Map<String, ServiceOwnerControl>> OWNERS = new ConcurrentHashMap<>();
+    private final LocalState local;
     private final Path home;
     private final BestieJournal journal;
     private final JsonMapper mapper;
@@ -65,6 +65,11 @@ public final class ServiceAdmissionGate {
         this.mapper = Objects.requireNonNull(mapper);
         this.home = home.toAbsolutePath().normalize();
         this.journal = Objects.requireNonNull(journal);
+        this.local = journal.admissionState();
+    }
+
+    public ServiceAdmissionGate forMaintenance(final BooleanSupplier executionPending) {
+        return new ServiceAdmissionGate(home, journal.forMaintenance(executionPending), mapper);
     }
 
     public Path home() {
@@ -110,31 +115,26 @@ public final class ServiceAdmissionGate {
     }
 
     private Lease acquire(final boolean nonblocking, final boolean provision) {
-        final var holds = HELD.get();
-        final var current = holds.get(home);
+        final var current = currentHold();
         if (current != null) {
             verifyHeld();
             current.references++;
             return new Lease(current);
         }
-        // Count waiters as well as holders so cleanup cannot split exclusion for the same home.
-        final var local = LOCKS.compute(home, (path, existing) -> {
-            final var retained = existing == null ? new LocalLock() : existing;
-            retained.references++;
-            return retained;
-        });
-        if (nonblocking) {
-            if (!local.lock.tryLock()) {
-                releaseLocal();
-                throw new IllegalStateException("Service admission gate busy");
-            }
-        } else {
-            local.lock.lock();
-        }
+        final var locks = journal.newLockBudget();
+        boolean acquired = false;
         FileChannel channel = null;
         try {
+            if (nonblocking) {
+                if (!local.lock.tryLock()) {
+                    throw new IllegalStateException("Service admission gate busy");
+                }
+            } else {
+                locks.acquire(local.lock);
+            }
+            acquired = true;
             if (provision) {
-                journal.snapshot(); // provisions private ancestors through the existing journal authority
+                journal.provision(locks);
             }
             final var directory = home.resolve("state/service");
             if (provision && !Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
@@ -156,7 +156,7 @@ public final class ServiceAdmissionGate {
                 throw new IOException("Service gate must be a regular inode");
             }
             channel = FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-            final var lock = nonblocking ? channel.tryLock() : channel.lock();
+            final var lock = nonblocking ? channel.tryLock() : locks.acquire(channel, false);
             if (lock == null) {
                 throw new IOException("Service admission gate busy");
             }
@@ -164,8 +164,8 @@ public final class ServiceAdmissionGate {
                 lock.close();
                 throw new IOException("Service gate inode changed");
             }
-            final var hold = new Hold(local, channel, lock, path, before.fileKey());
-            holds.put(home, hold);
+            final var hold = new Hold(locks, local, channel, lock, path, before.fileKey());
+            local.hold = hold;
             return new Lease(hold);
         } catch (final IOException | RuntimeException failure) {
             if (channel != null) {
@@ -175,17 +175,14 @@ public final class ServiceAdmissionGate {
                     failure.addSuppressed(cleanup);
                 }
             }
-            local.lock.unlock();
-            releaseLocal();
+            if (acquired) {
+                local.lock.unlock();
+            }
             if (failure instanceof IOException io) {
                 throw new UncheckedIOException(io);
             }
             throw (RuntimeException) failure;
         }
-    }
-
-    private void releaseLocal() {
-        LOCKS.compute(home, (path, current) -> --current.references == 0 ? null : current);
     }
 
     public static PosixFileAttributes privatePath(final Path path, final boolean directory) throws IOException {
@@ -256,7 +253,7 @@ public final class ServiceAdmissionGate {
     }
 
     public State publish(final String generation, final boolean fenced, final String request, final boolean closed) {
-        if (!HELD.get().containsKey(home)) {
+        if (currentHold() == null) {
             throw new IllegalStateException("Service exclusion required");
         }
         verifyHeld();
@@ -919,7 +916,7 @@ public final class ServiceAdmissionGate {
         }
 
         public void bindContainment(final String run, final String boot, final String binding) {
-            if (!HELD.get().containsKey(home)) {
+            if (currentHold() == null) {
                 throw new IllegalStateException("Exact worker launch admission required");
             }
             requireOpen();
@@ -965,7 +962,7 @@ public final class ServiceAdmissionGate {
 
         /** Direct child only, under the retained launch admission and before delivering authority. */
         public void observeSpawn(final String run, final String boot, final Process child) {
-            if (!HELD.get().containsKey(home) || !workerProofIdentity(run) || !workerProofIdentity(boot)) {
+            if (currentHold() == null || !workerProofIdentity(run) || !workerProofIdentity(boot)) {
                 throw new IllegalStateException("Exact worker launch admission required");
             }
             requireOpen();
@@ -1109,8 +1106,12 @@ public final class ServiceAdmissionGate {
         throw new IllegalStateException("Foreground closure receipt busy; ownership remains unresolved");
     }
 
+    private Hold currentHold() {
+        return local.lock.isHeldByCurrentThread() ? local.hold : null;
+    }
+
     private void verifyHeld() {
-        final var hold = HELD.get().get(home);
+        final var hold = currentHold();
         if (hold == null) {
             return;
         }
@@ -1128,7 +1129,7 @@ public final class ServiceAdmissionGate {
         try (final var exclusion = exclusive()) {
             exclusion.verify();
             if (!state().fenced()) {
-                final var controls = OWNERS.computeIfAbsent(home, ignored -> new ConcurrentHashMap<>());
+                final var controls = local.owners;
                 if (controls.containsKey(id)) {
                     throw new IllegalStateException("Foreground control already registered");
                 }
@@ -1144,12 +1145,9 @@ public final class ServiceAdmissionGate {
     }
 
     public void releaseOwner(final String id) {
-        final var owners = OWNERS.get(home);
-        if (owners != null) {
-            final var control = owners.remove(id);
-            if (control != null) {
-                control.close();
-            }
+        final var control = local.owners.remove(id);
+        if (control != null) {
+            control.close();
         }
     }
 
@@ -1226,7 +1224,7 @@ public final class ServiceAdmissionGate {
             if (--hold.references != 0) {
                 return;
             }
-            HELD.get().remove(home);
+            hold.local.hold = null;
             try {
                 hold.lock.close();
                 hold.channel.close();
@@ -1234,18 +1232,20 @@ public final class ServiceAdmissionGate {
                 throw new UncheckedIOException(failure);
             } finally {
                 hold.local.lock.unlock();
-                releaseLocal();
+                hold.locks.released("admission");
             }
         }
     }
 
-    private static final class LocalLock {
+    public static final class LocalState {
+        private final Map<String, ServiceOwnerControl> owners = new ConcurrentHashMap<>();
+        private Hold hold; // Guarded by lock, shared by nested leases for this home.
         private final ReentrantLock lock = new ReentrantLock();
-        private int references;
     }
 
     private static final class Hold {
-        private final LocalLock local;
+        private final StorageLocks locks;
+        private final LocalState local;
         private final FileChannel channel;
         private final FileLock lock;
         private final Path path;
@@ -1253,11 +1253,13 @@ public final class ServiceAdmissionGate {
         private int references = 1;
 
         private Hold(
-                final LocalLock local,
+                final StorageLocks locks,
+                final LocalState local,
                 final FileChannel channel,
                 final FileLock lock,
                 final Path path,
                 final Object identity) {
+            this.locks = locks;
             this.local = local;
             this.channel = channel;
             this.lock = lock;

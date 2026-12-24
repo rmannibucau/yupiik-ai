@@ -14,13 +14,13 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ToolCall;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
 import io.yupiik.ia.agent.core.skills.FrontmatterParser;
@@ -110,10 +110,10 @@ class SubagentOwnerToolsTest {
             return ToolResult.ok("probe executed");
         });
         final var tools = ToolRegistry.isolated(List.of(owner, delegate));
-        final var emitter = new Emitter() {
+        final var emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        };
+        });
         final var executions = new ToolExecutionService(configuration, emitter, List.of());
         final var client = new ChatClient() {
             @Override
@@ -130,15 +130,14 @@ class SubagentOwnerToolsTest {
             }
         };
         final var usage = new UsageTracker(providers, client, null, Clock.systemUTC());
-        final var pin = CanonicalKnowledgeAccess.Selection.legacy();
         final var sandbox = new DisabledSandbox(root);
         final var controls = new ArrayList<EmbeddedTool>();
         if (ownerOnly) {
             controls.add(owner);
         }
         final var capability = ownerOnly
-                ? new SubagentExecution(client, executions, usage, pin, sandbox, controls)
-                : new SubagentExecution(client, executions, usage, pin, sandbox);
+                ? new SubagentExecution(client, executions, usage, sandbox, controls)
+                : new SubagentExecution(client, executions, usage, sandbox);
         controls.clear(); // caller mutation cannot remove the exclusion
         final var parent = new ToolContext(
                 "parent",
@@ -160,7 +159,6 @@ class SubagentOwnerToolsTest {
                 null,
                 tools,
                 null,
-                pin,
                 null,
                 null);
         final var context = "legacy".equals(mode) ? parent : parent.withSubagentExecution(capability);

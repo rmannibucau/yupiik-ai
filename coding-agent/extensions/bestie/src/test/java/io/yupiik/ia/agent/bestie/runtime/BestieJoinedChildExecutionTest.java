@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -14,7 +15,6 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
@@ -23,7 +23,6 @@ import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieRuntimeConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
@@ -40,6 +39,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.agent.SubagentRunner;
 import io.yupiik.ia.agent.core.agent.SubagentSessionHook;
+import io.yupiik.ia.agent.core.agent.SubagentSessionOpeningEvent;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.agent.TodoPromptResolver;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
@@ -47,6 +47,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.configuration.SubagentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -55,7 +56,6 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
@@ -162,7 +162,8 @@ class BestieJoinedChildExecutionTest {
                                                 .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                             }
 
                             @Override
@@ -248,8 +249,7 @@ class BestieJoinedChildExecutionTest {
                     true,
                     true,
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
-            try (final var adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
+            try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
                 final var pin = knowledge.pin(
                         KnowledgeRecords.transaction(),
                         "joined-pin",
@@ -278,6 +278,7 @@ class BestieJoinedChildExecutionTest {
                         null,
                         "agent-task",
                         null);
+                final var executions = new BestieExecutions();
                 final var sessions = new BestieTaskSessions(
                         records,
                         knowledge,
@@ -289,7 +290,8 @@ class BestieJoinedChildExecutionTest {
                         (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                         new SecretRedactor(
                                 new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                                new SecretSessionModes()));
+                                new SecretSessionModes()),
+                        executions);
                 Files.writeString(root.resolve("configuration.json"), "{\"bestie\":{\"learning\":{\"enabled\":true}}}");
                 final var childProfile = new BestieProductProfile(
                         root.resolve("ordinary"),
@@ -308,7 +310,8 @@ class BestieJoinedChildExecutionTest {
                                 mapper,
                                 new BestieRuntimeConfiguration(
                                         configuration.storageHome(), configuration.memory(), configuration.skills())),
-                        childProfile);
+                        childProfile,
+                        executions);
                 final var registry = new SubagentRegistry(configuration, providers);
                 final var receipts = new Receipts();
                 final var sandbox = mapper.fromString(SandboxConfiguration.class, """
@@ -453,7 +456,8 @@ class BestieJoinedChildExecutionTest {
                                 final var grandchild =
                                         registry.listAll(childId.get()).getFirst();
                                 try {
-                                    assertTrue(grandchild.awaitResult().budgetExhausted());
+                                    final var result = grandchild.awaitResult();
+                                    assertTrue(result.budgetExhausted(), result.error());
                                 } catch (final InterruptedException interrupted) {
                                     Thread.currentThread().interrupt();
                                     throw new IllegalStateException(interrupted);
@@ -505,7 +509,6 @@ class BestieJoinedChildExecutionTest {
                                                 scenario == Scenario.GRANDCHILD_CEILING ? 2 : 1));
                             case 2 -> {
                                 final var state = registry.listAll(rootId.get()).getFirst();
-                                childId.set(state.childSessionId());
                                 assertEquals(
                                         new ChatSettings("p", "$p/m", null, null),
                                         state.admittedModel().settings(),
@@ -573,11 +576,6 @@ class BestieJoinedChildExecutionTest {
                         };
                     }
                 };
-                final Emitter emitter = new Emitter() {
-                    @Override
-                    public <T> void emit(final T event) {}
-                };
-                final var service = new ToolExecutionService(configuration, emitter, List.of());
                 final var memory = new MemoryStore(configuration);
                 final var profiles = new AgentProvider(configuration);
                 final var todos = new TodoPromptResolver();
@@ -586,6 +584,7 @@ class BestieJoinedChildExecutionTest {
                 final var ephemeral = new InMemorySessionStore(clock);
                 final SubagentSessionHook observeClosure = origin -> {
                     assertEquals(new ChatSettings("p", "$p/m", null, null), origin.settings());
+                    assertTrue(childId.compareAndSet(null, origin.session()), "Direct child must open once");
                     final var resources = new TurnToolResources();
                     childResources.set(resources);
                     try {
@@ -626,6 +625,19 @@ class BestieJoinedChildExecutionTest {
                         }
                     };
                 };
+                final var emitter = BestieExecutionTestSupport.forwardTo(event -> {
+                    if (event instanceof SubagentSessionOpeningEvent opening) {
+                        if (rootId.get().equals(opening.origin().parentSession())) {
+                            // Histories close in reverse order: signal only after the direct child's transcript close
+                            // receipt.
+                            opening.addHistory(observeClosure.open(opening.origin()));
+                        }
+                        childSessions.opening(opening);
+                    } else {
+                        BestieExecutionTestSupport.dispatch(executions, event);
+                    }
+                });
+                final var service = new ToolExecutionService(configuration, emitter, List.of());
                 // Injected fallback must never be used: only the root's explicit task client may dispatch.
                 final ChatClient forbidden = new ChatClient() {
                     @Override
@@ -640,8 +652,7 @@ class BestieJoinedChildExecutionTest {
                 final var runner = new SubagentRunner(
                         new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         bus,
-                        // Histories close in reverse order: signal only after the transcript close receipt.
-                        List.of(observeClosure, childSessions),
+                        List.of(),
                         forbidden,
                         ToolRegistry.isolated(List.of()),
                         service,
@@ -783,7 +794,6 @@ class BestieJoinedChildExecutionTest {
                             final var workerFactory = composition.qualify(admitted);
                             final var scope = workerFactory.openTask(admitted, control, sessions);
                             final var running = executor.submit(() -> {
-                                final var authority = scope.runtime().knowledgeSelection();
                                 return scope.runtime()
                                         .loop()
                                         .run(
@@ -794,7 +804,7 @@ class BestieJoinedChildExecutionTest {
                                                 control::cancelled,
                                                 null,
                                                 null,
-                                                authority.turn(scope.sessionId(), "invocation"));
+                                                "invocation");
                             });
                             try {
                                 assertTrue(childEntered.await(60, TimeUnit.SECONDS));
@@ -839,13 +849,17 @@ class BestieJoinedChildExecutionTest {
                                     scenario != Scenario.GRANDCHILD_CEILING,
                                     completion.effectsResolved(),
                                     "failed executed child controls retain their local effect debt");
-                            assertTrue(parentRounds.get() >= 3 && parentRounds.get() <= 4);
+                            assertTrue(
+                                    parentRounds.get() >= 3 && parentRounds.get() <= 4,
+                                    () -> "Unexpected parent round count: " + parentRounds.get());
                             assertEquals(scenario == Scenario.GRANDCHILD_CEILING ? 2 : 1, childRounds.get());
                             assertEquals(scenario == Scenario.GRANDCHILD_CEILING ? 1 : 0, grandchildRounds.get());
                         }
                     });
                     assertTrue(taskClientClosed.get());
                     assertTrue(historyFinished.await(60, TimeUnit.SECONDS));
+                    executor.shutdown();
+                    assertTrue(executor.awaitTermination(60, TimeUnit.SECONDS), "Child workers must finish publishing");
                     assertEquals(Set.copyOf(receipts.reserved), Set.copyOf(receipts.settled));
                     assertEquals(
                             receipts.reserved.size(),
@@ -922,7 +936,6 @@ class BestieJoinedChildExecutionTest {
                         final var transcript = sessions.open(spec, bound, settings, () -> true);
                         final var evidence = new TaskToolEvidence()) {
                     rootId.set(transcript.id());
-                    final var selection = CanonicalKnowledgeAccess.Selection.canonicalRequired(transcript);
                     final var prompt = new SystemPromptBuilder(
                             new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             configuration,
@@ -934,8 +947,7 @@ class BestieJoinedChildExecutionTest {
                             todos,
                             null,
                             null,
-                            workspace,
-                            selection);
+                            workspace);
                     final var taskPolicy = new TaskSandboxPolicy(
                             "joined",
                             AgentMode.BUILD,
@@ -956,7 +968,7 @@ class BestieJoinedChildExecutionTest {
                             sandbox,
                             taskPolicy,
                             new SessionRuntimeFactory.TaskRuntimeWiring(
-                                    client, prompt, profiles, budget::tool, selection, null, evidence, () -> {}));
+                                    client, prompt, profiles, budget::tool, null, evidence, () -> {}));
                     try {
                         runtime.updateChatSettings(settings);
                         assertEquals(
@@ -970,7 +982,7 @@ class BestieJoinedChildExecutionTest {
                                                 () -> false,
                                                 null,
                                                 null,
-                                                selection.turn(transcript.id(), "invocation")));
+                                                "invocation"));
                         assertTrue(transcript.toolResources().drained());
                     } finally {
                         runtime.close();

@@ -27,6 +27,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget.ReservationDenied;
 import io.yupiik.ia.agent.core.sandbox.TaskGitCapability;
@@ -540,7 +541,7 @@ class WorkerControlTest {
     void observationFloodAndBlockedOwnerObserverDoNotStarveControlReservationsOrSettlement() throws Exception {
         final var entered = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
-        final var blocked = new Emitter() {
+        final var blocked = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 entered.countDown();
@@ -550,7 +551,7 @@ class WorkerControlTest {
                     Thread.currentThread().interrupt();
                 }
             }
-        };
+        });
         try (final var observations = new WorkerObservationServer(
                 directory.resolve("obs.sock"),
                 blocked,
@@ -962,7 +963,8 @@ class WorkerControlTest {
                         bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class
                                 || bean instanceof ProvidedInstanceBean<?>;
             }
 

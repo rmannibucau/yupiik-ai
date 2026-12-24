@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.usage.CodexUsageSnapshot;
@@ -56,14 +57,14 @@ class SessionUsageReporterTest {
             final var reporter = new SessionUsageReporter(
                     tracker,
                     null,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent.UsageUpdated updated) {
                                 events.add(updated);
                             }
                         }
-                    },
+                    }),
                     () -> null,
                     "s-input",
                     () -> ChatSettings.EMPTY,
@@ -109,14 +110,14 @@ class SessionUsageReporterTest {
         final var reporter = new SessionUsageReporter(
                 null,
                 store,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof AgentEvent.UsageUpdated usage) {
                             events.add(usage);
                         }
                     }
-                },
+                }),
                 () -> null,
                 "s1",
                 () -> ChatSettings.EMPTY,
@@ -205,14 +206,14 @@ class SessionUsageReporterTest {
         final var reporter = new SessionUsageReporter(
                 null,
                 store,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof AgentEvent.UsageUpdated usage) {
                             events.add(usage);
                         }
                     }
-                },
+                }),
                 () -> null,
                 "s1",
                 () -> ChatSettings.EMPTY,
@@ -241,14 +242,14 @@ class SessionUsageReporterTest {
                     }
                 },
                 null,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if (event instanceof AgentEvent agentEvent) {
                             events.add(agentEvent);
                         }
                     }
-                },
+                }),
                 () -> null,
                 "s1",
                 () -> ChatSettings.EMPTY,

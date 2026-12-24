@@ -15,10 +15,13 @@ import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway;
 import io.yupiik.ia.agent.bot.gateway.transport.GatewayTransport;
 import io.yupiik.ia.agent.github.execution.RestrictedServicesGateway;
+import java.util.logging.Logger;
 
 /** The sole Start/Awaiter lifecycle in the isolated artifact; never a CLI command. */
 @ApplicationScoped
 public class GatewayApplication implements Awaiter {
+    private static final Logger LOGGER = Logger.getLogger(GatewayApplication.class.getName());
+
     private final RuntimeContainer container;
     private final Configuration configuration;
     private final GatewaySettings settings;
@@ -64,8 +67,7 @@ public class GatewayApplication implements Awaiter {
     public void await() {
         if (failed) {
             if (!settings.check()) {
-                System.getLogger(GatewayApplication.class.getName())
-                        .log(System.Logger.Level.ERROR, "Services gateway unavailable");
+                LOGGER.severe("Services gateway unavailable");
             }
             System.exit(1);
             return;

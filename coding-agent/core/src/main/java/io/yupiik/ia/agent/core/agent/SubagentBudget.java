@@ -27,7 +27,7 @@ import java.util.function.IntSupplier;
  * <p>Owned by the session object (the per-session {@code AgentLoop}, created by
  * {@code SessionRuntimeFactory}) so it dies with the session: no registry-side map to clean up.
  * A single child holds one permit between {@link #tryAcquire()} (admission) and {@link #release()}
- * (child completion/cancellation). The companion per-provider {@code N-1} cap lives in
+ * (child completion/cancellation). The companion per-provider cap lives in
  * {@link SubagentRegistry} (it is global per instance, keyed by provider id).</p>
  */
 public final class SubagentBudget {

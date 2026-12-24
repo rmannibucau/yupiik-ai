@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import dev.tamboui.tui.event.KeyCode;
@@ -19,7 +20,6 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.main.Args;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
@@ -44,6 +44,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.cli.prompt.Prompt;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -53,7 +54,6 @@ import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ProviderConcurrencyGates;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
@@ -108,6 +108,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 @Timeout(240)
 class BestieTuiCommandTest {
     private final SubagentDeliveryBus deliveryBus = new SubagentDeliveryBus();
+    private final BestieExecutions executions = new BestieExecutions();
+    // The isolated containers disable discovered listeners; send Core events to the shared Bestie registry.
+    private final EventSender events =
+            BestieExecutionTestSupport.forwardTo(event -> BestieExecutionTestSupport.dispatch(executions, event));
     private final TestStandardStreams streams = new TestStandardStreams();
 
     @TempDir
@@ -154,7 +158,8 @@ class BestieTuiCommandTest {
                                 bean.type().getTypeName().startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class
                                         || bean instanceof ProvidedInstanceBean<?>;
                     }
 
@@ -191,8 +196,7 @@ class BestieTuiCommandTest {
         knowledge = new BestieKnowledgeService(records);
         sources = new LearningSources(records, mapper);
         ownership = new BestieForegroundOwnership(temporary, journal, mapper);
-        adapter = new BestieKnowledgeAdapter(
-                configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+        adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
         store = new FileSessionStore(configuration, mapper, clock) {
             @Override
             public void append(final String id, final SessionEntry entry) {
@@ -245,7 +249,7 @@ class BestieTuiCommandTest {
                         deliveryBus,
                         client,
                         ToolRegistry.isolated(List.of()),
-                        new ToolExecutionService(configuration, null, List.of()),
+                        new ToolExecutionService(configuration, events, List.of()),
                         configuration,
                         null,
                         store,
@@ -257,10 +261,7 @@ class BestieTuiCommandTest {
                         null,
                         null,
                         mapper,
-                        new Emitter() {
-                            @Override
-                            public <T> void emit(final T event) {}
-                        },
+                        events,
                         clock,
                         new PrecisionDurationMarkerProvider(),
                         new BackoffSleeper(),
@@ -272,18 +273,14 @@ class BestieTuiCommandTest {
                         null) {
                     @Override
                     public SessionRuntime createForegroundConversation(
-                            final String id,
-                            final Path workdir,
-                            final ChatClient client,
-                            final CanonicalKnowledgeAccess.Selection selection,
-                            final String persona) {
+                            final String id, final Path workdir, final ChatClient client, final String persona) {
                         constructedSession = id;
                         constructedWorkdir = workdir;
                         constructions.incrementAndGet();
                         assertNotNull(records.latest("foreground-runtime", id, Map.class)
                                 .orElseThrow()
                                 .get("pin"));
-                        return super.createForegroundConversation(id, workdir, client, selection, persona);
+                        return super.createForegroundConversation(id, workdir, client, persona);
                     }
                 };
         gates = new ProviderConcurrencyGates(configuration);
@@ -411,7 +408,8 @@ class BestieTuiCommandTest {
                                         || bean.type() == BestieTuiFrontend.class
                                         || bean.type().getTypeName().contains("BestieTuiCommand")
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class
                                         || bean instanceof ProvidedInstanceBean<?>;
                     }
 
@@ -421,6 +419,7 @@ class BestieTuiCommandTest {
                     }
                 })
                 .register(
+                        provided(BestieExecutions.class, executions),
                         provided(KnowledgeRecords.class, records),
                         provided(BestieKnowledgeService.class, knowledge),
                         provided(LearningSources.class, sources),
@@ -436,14 +435,11 @@ class BestieTuiCommandTest {
                                         commandExecutor,
                                         null,
                                         ToolRegistry.isolated(List.of()),
-                                        new ToolExecutionService(configuration, null, List.of()),
+                                        new ToolExecutionService(configuration, events, List.of()),
                                         mapper,
                                         providers,
                                         clock,
-                                        new Emitter() {
-                                            @Override
-                                            public <T> void emit(final T event) {}
-                                        },
+                                        events,
                                         null,
                                         null,
                                         null,
@@ -451,7 +447,15 @@ class BestieTuiCommandTest {
                         provided(
                                 BestieChildSessions.class,
                                 new BestieChildSessions(
-                                        records, knowledge, sources, store, mapper, clock, service, profile())),
+                                        records,
+                                        knowledge,
+                                        sources,
+                                        store,
+                                        mapper,
+                                        clock,
+                                        service,
+                                        profile(),
+                                        executions)),
                         provided(FileSessionStore.class, store),
                         provided(
                                 BestieOwnedSessionPurge.class,

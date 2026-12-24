@@ -7,7 +7,6 @@
 package io.yupiik.ia.agent.bestie.worker;
 
 import io.yupiik.fusion.framework.api.configuration.Configuration;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.json.JsonMapper;
@@ -18,6 +17,7 @@ import io.yupiik.ia.agent.bestie.observability.BestieObservation;
 import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.session.SessionStorageLayout;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -57,7 +57,7 @@ public class WorkerLauncher implements AutoCloseable {
     private static final BackendWitness LOCAL_BACKEND = launch -> identity -> "yca-task-scope";
     private static final BackendWitness QUALIFIED_LOCAL_BACKEND = LOCAL_BACKEND::bind;
     private final Path directory;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final JsonMapper mapper;
     private final java.util.function.Supplier<List<String>> command;
     private final BackendWitness backend;
@@ -80,7 +80,7 @@ public class WorkerLauncher implements AutoCloseable {
     public WorkerLauncher(
             final BestieProductProfile profile,
             final JsonMapper mapper,
-            final Emitter emitter,
+            final EventSender emitter,
             final Configuration configuration) {
         this(profile, mapper, emitter, configuration, null);
     }
@@ -88,7 +88,7 @@ public class WorkerLauncher implements AutoCloseable {
     public WorkerLauncher(
             final BestieProductProfile profile,
             final JsonMapper mapper,
-            final Emitter emitter,
+            final EventSender emitter,
             final Configuration configuration,
             final DiagnosticService diagnostics) {
         this(
@@ -102,7 +102,7 @@ public class WorkerLauncher implements AutoCloseable {
 
     /** command is the same artifact's Fusion Launcher invocation, ending in the internal worker command. */
     public static WorkerLauncher create(
-            final Path directory, final JsonMapper mapper, final List<String> command, final Emitter emitter) {
+            final Path directory, final JsonMapper mapper, final List<String> command, final EventSender emitter) {
         return create(directory, mapper, fixedCommand(command), emitter);
     }
 
@@ -111,7 +111,7 @@ public class WorkerLauncher implements AutoCloseable {
             final Path directory,
             final JsonMapper mapper,
             final java.util.function.Supplier<List<String>> command,
-            final Emitter emitter) {
+            final EventSender emitter) {
         return create(directory, mapper, command, LOCAL_BACKEND, emitter);
     }
 
@@ -124,7 +124,7 @@ public class WorkerLauncher implements AutoCloseable {
             final JsonMapper mapper,
             final java.util.function.Supplier<List<String>> command,
             final BackendWitness backend,
-            final Emitter emitter) {
+            final EventSender emitter) {
         return new WorkerLauncher(java.util.Objects.requireNonNull(directory), mapper, command, backend, emitter, null);
     }
 
@@ -133,7 +133,7 @@ public class WorkerLauncher implements AutoCloseable {
             final JsonMapper mapper,
             final java.util.function.Supplier<List<String>> command,
             final BackendWitness backend,
-            final Emitter emitter,
+            final EventSender emitter,
             final DiagnosticService diagnostics) {
         this.diagnostics = diagnostics;
         // Fusion's delegating subclass calls the public constructor with null dependencies.

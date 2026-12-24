@@ -44,6 +44,7 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
@@ -475,12 +476,12 @@ class RunCommandTest {
     }
 
     private static ShellRegistry testRegistry() {
-        return new ShellRegistry(new Emitter() {
+        return new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 // events are forwarded synchronously to the registered frontend
             }
-        });
+        }));
     }
 
     @Nested

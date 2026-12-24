@@ -15,8 +15,8 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.Usage;
@@ -36,7 +36,7 @@ public class SessionUsageReporter {
     private final Path workdir;
     private final UsageTracker usageTracker;
     private final QuotaSnapshotStore quotaStore;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final Supplier<String> currentSessionId;
     private final String sessionId;
     private final Supplier<ChatSettings> chatSettings;
@@ -52,7 +52,7 @@ public class SessionUsageReporter {
     public SessionUsageReporter(
             final UsageTracker usageTracker,
             final QuotaSnapshotStore quotaStore,
-            final Emitter emitter,
+            final EventSender emitter,
             final Supplier<String> currentSessionId,
             final String sessionId,
             final Supplier<ChatSettings> chatSettings,

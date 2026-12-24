@@ -8,7 +8,6 @@ package io.yupiik.ia.agent.bestie.configuration;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
-import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationFiles.LOCAL;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationFiles.identity;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationMerger.SCHEMA_HINT;
 
@@ -62,16 +61,31 @@ public class BestieConfigurationService {
     private final PrettyJsonMapper prettyMapper;
     private final BestieRuntimeConfiguration runtime;
     private final BestieConfigurationFiles files;
+    private final BestieJournal journal;
     private final BestieConfigurationMerger merger = new BestieConfigurationMerger();
 
     public BestieConfigurationService(
             final BestieProductProfile profile, final JsonMapper mapper, final BestieRuntimeConfiguration runtime) {
+        this(
+                profile,
+                mapper,
+                runtime,
+                profile == null ? null : new BestieJournal(profile.home().resolve("state/journal")));
+    }
+
+    public BestieConfigurationService(
+            final BestieProductProfile profile,
+            final JsonMapper mapper,
+            final BestieRuntimeConfiguration runtime,
+            final BestieJournal journal) {
+        this.journal = profile == null ? null : journal.newView();
         this.profile = profile;
         this.mapper = mapper;
         this.documents = new BestieConfigurationDocument(mapper);
         this.prettyMapper = new PrettyJsonMapper(mapper);
         this.runtime = runtime;
-        this.files = profile == null ? null : new BestieConfigurationFiles(profile, documents);
+        this.files =
+                profile == null ? null : new BestieConfigurationFiles(profile, documents, journal.configurationLock());
     }
 
     /** Trusted bootstrap/runtime data, never an API response. Snapshot below is the redacted projection. */
@@ -850,12 +864,11 @@ public class BestieConfigurationService {
     }
 
     private <T> T withWriter(final Write<T> write) {
-        final var journal = new BestieJournal(profile.home().resolve("state/journal"));
         // Gate first: foreground admission and cooperating configuration publication have one order,
-        // including when another process owns the runtime. Never acquire LOCAL before this gate.
+        // including when another process owns the runtime. Never acquire the configuration lock before this gate.
         try (final var admission = new ServiceAdmissionGate(profile.home(), journal, mapper).exclusive()) {
             admission.verify();
-            LOCAL.lock();
+            files.local.lock();
             try {
                 privateDirectory(profile.home());
                 final var lockPath = profile.home().resolve("configuration.lock");
@@ -871,7 +884,7 @@ public class BestieConfigurationService {
                     return write.execute(journal);
                 }
             } finally {
-                LOCAL.unlock();
+                files.local.unlock();
             }
         } catch (final IOException e) {
             throw new UncheckedIOException("Cannot save Bestie configuration", e);

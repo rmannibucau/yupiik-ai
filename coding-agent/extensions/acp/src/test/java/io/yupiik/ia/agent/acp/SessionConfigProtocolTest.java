@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
 import io.yupiik.ia.agent.core.io.Stderr;
@@ -355,10 +356,10 @@ class SessionConfigProtocolTest {
                 lines.add(line);
             }
         };
-        private final ShellRegistry shells = new ShellRegistry(new Emitter() {
+        private final ShellRegistry shells = new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         private volatile Predicate<ChatSettings> accept = settings -> true;
         private volatile Runnable beforePromptDecode = () -> {};
         private final Path cwd = Path.of(System.getProperty("java.io.tmpdir")).toAbsolutePath();

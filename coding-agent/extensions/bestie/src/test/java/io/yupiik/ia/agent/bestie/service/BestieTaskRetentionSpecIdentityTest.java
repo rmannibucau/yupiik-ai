@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.bootstrap.BestieControllerProducer;
@@ -16,13 +17,13 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.TerminalTransitio
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessionTiming;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessions;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
@@ -106,8 +107,8 @@ class BestieTaskRetentionSpecIdentityTest {
             assertNotEquals(records.fingerprint(candidate), records.fingerprint(persisted));
             assertEquals(records.specFingerprint(admitted), records.specFingerprint(persisted));
 
-            try (final var adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF)) {
+            try (final var adapter =
+                    testAdapter(knowledge, records, support.clock(), () -> BestieKnowledgeService.Mode.OFF)) {
                 final var pin = knowledge.pin(
                         KnowledgeRecords.transaction(),
                         "task-pin",
@@ -129,7 +130,8 @@ class BestieTaskRetentionSpecIdentityTest {
                         (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                         new SecretRedactor(
                                 new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                                new SecretSessionModes()));
+                                new SecretSessionModes()),
+                        new BestieExecutions());
                 final String sessionId;
                 final String sourceId;
                 try (final var session =

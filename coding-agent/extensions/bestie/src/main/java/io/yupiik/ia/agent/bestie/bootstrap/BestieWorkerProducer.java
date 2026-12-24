@@ -32,6 +32,7 @@ import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.runtime.BestieAdmissionAuthority;
 import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
 import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundRoutes;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskLearningSetup;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessions;
@@ -331,7 +332,8 @@ public class BestieWorkerProducer {
             final JsonMapper mapper,
             final Clock clock,
             final BestieConfigurationService configuration,
-            final SecretRedactor redactor) {
+            final SecretRedactor redactor,
+            final BestieExecutions executions) {
         return new BestieTaskSessions(
                 records,
                 knowledge,
@@ -341,7 +343,8 @@ public class BestieWorkerProducer {
                 mapper,
                 clock,
                 new BestieTaskLearningSetup(configuration::resolve, store.dir(), clock),
-                redactor);
+                redactor,
+                executions);
     }
 
     private <T> T withAuthority(

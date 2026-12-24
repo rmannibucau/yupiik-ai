@@ -24,7 +24,6 @@ import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
@@ -157,20 +156,6 @@ public final class SessionRuntime {
 
     public Sandbox sandbox() {
         return sandbox;
-    }
-
-    public CanonicalKnowledgeAccess.Selection knowledgeSelection() {
-        return systemPromptBuilder == null
-                ? CanonicalKnowledgeAccess.Selection.legacy()
-                : systemPromptBuilder.knowledgeSelection();
-    }
-
-    /** Capture on the submitting/controller thread, before confirmation callbacks or executor dispatch. */
-    public CanonicalKnowledgeAccess.Turn knowledgeTurn(final String session, final String turn) {
-        if (closed.get()) {
-            throw new IllegalStateException("Session is closed");
-        }
-        return knowledgeSelection().turn(session, turn);
     }
 
     public Path workdir() {

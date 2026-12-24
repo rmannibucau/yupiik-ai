@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -231,6 +232,34 @@ public final class CoordinatorBlobStore {
         return unlinkParts(prepareCleanup(false, Set.of()), max);
     }
 
+    /** Detached hint only: unverified references can veto work, never authorize an unlink. */
+    boolean possibleOrphanParts() throws IOException {
+        final var access = access();
+        final var candidates = partNames(access, partsExist(access));
+        scanReferences(access, candidates, false, false, Set.of());
+        return !candidates.isEmpty();
+    }
+
+    /** Under the writer fence, prove liveness again and yield only between unlinks. */
+    boolean sweepRoutineParts(final int max, final boolean progressed, final BooleanSupplier shouldYield)
+            throws IOException {
+        final var access = access();
+        access.directory(blobs);
+        final var candidates = partNames(access, partsExist(access));
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        scanReferences(access, candidates, true, false, Set.of());
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        if (progressed && shouldYield.getAsBoolean()) {
+            return true;
+        }
+        return unlinkParts(new PurgeCleanup(access, candidates, true), max, progressed, shouldYield)
+                .pending();
+    }
+
     /** Drains all unreferenced parts and persists the unlinks before the journal records purge completion. */
     public void finishPurge() throws IOException {
         finishPurge(preparePurge(Set.of()));
@@ -254,6 +283,21 @@ public final class CoordinatorBlobStore {
         if (!haveParts && !finishingPurge) {
             return null;
         }
+        final var candidates = partNames(access, haveParts);
+        if (!finishingPurge) {
+            // Unverified references can veto deletion, never authorize it.
+            final var possibleOrphans = new HashSet<>(candidates);
+            scanReferences(access, possibleOrphans, false, false, Set.of());
+            if (possibleOrphans.isEmpty()) {
+                return null;
+            }
+        }
+        // A purge verifies dependencies even when no part files were found.
+        scanReferences(access, candidates, true, finishingPurge && candidates.isEmpty(), selected);
+        return new PurgeCleanup(access, candidates, haveParts);
+    }
+
+    private Set<String> partNames(final Access access, final boolean haveParts) throws IOException {
         final var candidates = new HashSet<String>();
         if (haveParts) {
             try (final var files = Files.newDirectoryStream(parts)) {
@@ -269,44 +313,38 @@ public final class CoordinatorBlobStore {
                 throw failure.getCause();
             }
         }
-        if (!finishingPurge) {
-            // Check the cheap no-op case first. Unverified references can only veto deletion.
-            final var possibleOrphans = new HashSet<>(candidates);
-            scanReferences(access, possibleOrphans, false, false, Set.of());
-            if (possibleOrphans.isEmpty()) {
-                return null;
-            }
-        }
-        // Establish liveness from verified logical bytes before unlinking anything. A purge
-        // verifies all dependencies even if no part files were found (a dependency may be missing).
-        // Unknown blob names remain journal preparation holds. They cannot prevent a purge
-        // that has no part files to unlink, but must veto any attempt at part reclamation.
-        scanReferences(access, candidates, true, finishingPurge && candidates.isEmpty(), selected);
-        return new PurgeCleanup(access, candidates, haveParts);
+        return candidates;
     }
 
     private long unlinkParts(final PurgeCleanup cleanup, final int max) throws IOException {
+        return unlinkParts(cleanup, max, false, () -> false).bytes();
+    }
+
+    private record PartSweep(long bytes, boolean pending) {}
+
+    private PartSweep unlinkParts(
+            final PurgeCleanup cleanup, final int max, final boolean progressed, final BooleanSupplier shouldYield)
+            throws IOException {
         if (cleanup == null) {
-            return 0;
+            return new PartSweep(0, false);
         }
         // A purge may have removed a reference but failed to sync the directory. Make the
         // current live set durable before unlinking any part a pre-crash blob might reference.
         sync(blobs);
         long bytes = 0;
         int removed = 0;
-        for (final var name : cleanup.candidates()) {
-            final var path = parts.resolve(name);
+        final var candidates = cleanup.candidates().iterator();
+        while (candidates.hasNext() && removed < max && (!(progressed || removed > 0) || !shouldYield.getAsBoolean())) {
+            final var path = parts.resolve(candidates.next());
             final var size = cleanup.access().file(path);
             Files.delete(path);
             bytes += size;
-            if (++removed == max) {
-                break;
-            }
+            removed++;
         }
         if (cleanup.haveParts()) {
             sync(parts); // Also retry a prior failed sync after the last candidate was unlinked.
         }
-        return bytes;
+        return new PartSweep(bytes, candidates.hasNext());
     }
 
     private void scanReferences(

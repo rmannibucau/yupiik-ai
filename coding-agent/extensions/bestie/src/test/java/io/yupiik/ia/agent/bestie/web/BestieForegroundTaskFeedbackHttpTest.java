@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
@@ -13,12 +14,12 @@ import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundCommand;
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundFrontend;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.runtime.BestieExecutions;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundOwnership;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundRoutes;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundSessions;
@@ -29,6 +30,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -165,8 +167,7 @@ class BestieForegroundTaskFeedbackHttpTest {
                 }
             }));
             final var tool = new BestieTaskTool(mapper, () -> management, () -> owner);
-            try (final var adapter = new BestieKnowledgeAdapter(
-                            configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
                     final var client = new ChatClient(configuration, mapper, providers, clock, null) {
                         @Override
                         public ChatResult chat(
@@ -206,10 +207,10 @@ class BestieForegroundTaskFeedbackHttpTest {
                             };
                         }
                     }) {
-                final var emitter = new Emitter() {
+                final var emitter = new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {}
-                };
+                });
                 final var factory = new SessionRuntimeFactory(
                         new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         bus,
@@ -246,7 +247,6 @@ class BestieForegroundTaskFeedbackHttpTest {
                         (id, generation, selected, access) -> factory.createForegroundManaged(
                                 id,
                                 client,
-                                access,
                                 "",
                                 List.of(tool),
                                 List.of(tool),
@@ -266,7 +266,8 @@ class BestieForegroundTaskFeedbackHttpTest {
                         store,
                         (id, generation) -> true,
                         clock,
-                        routes);
+                        routes,
+                        new BestieExecutions());
                 final var frontend = new BestieForegroundFrontend(
                         sessions,
                         new TurnRunner(

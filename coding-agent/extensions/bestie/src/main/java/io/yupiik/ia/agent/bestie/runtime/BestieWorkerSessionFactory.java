@@ -36,7 +36,6 @@ import io.yupiik.ia.agent.core.llm.ChatRoutes;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.TaskTransportQualification;
 import io.yupiik.ia.agent.core.maven.TaskMavenKnowledgeTool;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.SandboxPaths;
@@ -107,7 +106,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
     private final BestieScratch scratch;
     private final List<EmbeddedTool> tools;
     private final JsonMapper mapper;
-    private final BestieKnowledgeAdapter.BoundAccess knowledge;
+    private final BestieKnowledgeAdapter.Snapshot knowledge;
     private final WorkerRouteQualification qualification;
     private final BestieWorkerCredentials credentials;
     private final AtomicBoolean used = new AtomicBoolean();
@@ -131,7 +130,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             final BestieScratch scratch,
             final List<EmbeddedTool> tools,
             final JsonMapper mapper,
-            final BestieKnowledgeAdapter.BoundAccess knowledge) {
+            final BestieKnowledgeAdapter.Snapshot knowledge) {
         this(sessions, client, configuration, providers, scratch, tools, mapper, knowledge, null);
     }
 
@@ -143,7 +142,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             final BestieScratch scratch,
             final List<EmbeddedTool> tools,
             final JsonMapper mapper,
-            final BestieKnowledgeAdapter.BoundAccess knowledge,
+            final BestieKnowledgeAdapter.Snapshot knowledge,
             final WorkerRouteQualification qualification) {
         this(
                 sessions,
@@ -166,7 +165,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             final BestieScratch scratch,
             final List<EmbeddedTool> tools,
             final JsonMapper mapper,
-            final BestieKnowledgeAdapter.BoundAccess knowledge,
+            final BestieKnowledgeAdapter.Snapshot knowledge,
             final WorkerRouteQualification qualification,
             final BestieWorkerCredentials credentials) {
         this.sessions = Objects.requireNonNull(sessions);
@@ -648,9 +647,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 }
             };
             final var access = transcript.access();
-            final var knowledgeSelection = CanonicalKnowledgeAccess.Selection.canonicalRequired(transcript);
-            final var prompt = new PinnedPrompt(
-                    workspace, selection, pin.systemPrompt(), pin.agentPrompt(), access, knowledgeSelection);
+            final var prompt =
+                    new PinnedPrompt(workspace, selection, pin.systemPrompt(), pin.agentPrompt(), access, id);
             final var selectedTools = new ArrayList<>(tools.stream()
                     .filter(t -> pin.tools().contains(t.name()))
                     .filter(t -> !TaskDefinition.Enrichment.isScopedTool(t.name()))
@@ -691,7 +689,6 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                             prompt,
                             profiles,
                             budget::tool,
-                            knowledgeSelection,
                             pin.tools().contains(ARTIFACT_OUTPUT) ? output : null,
                             toolEvidence,
                             null,
@@ -850,16 +847,16 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
     private static final class PinnedPrompt extends SystemPromptBuilder {
         private final ChatSettings selection;
         private final String prose;
-        private final BestieKnowledgeAdapter.BoundAccess knowledge;
+        private final BestieKnowledgeAdapter.Snapshot knowledge;
 
         private PinnedPrompt(
                 final Path workspace,
                 final ChatSettings selection,
                 final String system,
                 final String agent,
-                final BestieKnowledgeAdapter.BoundAccess knowledge,
-                final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
-            super(workspace, knowledgeSelection);
+                final BestieKnowledgeAdapter.Snapshot knowledge,
+                final String sessionId) {
+            super(workspace, sessionId);
             this.selection = selection;
             this.prose = system + "\n" + agent;
             this.knowledge = knowledge;

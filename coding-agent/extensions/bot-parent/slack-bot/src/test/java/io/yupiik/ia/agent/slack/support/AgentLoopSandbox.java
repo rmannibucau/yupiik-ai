@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.mcp.WebSearchManager;
@@ -160,14 +161,14 @@ public abstract class AgentLoopSandbox implements Sandbox {
                     new UsageTracker(providers, chat, new ContextWindowCache(configuration, json, clock), clock);
             final var todos = new InMemoryTodoStore();
             final var events = new CopyOnWriteArrayList<AgentEvent>();
-            final var emitter = new Emitter() {
+            final var emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (event instanceof AgentEvent agentEvent) {
                         events.add(agentEvent);
                     }
                 }
-            };
+            });
             final var agents = new AgentProvider(configuration);
             final var system = new SystemPromptBuilder(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),

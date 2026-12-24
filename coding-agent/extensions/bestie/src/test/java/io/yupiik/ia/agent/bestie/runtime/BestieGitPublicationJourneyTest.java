@@ -4,6 +4,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpsConfigurator;
@@ -59,6 +60,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -137,10 +139,10 @@ class BestieGitPublicationJourneyTest {
     private static final String REF = "refs/heads/topic";
     private static final Pattern AUTHORIZATION =
             Pattern.compile("(?i)(Bearer|Basic)\\s+[^\\s\\\"'<>]+|synthetic-[a-zA-Z0-9-]+");
-    private static final Emitter DISCARD = new Emitter() {
+    private static final EventSender DISCARD = new EventSender(new Emitter() {
         @Override
         public <T> void emit(final T event) {}
-    };
+    });
 
     @TempDir
     private Path root;
@@ -496,9 +498,9 @@ class BestieGitPublicationJourneyTest {
                     false,
                     true,
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
+            adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF);
             store = new FileSessionStore(configuration, mapper, clock);
+            final var executions = new BestieExecutions();
             final var taskSessions = new BestieTaskSessions(
                     records,
                     knowledge,
@@ -510,7 +512,8 @@ class BestieGitPublicationJourneyTest {
                     (run, route) -> new LearningSources.Setup("test-only", "1", policy, true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    executions);
             final var core = new SessionRuntimeFactory(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
@@ -528,7 +531,8 @@ class BestieGitPublicationJourneyTest {
                     null,
                     null,
                     mapper,
-                    DISCARD,
+                    BestieExecutionTestSupport.forwardTo(
+                            event -> BestieExecutionTestSupport.dispatch(executions, event)),
                     clock,
                     new PrecisionDurationMarkerProvider(),
                     new BackoffSleeper(),
@@ -922,7 +926,8 @@ class BestieGitPublicationJourneyTest {
                                         && models.contains(type.getActualTypeArguments()[0]))
                                 || bean.type() == JsonMapper.class
                                 || bean.type() == Configuration.class
-                                || bean.type() == Emitter.class;
+                                || bean.type() == RuntimeContainer.class
+                                || bean.type() == EventSender.class;
                     }
 
                     @Override

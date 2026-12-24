@@ -34,6 +34,7 @@ import io.yupiik.ia.agent.core.configuration.OptimizeConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.optimize.AfterToolExecutionEvent;
 import io.yupiik.ia.agent.core.optimize.BeforeToolExecutionEvent;
 import io.yupiik.ia.agent.core.optimize.GenericOutputProcessor;
@@ -108,12 +109,12 @@ class ToolExecutionServiceTest {
         final var configuration = baseline;
         return new ToolExecutionService(
                 configuration,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         // no-op
                     }
-                },
+                }),
                 List.of(new GenericOutputProcessor(configuration)));
     }
 
@@ -164,14 +165,14 @@ class ToolExecutionServiceTest {
             final var order = new ArrayList<String>();
             final var service = new ToolExecutionService(
                             baseline,
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {
                                     if (event instanceof ToolExecutionPrepare) {
                                         order.add("prepare");
                                     }
                                 }
-                            },
+                            }),
                             List.of())
                     .withTaskReservation(() -> order.add("preflight"), null, () -> order.add("admit"));
             service.beforeAttempt();
@@ -189,14 +190,14 @@ class ToolExecutionServiceTest {
             final var evidence = new TaskToolEvidence();
             final var service = new ToolExecutionService(
                             baseline,
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {
                                     if (event instanceof ToolExecutionPrepare) {
                                         active.set(false);
                                     }
                                 }
-                            },
+                            }),
                             List.of())
                     .withTaskReservation(() -> assertTrue(active.get()), evidence, () -> {
                         if (!active.get()) {
@@ -271,12 +272,12 @@ class ToolExecutionServiceTest {
             final var configuration = baseline;
             final var service = new ToolExecutionService(
                     configuration,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             events.add(event);
                         }
-                    },
+                    }),
                     List.of());
             try (final var sandbox = new SessionSandbox(
                     configuration.sandbox(),
@@ -352,10 +353,10 @@ class ToolExecutionServiceTest {
                         null);
                 final var service = new ToolExecutionService(
                         configuration,
-                        new Emitter() {
+                        new EventSender(new Emitter() {
                             @Override
                             public <T> void emit(final T event) {}
-                        },
+                        }),
                         List.of());
                 try (final var sandbox = new SessionSandbox(
                         configuration.sandbox(),
@@ -502,12 +503,12 @@ class ToolExecutionServiceTest {
             final var events = new ArrayList<Object>();
             final var service = new ToolExecutionService(
                     baseline,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             events.add(event);
                         }
-                    },
+                    }),
                     List.of());
             final var result = service.execute(tool("test", null), Map.of(), context(List.of()));
             assertFalse(result.success());
@@ -536,14 +537,14 @@ class ToolExecutionServiceTest {
         void diagnosticObserverFailureDoesNotLeakIntoToolResult() {
             final var service = new ToolExecutionService(
                     baseline,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof AgentEvent.ToolDiagnostic diagnostic) {
                                 throw new IllegalStateException(diagnostic.detail());
                             }
                         }
-                    },
+                    }),
                     List.of());
             assertEquals(
                     "MCP tool test failed",
@@ -573,14 +574,14 @@ class ToolExecutionServiceTest {
             final var fatal = new LinkageError("fatal preparation failure");
             final var service = new ToolExecutionService(
                     baseline,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof ToolExecutionPrepare) {
                                 throw fatal;
                             }
                         }
-                    },
+                    }),
                     List.of());
             assertSame(
                     fatal,
@@ -669,12 +670,12 @@ class ToolExecutionServiceTest {
             final var configuration = baseline;
             final var service = new ToolExecutionService(
                     configuration,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     List.of(new GenericOutputProcessor(configuration)));
             final var output = "kept line 0\nkept line 1\n".repeat(50);
             final var reports = new ArrayList<String>();
@@ -693,12 +694,12 @@ class ToolExecutionServiceTest {
             final var configuration = baseline;
             final var service = new ToolExecutionService(
                     configuration,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             // no-op
                         }
-                    },
+                    }),
                     List.of(new GenericOutputProcessor(configuration)));
             final var output = "line\n".repeat(50);
             final var reports = new ArrayList<String>();
@@ -918,12 +919,12 @@ class ToolExecutionServiceTest {
             final CodingAgentConfiguration configuration, final List<OutputProcessor> processors) {
         return new ToolExecutionService(
                 configuration,
-                new Emitter() {
+                new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         // no-op
                     }
-                },
+                }),
                 processors);
     }
 
@@ -954,12 +955,12 @@ class ToolExecutionServiceTest {
             final var configuration = baseline;
             final var result = new ToolExecutionService(
                             configuration,
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {
                                     // no-op
                                 }
-                            },
+                            }),
                             List.of(new GenericOutputProcessor(configuration)))
                     .execute(new EditFileTool(), Map.of("oldString", "x", "newString", "y"), context(reports));
             assertFalse(result.success(), result.output());
@@ -989,7 +990,7 @@ class ToolExecutionServiceTest {
             final var configuration = baseline;
             final var service = new ToolExecutionService(
                     configuration,
-                    new Emitter() {
+                    new EventSender(new Emitter() {
                         @Override
                         public <T> void emit(final T event) {
                             if (event instanceof BeforeToolExecutionEvent
@@ -999,7 +1000,7 @@ class ToolExecutionServiceTest {
                                         "observer boom: " + event.getClass().getSimpleName());
                             }
                         }
-                    },
+                    }),
                     List.of(new GenericOutputProcessor(configuration)));
             final var output = "some bash output";
             final var reports = new ArrayList<String>();

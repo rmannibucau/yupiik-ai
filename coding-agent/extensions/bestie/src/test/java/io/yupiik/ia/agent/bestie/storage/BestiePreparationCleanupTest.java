@@ -80,6 +80,7 @@ class BestiePreparationCleanupTest {
         assertEquals(history.sequence(), result.preparations().revision());
         assertTrue(result.preparations().deleted().isEmpty());
         assertTrue(result.preparations().blocked().isEmpty(), "Codec holds are not preparation holds");
+        assertFalse(result.pending(), "Corruption waits for the regular scan, not a batch continuation");
         assertTrue(Files.exists(orphan));
         assertEquals("corrupt history", Files.readString(historicalBlob));
 
@@ -100,7 +101,10 @@ class BestiePreparationCleanupTest {
                 Instant.EPOCH.plusSeconds(1),
                 journal.sweepStorage(rules, Instant.EPOCH, 128).nextBackupExpiry());
         final var orphan = prepare(home, "uncommitted bytes");
-        final var result = journal.maintainStorage(rules, Instant.EPOCH.plusSeconds(1), 128);
+        final var sweep = journal.sweepStorage(rules, Instant.EPOCH.plusSeconds(1), 128);
+        final var result = sweep.preparations().deleted().isEmpty() && sweep.pending()
+                ? journal.maintainStorage(rules, Instant.EPOCH.plusSeconds(1), 128)
+                : sweep.preparations();
         assertEquals(Set.of(orphan.getFileName().toString()), result.deleted());
         assertTrue(result.blocked().isEmpty());
         assertFalse(Files.exists(orphan));
@@ -109,6 +113,111 @@ class BestiePreparationCleanupTest {
         assertTrue(after.exclusions().containsAll(backup.digests()));
         assertArrayEquals(
                 "live safety".getBytes(UTF_8), journal.readBlob(source.digests().getFirst()));
+    }
+
+    @Test
+    void detachedNoOpDoesNotAskForAWriterAndAPositivePlanDefersOnBusy(@TempDir final Path home) throws Exception {
+        final var journal = new BestieJournal(home);
+        final var before = journal.snapshot();
+        final var rules = RetentionRules.defaults();
+        final var background = journal.forMaintenance(() -> true);
+        final var empty = background.sweepStorage(before, rules, Instant.EPOCH, 128);
+        assertFalse(empty.pending());
+        assertEquals(before.revision(), empty.preparations().revision());
+
+        final var orphan = prepare(home, "untracked");
+        final var busy = assertThrows(
+                BestieJournal.JournalException.class, () -> background.sweepStorage(before, rules, Instant.EPOCH, 128));
+        assertEquals("busy", busy.code());
+        assertTrue(Files.exists(orphan));
+        assertEquals(before, journal.snapshot());
+    }
+
+    @Test
+    void stalePlanCannotReclaimAPreparationNowOwnedBySafety(@TempDir final Path home) throws Exception {
+        final var journal = new BestieJournal(home);
+        final var before = journal.snapshot();
+        final var orphan = prepare(home, "later committed");
+        journal.commit("safety", before.revision(), "effect-receipt", "safety", "later committed".getBytes(UTF_8));
+
+        final var stale = journal.sweepStorage(before, RetentionRules.defaults(), Instant.EPOCH, 128);
+        assertTrue(stale.pending());
+        assertTrue(stale.preparations().deleted().isEmpty());
+        assertTrue(Files.exists(orphan));
+        assertFalse(journal.sweepStorage(RetentionRules.defaults(), Instant.EPOCH, 128)
+                .pending());
+    }
+
+    @Test
+    void untrackedContentIdentityIsRecheckedBeforePublishingDisposal(@TempDir final Path home) throws Exception {
+        final var normal = new BestieJournal(home);
+        final var before = normal.snapshot();
+        final var orphan = prepare(home, "original preparation");
+        final var changed = new AtomicBoolean();
+        final var journal = new BestieJournal(home, path -> {
+            if (path.equals(home.getParent()) && changed.compareAndSet(false, true)) {
+                Files.writeString(orphan, "different bytes at the same name");
+            }
+        });
+
+        assertThrows(
+                BestieJournal.JournalException.class,
+                () -> journal.sweepStorage(before, RetentionRules.defaults(), Instant.EPOCH, 128));
+        assertTrue(changed.get());
+        assertEquals("different bytes at the same name", Files.readString(orphan));
+        assertEquals(before, normal.snapshot());
+    }
+
+    @Test
+    void slowFirstAtomicItemMakesProgressAndLeavesAContinuation(@TempDir final Path home) throws Exception {
+        final var normal = new BestieJournal(home);
+        final var before = normal.snapshot();
+        final var first = prepare(home, "one");
+        final var second = prepare(home, "two");
+        final var waited = new AtomicBoolean();
+        final var journal = new BestieJournal(home, path -> {
+            if (path.equals(home.resolve("blobs")) && waited.compareAndSet(false, true)) {
+                try {
+                    Thread.sleep(60); // Deliberately exceed the 50 ms budget inside the first item.
+                } catch (final InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
+                }
+            }
+        });
+        final var rules = RetentionRules.defaults();
+        final var batch = journal.sweepStorage(before, rules, Instant.EPOCH, 128);
+        assertTrue(waited.get());
+        assertTrue(batch.pending());
+        assertEquals(1, batch.preparations().deleted().size());
+        assertNotEquals(Files.exists(first), Files.exists(second));
+
+        final var continuation = normal.sweepStorage(rules, Instant.EPOCH, 128);
+        assertFalse(continuation.pending());
+        assertEquals(1, continuation.preparations().deleted().size());
+        assertFalse(Files.exists(first));
+        assertFalse(Files.exists(second));
+    }
+
+    @Test
+    void executionPendingYieldsAfterTheFirstAtomicItem(@TempDir final Path home) throws Exception {
+        final var normal = new BestieJournal(home);
+        final var before = normal.snapshot();
+        final var first = prepare(home, "first pending");
+        final var second = prepare(home, "second pending");
+        final var pending = new AtomicBoolean();
+        final var journal = new BestieJournal(home, path -> {
+            if (path.equals(home.resolve("blobs"))) {
+                pending.set(true); // Arrives during the first atomic item's durability work.
+            }
+        });
+        final var rules = RetentionRules.defaults();
+        final var batch = journal.forMaintenance(pending::get).sweepStorage(before, rules, Instant.EPOCH, 128);
+        assertTrue(batch.pending());
+        assertEquals(1, batch.preparations().deleted().size());
+        assertTrue(pending.get());
+        assertNotEquals(Files.exists(first), Files.exists(second));
+        assertFalse(normal.sweepStorage(rules, Instant.EPOCH, 128).pending());
     }
 
     @Test

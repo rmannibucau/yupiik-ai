@@ -56,7 +56,7 @@ class ManagedHttpsInvocationTest {
             });
             final var two = threads.submit(() -> {
                 assertTrue(start.await(5, SECONDS));
-                return new ManagedHttpsEvidence(new BestieJournal(directory))
+                return new ManagedHttpsEvidence(journal.newView())
                         .begin(otherBinding, grant)
                         .isPresent();
             });

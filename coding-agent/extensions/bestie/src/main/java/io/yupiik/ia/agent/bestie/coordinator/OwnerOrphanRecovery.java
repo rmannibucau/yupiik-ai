@@ -29,7 +29,7 @@ public final class OwnerOrphanRecovery {
     private OwnerOrphanRecovery() {}
 
     public static Map<String, Object> check(final Path home, final String run, final long generation) {
-        return exchange(home, run, generation, false, "", "");
+        return exchange(home, null, run, generation, false, "", "");
     }
 
     public static Map<String, Object> apply(
@@ -37,7 +37,23 @@ public final class OwnerOrphanRecovery {
         if (!ACCEPTANCE.equals(acceptance) || !exact(token)) {
             return blocked("Exact check token and explicit verified-cleanup acceptance required");
         }
-        return exchange(home, run, generation, true, token, acceptance);
+        return exchange(home, null, run, generation, true, token, acceptance);
+    }
+
+    public static Map<String, Object> check(final ServiceAdmissionGate gate, final String run, final long generation) {
+        return exchange(gate.home(), gate, run, generation, false, "", "");
+    }
+
+    public static Map<String, Object> apply(
+            final ServiceAdmissionGate gate,
+            final String run,
+            final long generation,
+            final String token,
+            final String acceptance) {
+        if (!ACCEPTANCE.equals(acceptance) || !exact(token)) {
+            return blocked("Exact check token and explicit verified-cleanup acceptance required");
+        }
+        return exchange(gate.home(), gate, run, generation, true, token, acceptance);
     }
 
     static boolean exact(final String value) {
@@ -58,6 +74,7 @@ public final class OwnerOrphanRecovery {
 
     private static Map<String, Object> exchange(
             final Path home,
+            final ServiceAdmissionGate gate,
             final String run,
             final long generation,
             final boolean apply,
@@ -70,7 +87,9 @@ public final class OwnerOrphanRecovery {
         try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
             ServiceAdmissionGate.privatePath(home, true);
             final var client = new ServiceControlClient(
-                    new ServiceAdmissionGate(home, new BestieJournal(home.resolve("state/journal")), mapper));
+                    gate != null
+                            ? gate
+                            : new ServiceAdmissionGate(home, new BestieJournal(home.resolve("state/journal")), mapper));
             final var payload =
                     mapper.toBytes(List.of(apply ? APPLY : CHECK, acceptance, token, run, Long.toString(generation)));
             final var reply =

@@ -27,6 +27,7 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -339,14 +340,14 @@ class SubagentRunnerRetentionTest {
                 closedHistories.incrementAndGet();
             }
         };
-        final Emitter emitter = new Emitter() {
+        final EventSender emitter = new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {
                 if (event instanceof AgentEvent agentEvent) {
                     events.add(agentEvent);
                 }
             }
-        };
+        });
         final var toolRegistry = new ToolRegistry(null) {
             @Override
             public List<EmbeddedTool> tools() {

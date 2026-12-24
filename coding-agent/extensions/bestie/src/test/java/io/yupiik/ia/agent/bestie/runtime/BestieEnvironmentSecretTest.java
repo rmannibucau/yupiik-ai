@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -14,7 +15,6 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
@@ -25,7 +25,6 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
-import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
@@ -45,6 +44,7 @@ import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
@@ -53,7 +53,6 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
@@ -126,7 +125,8 @@ class BestieEnvironmentSecretTest {
                                                 .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                             }
 
                             @Override
@@ -166,8 +166,7 @@ class BestieEnvironmentSecretTest {
                     Instant.parse("2099-01-01T00:00:00Z").toEpochMilli())));
             final var registry = new SecretRegistry(null, List.of(), null, List.of());
             final var redactor = new SecretRedactor(registry, null);
-            try (final var adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
+            try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
                 final var pin = knowledge.pin(
                         KnowledgeRecords.transaction(),
                         "task-pin",
@@ -202,7 +201,8 @@ class BestieEnvironmentSecretTest {
                         mapper,
                         clock,
                         (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
-                        redactor);
+                        redactor,
+                        new BestieExecutions());
                 Files.writeString(
                         directory.resolve("configuration.json"), "{\"bestie\":{\"learning\":{\"enabled\":true}}}");
                 final var profile = new BestieProductProfile(
@@ -222,7 +222,8 @@ class BestieEnvironmentSecretTest {
                                 mapper,
                                 new BestieRuntimeConfiguration(
                                         configuration.storageHome(), configuration.memory(), configuration.skills())),
-                        profile);
+                        profile,
+                        new BestieExecutions());
                 final var settings = new ChatSettings("p", "m", null, null);
                 // Discovered after constructing the boundary, with characters escaped by JSON serialization.
                 final var secret = "runtime-\"inventory\\secret\n" + UUID.randomUUID();
@@ -230,14 +231,11 @@ class BestieEnvironmentSecretTest {
                     registry.registerMandatoryValues(secret);
                     final var text = "visible " + secret;
                     session.evidenceAppender(session.id()).accept(SessionEntry.of(1, "user", text, null, null));
-                    final var child = session.child("runtime-child", "child-turn", "untrusted-policy");
-                    try (final var history = children.open(new SubagentSessionHook.Origin(
-                            session.id(),
-                            "runtime-child",
-                            "child-turn",
-                            directory,
-                            settings,
-                            CanonicalKnowledgeAccess.Selection.canonicalRequired(child)))) {
+                    final var child = session.child("runtime-child", "child-turn");
+                    try (final var history = children.open(
+                            new SubagentSessionHook.Origin(
+                                    session.id(), "runtime-child", "child-turn", directory, settings, null),
+                            child)) {
                         history.append(SessionEntry.of(2, "user", text, null, null));
                         history.append(SessionEntry.of(
                                 3,
@@ -259,14 +257,11 @@ class BestieEnvironmentSecretTest {
                                 null,
                                 "display",
                                 Map.of("nested", List.of(Map.of(secret, text)))));
-                        final var grandchild = child.child("runtime-grandchild", "grand-turn", "untrusted-policy");
-                        try (final var nested = children.open(new SubagentSessionHook.Origin(
-                                "runtime-child",
-                                "runtime-grandchild",
-                                "grand-turn",
-                                directory,
-                                settings,
-                                CanonicalKnowledgeAccess.Selection.canonicalRequired(grandchild)))) {
+                        final var grandchild = child.child("runtime-grandchild", "grand-turn");
+                        try (final var nested = children.open(
+                                new SubagentSessionHook.Origin(
+                                        "runtime-child", "runtime-grandchild", "grand-turn", directory, settings, null),
+                                grandchild)) {
                             nested.append(SessionEntry.of(6, "user", text, null, null));
                             ((SessionInvocationEvidence) child)
                                     .appendInvocation(
@@ -381,7 +376,8 @@ class BestieEnvironmentSecretTest {
                                                 .startsWith("io.yupiik.fusion.json.serialization.JsonCodec<")
                                         || bean.type() == JsonMapper.class
                                         || bean.type() == Configuration.class
-                                        || bean.type() == Emitter.class;
+                                        || bean.type() == RuntimeContainer.class
+                                        || bean.type() == EventSender.class;
                             }
 
                             @Override
@@ -460,12 +456,9 @@ class BestieEnvironmentSecretTest {
                     },
                     () -> vault,
                     mapper);
-            final Emitter emitter = new Emitter() {
-                @Override
-                public <T> void emit(final T event) {
-                    /* Never log credentials, argv, events or pins. */
-                }
-            };
+            final var executions = new BestieExecutions();
+            final var emitter = BestieExecutionTestSupport.forwardTo(
+                    event -> BestieExecutionTestSupport.dispatch(executions, event));
             final var core = new SessionRuntimeFactory(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
@@ -580,8 +573,7 @@ class BestieEnvironmentSecretTest {
             };
             final var selected = new BashTool(emitter, null);
             assertEquals(BashTool.class, selected.getClass(), "Actual builtin, no proxy or replacement implementation");
-            try (final var adapter = new BestieKnowledgeAdapter(
-                    configuration, knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
+            try (final var adapter = testAdapter(knowledge, records, clock, () -> BestieKnowledgeService.Mode.OFF)) {
                 final var sources = new LearningSources(records, mapper);
                 final var store = new FileSessionStore(configuration, mapper, clock);
                 final var taskSessions = new BestieTaskSessions(
@@ -593,7 +585,8 @@ class BestieEnvironmentSecretTest {
                         mapper,
                         clock,
                         (run, route) -> new LearningSources.Setup("test-only", "1", policy, true, false),
-                        redactor);
+                        redactor,
+                        executions);
                 final var workers = new BestieWorkerComposition(
                         core,
                         client,

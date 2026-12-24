@@ -22,9 +22,9 @@ import io.yupiik.ia.agent.core.agent.SubagentRunner;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.SessionEntry;
@@ -85,7 +85,8 @@ class TaskToolEvidenceChildControlTest {
         assertTrue(fixture.call(fixture.spawn, Map.of("task", "child")).success());
         final var childExecution = fixture.child.bind(fixture.context.usage(), fixture.context.sandbox());
         assertSame(fixture.service, childExecution.tools());
-        final var childTurn = fixture.child.knowledge().turn("child", "turn");
+        final var childTurn = "turn";
+        final var childEvidence = new Authority(new TurnToolResources());
         final var childContext = new ToolContext(
                 "child",
                 "id",
@@ -106,11 +107,11 @@ class TaskToolEvidenceChildControlTest {
                 null,
                 null,
                 null,
-                childTurn.selection(),
                 childTurn,
+                childEvidence,
                 null,
                 null,
-                childExecution.forTurn(childTurn, "child"));
+                childExecution.forTurn(childTurn, "child", childEvidence));
         childExecution.tools().beforeAttempt();
         assertTrue(childExecution
                 .tools()
@@ -134,7 +135,7 @@ class TaskToolEvidenceChildControlTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing-execution", "legacy", "optional", "missing-turn"})
+    @ValueSource(strings = {"missing-execution", "legacy", "missing-evidence", "missing-turn"})
     void successfulExactReturnsWithoutMandatoryBoundAuthorityRetainDebt(
             final String scenario, final JsonMapper mapper) {
         final var fixture = new Fixture(mapper, scenario);
@@ -232,21 +233,19 @@ class TaskToolEvidenceChildControlTest {
             registry = new SubagentRegistry(configuration, providers);
             service = new ToolExecutionService(
                             configuration,
-                            new Emitter() {
+                            new EventSender(new Emitter() {
                                 @Override
                                 public <T> void emit(final T event) {}
-                            },
+                            }),
                             List.of())
                     .withTaskReservation(reservations::incrementAndGet, evidence);
             final var usage = new UsageTracker(providers, null, null, Clock.systemUTC());
             final var sandbox = new DisabledSandbox(root);
-            final var pin = "legacy".equals(scenario)
-                    ? CanonicalKnowledgeAccess.Selection.legacy()
-                    : CanonicalKnowledgeAccess.Selection.canonicalRequired(
-                            new Authority(!"optional".equals(scenario), new TurnToolResources()));
-            final var turn = "missing-turn".equals(scenario) ? null : pin.turn("parent", "task");
-            final var selection = turn == null ? pin : turn.selection();
-            final var execution = new SubagentExecution(new ChatClient() {}, service, usage, pin, sandbox);
+            final var turn = "missing-turn".equals(scenario) || "legacy".equals(scenario) ? null : "task";
+            final var authority = "legacy".equals(scenario) || "missing-evidence".equals(scenario)
+                    ? null
+                    : new Authority(new TurnToolResources());
+            final var execution = new SubagentExecution(new ChatClient() {}, service, usage, sandbox);
             context = new ToolContext(
                     "parent",
                     null,
@@ -267,11 +266,11 @@ class TaskToolEvidenceChildControlTest {
                     null,
                     null,
                     null,
-                    selection,
                     turn,
+                    authority,
                     null,
                     evidence,
-                    "missing-execution".equals(scenario) ? null : execution.forTurn(turn, "parent"));
+                    "missing-execution".equals(scenario) ? null : execution.forTurn(turn, "parent", authority));
             final var runner =
                     new SubagentRunner(
                             new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
@@ -323,34 +322,10 @@ class TaskToolEvidenceChildControlTest {
         }
     }
 
-    private record Authority(boolean requiresExplicitTurn, TurnToolResources toolResources)
-            implements CanonicalKnowledgeAccess.Access, SessionEvidence {
-        @Override
-        public void checkActive() {}
-
-        @Override
-        public CanonicalKnowledgeAccess.Access turn(final String session, final String turn) {
-            return new Authority(requiresExplicitTurn, new TurnToolResources());
-        }
-
-        @Override
-        public CanonicalKnowledgeAccess.Access child(final String session, final String turn, final String policy) {
-            return new Authority(requiresExplicitTurn, new TurnToolResources());
-        }
-
+    private record Authority(TurnToolResources toolResources) implements SessionEvidence {
         @Override
         public Consumer<SessionEntry> evidenceAppender(final String session) {
             return entry -> {};
-        }
-
-        @Override
-        public String memory(final boolean global, final Path workdir) {
-            return "";
-        }
-
-        @Override
-        public String write(final boolean global, final String fact, final Path workdir) {
-            return "denied";
         }
     }
 }

@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.runtime;
 
+import static io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeTestSupport.testAdapter;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpsConfigurator;
@@ -42,6 +43,7 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -214,7 +216,7 @@ class TaskBudgetDispatchAcceptanceTest {
                                         control::cancelled,
                                         null,
                                         null,
-                                        scope.runtime().knowledgeSelection().turn(scope.sessionId(), "invocation"));
+                                        "invocation");
                     }
                     Files.writeString(
                             home.resolve(launch.runId() + ".result"),
@@ -461,12 +463,12 @@ class TaskBudgetDispatchAcceptanceTest {
             this.configuration = configuration;
             final var providers = new ProviderManager(configuration, mapper);
             client = new ChatClient(configuration, mapper, providers, Clock.systemUTC(), null);
-            final Emitter emitter = new Emitter() {
+            final EventSender emitter = new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     events.add(event);
                 }
-            };
+            });
             final var sessions = new SessionRuntimeFactory(
                     new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
@@ -496,8 +498,7 @@ class TaskBudgetDispatchAcceptanceTest {
                     null);
             final var records = new KnowledgeRecords(journal, mapper);
             final var service = new BestieKnowledgeService(records);
-            adapter = new BestieKnowledgeAdapter(
-                    configuration, service, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.REVIEW);
+            adapter = testAdapter(service, records, Clock.systemUTC(), () -> BestieKnowledgeService.Mode.REVIEW);
             // Empty canonical pin: no publication, imported knowledge, or paid qualification is implied.
             // The pin destination must match the factory's provider/account/endpoint fingerprint.
             final var digestFactory = new BestieWorkerSessionFactory(
@@ -542,7 +543,8 @@ class TaskBudgetDispatchAcceptanceTest {
                     (run, route) -> new LearningSources.Setup("tasks", "1", policy, true, false),
                     new SecretRedactor(
                             new SecretRegistry(configuration, List.of(), new SecretVault(), List.of()),
-                            new SecretSessionModes()));
+                            new SecretSessionModes()),
+                    new BestieExecutions());
             factory = new BestieWorkerSessionFactory(
                     sessions,
                     client,

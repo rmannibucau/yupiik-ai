@@ -65,6 +65,10 @@ public final class InboxService {
         return new InboxService(journal, mapper, clock, sanitizer, maxAge);
     }
 
+    public InboxService forMaintenance(final BestieJournal maintenance) {
+        return new InboxService(maintenance, mapper, clock, sanitizer, retention);
+    }
+
     private InboxService(
             final BestieJournal journal,
             final JsonMapper mapper,

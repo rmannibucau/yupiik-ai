@@ -529,7 +529,7 @@ class BestieForegroundJoinedJourneyTest {
         private KnowledgePolicy.Destination destination;
         private String root;
         private String expectedSkill;
-        private BestieKnowledgeAdapter.BoundAccess freshConsumer;
+        private BestieKnowledgeAdapter.Snapshot freshConsumer;
         private final AtomicInteger requests = new AtomicInteger();
         private final AtomicInteger closedClients = new AtomicInteger();
         private final AtomicInteger rootRounds = new AtomicInteger();

@@ -17,7 +17,6 @@ package io.yupiik.ia.agent.core.shell;
 
 import static java.util.stream.Collectors.toSet;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
@@ -40,12 +39,12 @@ import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
-import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryCompactor;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
@@ -114,7 +113,7 @@ public class SessionRuntimeFactory {
     private final StructuralCodeGraph structuralCodeGraph;
     private final SnapshotStore snapshotStore;
     private final JsonMapper mapper;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final Clock clock;
     private final PrecisionDurationMarkerProvider precisionDurationMarker;
     private final BackoffSleeper backoffSleeper;
@@ -142,7 +141,7 @@ public class SessionRuntimeFactory {
             final StructuralCodeGraph structuralCodeGraph,
             final SnapshotStore snapshotStore,
             final JsonMapper mapper,
-            final Emitter emitter,
+            final EventSender emitter,
             final Clock clock,
             final PrecisionDurationMarkerProvider precisionDurationMarker,
             final BackoffSleeper backoffSleeper,
@@ -264,7 +263,6 @@ public class SessionRuntimeFactory {
             SystemPromptBuilder prompt,
             AgentProvider profiles,
             Runnable reserveTool,
-            CanonicalKnowledgeAccess.Selection knowledgeSelection,
             ArtifactOutput artifactOutput,
             TaskToolEvidence toolEvidence,
             Runnable finalToolAdmission,
@@ -274,20 +272,10 @@ public class SessionRuntimeFactory {
                 final SystemPromptBuilder prompt,
                 final AgentProvider profiles,
                 final Runnable reserveTool,
-                final CanonicalKnowledgeAccess.Selection knowledgeSelection,
                 final ArtifactOutput artifactOutput,
                 final TaskToolEvidence toolEvidence,
                 final Runnable finalToolAdmission) {
-            this(
-                    client,
-                    prompt,
-                    profiles,
-                    reserveTool,
-                    knowledgeSelection,
-                    artifactOutput,
-                    toolEvidence,
-                    finalToolAdmission,
-                    null);
+            this(client, prompt, profiles, reserveTool, artifactOutput, toolEvidence, finalToolAdmission, null);
         }
 
         public TaskRuntimeWiring(
@@ -295,10 +283,9 @@ public class SessionRuntimeFactory {
                 final SystemPromptBuilder prompt,
                 final AgentProvider profiles,
                 final Runnable reserveTool,
-                final CanonicalKnowledgeAccess.Selection knowledgeSelection,
                 final ArtifactOutput artifactOutput,
                 final TaskToolEvidence toolEvidence) {
-            this(client, prompt, profiles, reserveTool, knowledgeSelection, artifactOutput, toolEvidence, null);
+            this(client, prompt, profiles, reserveTool, artifactOutput, toolEvidence, null);
         }
 
         public TaskRuntimeWiring(
@@ -306,18 +293,8 @@ public class SessionRuntimeFactory {
                 final SystemPromptBuilder prompt,
                 final AgentProvider profiles,
                 final Runnable reserveTool,
-                final CanonicalKnowledgeAccess.Selection knowledgeSelection,
                 final ArtifactOutput artifactOutput) {
-            this(client, prompt, profiles, reserveTool, knowledgeSelection, artifactOutput, null);
-        }
-
-        public TaskRuntimeWiring(
-                final ChatClient client,
-                final SystemPromptBuilder prompt,
-                final AgentProvider profiles,
-                final Runnable reserveTool,
-                final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
-            this(client, prompt, profiles, reserveTool, knowledgeSelection, null);
+            this(client, prompt, profiles, reserveTool, artifactOutput, null);
         }
 
         public TaskRuntimeWiring(
@@ -325,17 +302,10 @@ public class SessionRuntimeFactory {
                 final SystemPromptBuilder prompt,
                 final AgentProvider profiles,
                 final Runnable reserveTool) {
-            this(client, prompt, profiles, reserveTool, CanonicalKnowledgeAccess.Selection.legacy());
+            this(client, prompt, profiles, reserveTool, null);
         }
 
         public TaskRuntimeWiring {
-            Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
-            if (knowledgeSelection.canonicalRequired()
-                            != prompt.knowledgeSelection().canonicalRequired()
-                    || knowledgeSelection.access()
-                            != prompt.knowledgeSelection().access()) {
-                throw new IllegalArgumentException("Task prompt and tools must share the same knowledge pin");
-            }
             Objects.requireNonNull(client);
             Objects.requireNonNull(prompt);
             Objects.requireNonNull(profiles);
@@ -372,35 +342,21 @@ public class SessionRuntimeFactory {
                 taskRoot,
                 task,
                 wiring,
-                wiring == null ? CanonicalKnowledgeAccess.capture(configuration) : wiring.knowledgeSelection());
+                false,
+                task != null,
+                List.of());
     }
 
     /** Already expanded immutable persona prose, never an agent/model/tool lookup. */
     public SessionRuntime createForegroundConversation(
-            final String sessionId,
-            final Path workdir,
-            final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
-            final String persona) {
-        return createForeground(
-                sessionId,
-                workdir,
-                client,
-                knowledgeSelection,
-                persona,
-                List.of(),
-                List.of(),
-                null,
-                () -> {},
-                null,
-                false);
+            final String sessionId, final Path workdir, final ChatClient client, final String persona) {
+        return createForeground(sessionId, workdir, client, persona, List.of(), List.of(), null, () -> {}, null, false);
     }
 
     /** Explicit owner ceiling, separate from persona selection. Only final known local read implementations. */
     public SessionRuntime createForegroundReadOnly(
             final String sessionId,
             final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
             final String persona,
             final List<EmbeddedTool> tools,
             final TaskSandboxPolicy policy,
@@ -408,54 +364,33 @@ public class SessionRuntimeFactory {
         if (policy.mode() != AgentMode.PLAN) {
             throw new IllegalArgumentException("Foreground read-only requires PLAN");
         }
-        return createForegroundLocal(
-                sessionId, client, knowledgeSelection, persona, tools, policy, authorizeTool, null);
+        return createForegroundLocal(sessionId, client, persona, tools, policy, authorizeTool, null);
     }
 
     /** Exact synchronous local implementations only. No shell, network, integrations or delegation. */
     public SessionRuntime createForegroundLocal(
             final String sessionId,
             final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
             final String persona,
             final List<EmbeddedTool> tools,
             final TaskSandboxPolicy policy,
             final Runnable authorizeTool,
             final TaskToolEvidence evidence) {
         return createForegroundLocal(
-                sessionId,
-                client,
-                knowledgeSelection,
-                persona,
-                tools,
-                List.of(),
-                policy,
-                authorizeTool,
-                evidence,
-                false);
+                sessionId, client, persona, tools, List.of(), policy, authorizeTool, evidence, false);
     }
 
     /** Explicit delegation opt-in, limited to exact local and subagent tools under a mandatory task ceiling. */
     public SessionRuntime createForegroundDelegating(
             final String sessionId,
             final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
             final String persona,
             final List<EmbeddedTool> tools,
             final TaskSandboxPolicy policy,
             final Runnable authorizeTool,
             final TaskToolEvidence evidence) {
         return createForegroundLocal(
-                sessionId,
-                client,
-                knowledgeSelection,
-                persona,
-                tools,
-                List.of(),
-                policy,
-                authorizeTool,
-                evidence,
-                true);
+                sessionId, client, persona, tools, List.of(), policy, authorizeTool, evidence, true);
     }
 
     /**
@@ -467,7 +402,6 @@ public class SessionRuntimeFactory {
     public SessionRuntime createForegroundManaged(
             final String sessionId,
             final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledge,
             final String persona,
             final List<EmbeddedTool> tools,
             final List<EmbeddedTool> controllerTools,
@@ -498,22 +432,12 @@ public class SessionRuntimeFactory {
                     "Foreground managed tools require explicit non-shadowing BUILD bindings");
         }
         return createForegroundLocal(
-                sessionId,
-                client,
-                knowledge,
-                persona,
-                boundTools,
-                controls,
-                policy,
-                authorizeTool,
-                evidence,
-                delegating);
+                sessionId, client, persona, boundTools, controls, policy, authorizeTool, evidence, delegating);
     }
 
     private SessionRuntime createForegroundLocal(
             final String sessionId,
             final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
             final String persona,
             final List<EmbeddedTool> tools,
             final List<EmbeddedTool> controllerTools,
@@ -557,7 +481,6 @@ public class SessionRuntimeFactory {
                 sessionId,
                 policy.workspace(),
                 client,
-                knowledgeSelection,
                 persona,
                 tools,
                 controllerTools,
@@ -571,7 +494,6 @@ public class SessionRuntimeFactory {
             final String sessionId,
             final Path workdir,
             final ChatClient client,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
             final String persona,
             final List<EmbeddedTool> tools,
             final List<EmbeddedTool> controllerTools,
@@ -579,10 +501,6 @@ public class SessionRuntimeFactory {
             final Runnable authorizeTool,
             final TaskToolEvidence evidence,
             final boolean delegating) {
-        if (!knowledgeSelection.canonicalRequired()
-                || !knowledgeSelection.access().requiresExplicitTurn()) {
-            throw new IllegalArgumentException("Foreground conversation requires explicit canonical turns");
-        }
         if (configuration.hooks() != null
                 && configuration.hooks().hooks() != null
                 && !configuration.hooks().hooks().isEmpty()) {
@@ -601,7 +519,7 @@ public class SessionRuntimeFactory {
                         null,
                         secretRedactor,
                         workdir,
-                        knowledgeSelection) {
+                        sessionId) {
                     @Override
                     public String build(final String input, final AgentConfiguration agent) {
                         if (agent != null) {
@@ -630,42 +548,15 @@ public class SessionRuntimeFactory {
                             if (policy == null) {
                                 throw new IllegalStateException("Foreground conversation has no tools");
                             }
-                            knowledgeSelection.checkActive();
                         },
-                        knowledgeSelection,
                         null,
                         evidence,
-                        () -> {
-                            knowledgeSelection.checkActive();
-                            authorizeTool.run();
-                        }),
-                knowledgeSelection,
+                        authorizeTool),
                 policy != null && !delegating,
                 delegating,
                 List.copyOf(controllerTools));
     }
 
-    /** Regular runtime with an explicit immutable knowledge pin. */
-    public SessionRuntime create(
-            final String sessionKey,
-            final String sessionId,
-            final ToolRegistry sessionTools,
-            final Path workdir,
-            final Boolean sandboxOverride,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
-        return create(
-                sessionKey, sessionId, sessionTools, workdir, sandboxOverride, null, null, null, knowledgeSelection);
-    }
-
-    public SessionRuntime create(
-            final String sessionKey,
-            final String sessionId,
-            final Path workdir,
-            final Boolean sandboxOverride,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
-        return create(sessionKey, sessionId, toolRegistry, workdir, sandboxOverride, knowledgeSelection);
-    }
-
     private SessionRuntime create(
             final String sessionKey,
             final String sessionId,
@@ -675,70 +566,17 @@ public class SessionRuntimeFactory {
             final SandboxConfiguration taskRoot,
             final TaskSandboxPolicy task,
             final TaskRuntimeWiring wiring,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
-        return create(
-                sessionKey,
-                sessionId,
-                sessionTools,
-                workdir,
-                sandboxOverride,
-                taskRoot,
-                task,
-                wiring,
-                knowledgeSelection,
-                false,
-                task != null || knowledgeSelection.canonicalRequired());
-    }
-
-    private SessionRuntime create(
-            final String sessionKey,
-            final String sessionId,
-            final ToolRegistry sessionTools,
-            final Path workdir,
-            final Boolean sandboxOverride,
-            final SandboxConfiguration taskRoot,
-            final TaskSandboxPolicy task,
-            final TaskRuntimeWiring wiring,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
-            final boolean foregroundLocal,
-            final boolean bindSubagentExecution) {
-        return create(
-                sessionKey,
-                sessionId,
-                sessionTools,
-                workdir,
-                sandboxOverride,
-                taskRoot,
-                task,
-                wiring,
-                knowledgeSelection,
-                foregroundLocal,
-                bindSubagentExecution,
-                List.of());
-    }
-
-    private SessionRuntime create(
-            final String sessionKey,
-            final String sessionId,
-            final ToolRegistry sessionTools,
-            final Path workdir,
-            final Boolean sandboxOverride,
-            final SandboxConfiguration taskRoot,
-            final TaskSandboxPolicy task,
-            final TaskRuntimeWiring wiring,
-            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
             final boolean foregroundLocal,
             final boolean bindSubagentExecution,
             final List<EmbeddedTool> controllerTools) {
-        Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId is required");
         }
         if (wiring != null && wiring.artifactOutput() != null && task == null) {
             throw new IllegalArgumentException("Artifact output authority requires an admitted task runtime");
         }
-        if (!knowledgeSelection.canonicalRequired() && CanonicalKnowledgeAccess.installed(configuration)) {
-            throw new IllegalStateException("Canonical runtime requires an explicit knowledge authority pin");
+        if (emitter != null) {
+            emitter.emit(new RuntimeAdmissionEvent(configuration, sessionId));
         }
         final var chatClient = wiring == null ? this.chatClient : wiring.client();
         final var agentProvider = wiring == null ? this.agentProvider : wiring.profiles();
@@ -780,7 +618,7 @@ public class SessionRuntimeFactory {
             final var contextManager = new ContextManager(configuration, usage, compactionCoordinator, wiring == null);
             final var memoryCompactor = new MemoryCompactor(
                     chatClient, configuration, memoryStore, providerManager, usage, emitter, sessionId);
-            final var memoryExtractor = wiring != null || knowledgeSelection.canonicalRequired()
+            final var memoryExtractor = wiring != null
                     ? null
                     : new MemoryExtractor(
                             chatClient,
@@ -811,8 +649,10 @@ public class SessionRuntimeFactory {
                             mavenRepositoryKnowledge,
                             secretRedactor,
                             workdir,
-                            knowledgeSelection);
-            systemPromptBuilder.attachSession(sessionId);
+                            sessionId);
+            if (wiring != null) {
+                systemPromptBuilder.attachSession(sessionId);
+            }
             final var executions = wiring == null
                     ? toolExecutionService
                     : wiring.finalToolAdmission() == null
@@ -863,13 +703,7 @@ public class SessionRuntimeFactory {
                     sandbox,
                     wiring == null ? null : wiring.artifactOutput());
             if (bindSubagentExecution) {
-                loop.subagentExecution(new SubagentExecution(
-                        chatClient,
-                        executions,
-                        usage,
-                        systemPromptBuilder.knowledgeSelection(),
-                        sandbox,
-                        controllerTools));
+                loop.subagentExecution(new SubagentExecution(chatClient, executions, usage, sandbox, controllerTools));
             }
             // bounded initialization telemetry: mark the runtime wiring window so pre-first-request
             // startup is decomposable (runtime creation -> model resolution -> prompt build -> initial prompt)
@@ -1125,7 +959,7 @@ public class SessionRuntimeFactory {
         this.notificationService = null;
     }
 
-    private void emitPhase(final Emitter emitter, final String sessionId, final String name, final Path workdir) {
+    private void emitPhase(final EventSender emitter, final String sessionId, final String name, final Path workdir) {
         if (emitter != null) {
             emitter.emit(new AgentEvent.Phase(name, sessionId, workdir));
         }

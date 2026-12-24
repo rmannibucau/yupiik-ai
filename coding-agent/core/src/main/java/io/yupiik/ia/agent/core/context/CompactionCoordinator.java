@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.core.context;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent.CompactionPass;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
@@ -28,6 +27,7 @@ import io.yupiik.ia.agent.core.configuration.ProviderCompactionConfiguration;
 import io.yupiik.ia.agent.core.configuration.SummarizerConfiguration;
 import io.yupiik.ia.agent.core.context.CompactionResult.Mode;
 import io.yupiik.ia.agent.core.context.SpeculativeCompaction.Candidate;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.CompactionStartingEvent;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.HookResult;
@@ -156,7 +156,7 @@ public class CompactionCoordinator {
     private final ChatClient chatClient;
     private final UsageTracker usageTracker;
     private final ProviderManager providerManager;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final String sessionId;
     private final BackoffSleeper backoffSleeper;
     private final boolean pinnedRoute;
@@ -168,7 +168,7 @@ public class CompactionCoordinator {
             final ChatClient chatClient,
             final UsageTracker usageTracker,
             final ProviderManager providerManager,
-            final Emitter emitter,
+            final EventSender emitter,
             final String sessionId,
             final BackoffSleeper backoffSleeper,
             final Path workdir) {
@@ -189,7 +189,7 @@ public class CompactionCoordinator {
             final ChatClient chatClient,
             final UsageTracker usageTracker,
             final ProviderManager providerManager,
-            final Emitter emitter,
+            final EventSender emitter,
             final String sessionId,
             final BackoffSleeper backoffSleeper,
             final Path workdir,
@@ -212,7 +212,7 @@ public class CompactionCoordinator {
             final ChatClient chatClient,
             final UsageTracker usageTracker,
             final ProviderManager providerManager,
-            final Emitter emitter,
+            final EventSender emitter,
             final String sessionId,
             final BackoffSleeper backoffSleeper,
             final Path workdir,

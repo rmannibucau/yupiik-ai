@@ -15,9 +15,9 @@
  */
 package io.yupiik.ia.agent.core.tools.builtin;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.TodoUpdatedEvent;
 import io.yupiik.ia.agent.core.events.hooks.EventContextBuilder;
@@ -39,10 +39,10 @@ import java.util.stream.Collectors;
 @ApplicationScoped
 public class WriteTodoTool implements EmbeddedTool {
 
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final EventContextBuilder contextBuilder;
 
-    public WriteTodoTool(final Emitter emitter, final EventContextBuilder contextBuilder) {
+    public WriteTodoTool(final EventSender emitter, final EventContextBuilder contextBuilder) {
         this.emitter = emitter;
         this.contextBuilder = contextBuilder;
     }

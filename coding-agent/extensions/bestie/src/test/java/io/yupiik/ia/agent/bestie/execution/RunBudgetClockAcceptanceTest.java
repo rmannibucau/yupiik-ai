@@ -83,7 +83,9 @@ class RunBudgetClockAcceptanceTest {
 
     @Test
     void concurrentDuplicateSettlementsAcrossIndependentLedgersDoNotRefundTwice() throws Exception {
-        final var ledger = ledger("2026-11-28T12:00:00Z");
+        final var journal = new BestieJournal(root);
+        final var clock = Clock.fixed(Instant.parse("2026-11-28T12:00:00Z"), ZoneOffset.UTC);
+        final var ledger = new RunBudgetLedger(journal, clock);
         ledger.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 10, 1000, 1000));
         ledger.open("open", "run", new RunBudgetLedger.Limits("2099-01-01T00:00:00Z", 1, 10, 1000, 1000, 10));
         ledger.pinMonetaryLimits(
@@ -96,11 +98,11 @@ class RunBudgetClockAcceptanceTest {
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var first = executor.submit(() -> {
                 assertTrue(start.await(5, TimeUnit.SECONDS));
-                return ledger("2026-11-28T12:00:00Z").settleRequest("settle-a", "run", "first", 3, 2);
+                return new RunBudgetLedger(journal.newView(), clock).settleRequest("settle-a", "run", "first", 3, 2);
             });
             final var duplicate = executor.submit(() -> {
                 assertTrue(start.await(5, TimeUnit.SECONDS));
-                return ledger("2026-11-28T12:00:00Z").settleRequest("settle-b", "run", "first", 3, 2);
+                return new RunBudgetLedger(journal.newView(), clock).settleRequest("settle-b", "run", "first", 3, 2);
             });
             start.countDown();
             assertEquals(first.get(5, TimeUnit.SECONDS), duplicate.get(5, TimeUnit.SECONDS));

@@ -15,12 +15,12 @@
  */
 package io.yupiik.ia.agent.core.permissions;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.BashPermissionsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandPermissionConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.HookResult;
 import io.yupiik.ia.agent.core.events.PermissionDeniedEvent;
@@ -44,7 +44,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 public class PermissionService {
     private final CodingAgentConfiguration configuration;
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final BashRulesRegistry bashRulesRegistry;
     /**
      * SPI customizing the automatic permission-anchor selection of a bash command when
@@ -101,13 +101,13 @@ public class PermissionService {
     }
 
     public PermissionService(
-            final CodingAgentConfiguration configuration, final Emitter emitter, final Path projectDir) {
+            final CodingAgentConfiguration configuration, final EventSender emitter, final Path projectDir) {
         this(configuration, emitter, null, projectDir);
     }
 
     public PermissionService(
             final CodingAgentConfiguration configuration,
-            final Emitter emitter,
+            final EventSender emitter,
             final BashRulesRegistry bashRulesRegistry,
             final Path projectDir) {
         this(configuration, emitter, bashRulesRegistry, List.of(), projectDir);
@@ -116,7 +116,7 @@ public class PermissionService {
     /** Full constructor: session services created by the runtime factory pass the shared registry + SPI beans. */
     public PermissionService(
             final CodingAgentConfiguration configuration,
-            final Emitter emitter,
+            final EventSender emitter,
             final BashRulesRegistry bashRulesRegistry,
             final List<PermissionGrantingMatcherService> grantingMatchers,
             final Path projectDir) {

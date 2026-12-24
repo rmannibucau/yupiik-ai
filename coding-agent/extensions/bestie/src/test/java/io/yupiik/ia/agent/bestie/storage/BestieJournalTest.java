@@ -459,12 +459,13 @@ class BestieJournalTest {
     }
 
     @Test
-    void concurrentIndependentInstancesReturnOneCommittedReceipt() throws Exception {
+    void concurrentIndependentViewsReturnOneCommittedReceipt() throws Exception {
         final var state = temporary.toRealPath().resolve("state");
+        final var journal = new BestieJournal(state);
         try (final var executor = Executors.newFixedThreadPool(8)) {
             final var operations = new ArrayList<Callable<BestieJournal.Entry>>();
             for (int i = 0; i < 32; i++) {
-                operations.add(() -> new BestieJournal(state).commit("same", 0, "run", "run1", new byte[] {1, 2, 3}));
+                operations.add(() -> journal.newView().commit("same", 0, "run", "run1", new byte[] {1, 2, 3}));
             }
             for (final var result : executor.invokeAll(operations)) {
                 assertEquals(1, result.get().sequence());

@@ -25,6 +25,7 @@ import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import java.io.IOException;
@@ -535,8 +536,8 @@ class CoordinatorWorkerReportTest {
                     rawPeer || receiptOnly ? TestBestieEmitter.DISCARD : heartbeatEmitter(heartbeatSignals));
         }
 
-        private static Emitter heartbeatEmitter(final Path signals) {
-            return new Emitter() {
+        private static EventSender heartbeatEmitter(final Path signals) {
+            return new EventSender(new Emitter() {
                 @Override
                 public <T> void emit(final T event) {
                     if (event instanceof WorkerOwnerObserved worker && worker.heartbeatAt() != null) {
@@ -551,7 +552,7 @@ class CoordinatorWorkerReportTest {
                         }
                     }
                 }
-            };
+            });
         }
 
         private CoordinatorModels.RunView execute(final String id) throws Exception {

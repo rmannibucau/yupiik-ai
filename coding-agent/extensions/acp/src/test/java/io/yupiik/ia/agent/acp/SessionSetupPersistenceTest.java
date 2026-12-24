@@ -27,6 +27,7 @@ import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
 import io.yupiik.ia.agent.core.io.Stderr;
@@ -112,10 +113,10 @@ class SessionSetupPersistenceTest {
         private final PipedInputStream input = new PipedInputStream(65536);
         private final PrintWriter writer = new PrintWriter(new PipedOutputStream(input), true);
         private final CompletableFuture<Void> done = new CompletableFuture<>();
-        private final ShellRegistry shells = new ShellRegistry(new Emitter() {
+        private final ShellRegistry shells = new ShellRegistry(new EventSender(new Emitter() {
             @Override
             public <T> void emit(final T event) {}
-        });
+        }));
         private volatile Predicate<ChatSettings> accept = ignored -> true;
         private volatile CompletableFuture<Boolean> turnCompletion;
         private final CountDownLatch turnEntered = new CountDownLatch(1);

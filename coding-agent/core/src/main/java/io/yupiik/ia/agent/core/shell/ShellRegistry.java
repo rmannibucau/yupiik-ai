@@ -15,11 +15,11 @@
  */
 package io.yupiik.ia.agent.core.shell;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
+import io.yupiik.ia.agent.core.event.EventSender;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -38,16 +38,16 @@ import java.util.function.Consumer;
  */
 @ApplicationScoped
 public class ShellRegistry {
-    private final Emitter emitter;
+    private final EventSender emitter;
     private final Map<String, Binding> shellsBySession = new ConcurrentHashMap<>();
     private volatile SubagentRegistry subagentRegistry;
     private volatile boolean isolateSubagents;
 
-    public ShellRegistry(final Emitter emitter) {
+    public ShellRegistry(final EventSender emitter) {
         this(emitter, null);
     }
 
-    public ShellRegistry(final Emitter emitter, final SubagentRegistry subagentRegistry) {
+    public ShellRegistry(final EventSender emitter, final SubagentRegistry subagentRegistry) {
         this.emitter = emitter;
         this.subagentRegistry = subagentRegistry;
     }

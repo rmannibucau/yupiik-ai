@@ -36,6 +36,7 @@ import io.yupiik.ia.agent.core.context.CompactionResult;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.events.ToolUsePreEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -166,7 +167,7 @@ class ToolDiagnosticIsolationTest {
                 final var providers = new ProviderManager(config, mapper);
                 final var store = new FileSessionStore(config, mapper, clock);
                 final var session = store.create();
-                final var emitter = new Emitter() {
+                final var emitter = new EventSender(new Emitter() {
                     @Override
                     public <T> void emit(final T event) {
                         if ("prepare".equals(failureStage) && event instanceof ToolExecutionPrepare) {
@@ -183,7 +184,7 @@ class ToolDiagnosticIsolationTest {
                             throw new IllegalStateException(diagnostic.detail());
                         }
                     }
-                };
+                });
                 final var tool = new EmbeddedTool() {
                     @Override
                     public String name() {

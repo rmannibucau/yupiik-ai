@@ -812,7 +812,8 @@ class BestieCoordinatorLearningScheduleTest {
                             new BestieLearningSchedule(live::get),
                             journal,
                             mapper,
-                            maintenance,
+                            pending -> new BestieController.MaintenanceActions(
+                                    maintenance, maintenance::nextDeadline, maintenance::compactOnStartup),
                             new ReportPrivacyService(
                                     journal,
                                     mapper,
