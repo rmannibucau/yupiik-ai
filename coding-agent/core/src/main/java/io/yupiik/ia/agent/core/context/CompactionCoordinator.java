@@ -25,6 +25,7 @@ import io.yupiik.ia.agent.core.configuration.CompactionLlmMode;
 import io.yupiik.ia.agent.core.configuration.GateConfiguration;
 import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
 import io.yupiik.ia.agent.core.configuration.ProviderCompactionConfiguration;
+import io.yupiik.ia.agent.core.configuration.SummarizerConfiguration;
 import io.yupiik.ia.agent.core.context.CompactionResult.Mode;
 import io.yupiik.ia.agent.core.context.SpeculativeCompaction.Candidate;
 import io.yupiik.ia.agent.core.events.CompactionStartingEvent;
@@ -68,7 +69,7 @@ import java.util.logging.Logger;
  * splits an assistant tool call from its results, re-anchoring on the previous summary when one
  * exists and replaying the last user message when the tail does not cover it. The summarizer
  * input is chunked to fit the summarizer model: the chunk cap derives from the usable window (or
- * an explicit {@code yca.compaction.summarizerChunkChars}), and when a call fails because the
+ * an explicit {@code compaction.summarizer.chunkChars}), and when a call fails because the
  * input is too large the cap is halved down to the configured floor and compaction retried. When
  * the summarizer eventually fails it degrades to a deterministic local truncation.
  *
@@ -364,7 +365,8 @@ public class CompactionCoordinator {
             final var routed = settings == null ? ChatSettings.EMPTY : settings;
             final var model = compactModelReference(routed);
             final var template = summaryRequest(model, configSystemPrompt(), "", routed);
-            final var chunkCap = effectiveChunkCap(model);
+            final var summarizer = resolvedSummarizer(routed);
+            final var chunkCap = effectiveChunkCap(model, summarizer);
             return Optional.of(new SpeculativeCompaction.Prepared(
                     from,
                     prefix,
@@ -372,9 +374,10 @@ public class CompactionCoordinator {
                     routed,
                     template,
                     chunkCap,
-                    effectiveDigestCap(model),
-                    singleRequestInputBudget(template),
-                    Math.max(1, summarizerMinChunkChars()),
+                    effectiveDigestCap(chunkCap, summarizer),
+                    effectiveToolOutputChars(summarizer),
+                    singleRequestInputBudget(template, summarizer),
+                    summarizer.minChunkChars(),
                     usageTracker == null ? 0 : usageTracker.estimateContext(messages, extraToolTokens)));
         } catch (final IllegalArgumentException e) {
             LOGGER.fine("Skipping speculative compaction: unsupported snapshot payload");
@@ -451,7 +454,7 @@ public class CompactionCoordinator {
         // speculative candidate and a foreground summary are generated from identical input semantics.
         final var input = summaryInput(source.prefix().subList(source.leadingSystemCount(), source.cutoff()));
         while (!cancelled.getAsBoolean()) {
-            final var chunks = chunkCompact(input.events(), chunkCap);
+            final var chunks = chunkCompact(input.events(), chunkCap, source.toolOutputCap());
             final var outcome = summarizeWithSingleRequest(
                     "speculative compaction",
                     configSystemPrompt(),
@@ -464,6 +467,7 @@ public class CompactionCoordinator {
                     true,
                     source.requestTemplate(),
                     source.digestCap(),
+                    source.toolOutputCap(),
                     chunkCap == source.chunkCap() ? source.singleRequestInputBudget() : 0);
             calls += outcome.calls();
             if (cancelled.getAsBoolean()) {
@@ -815,8 +819,11 @@ public class CompactionCoordinator {
             return localCompact(messages, force, urgent, settings);
         }
         final var summaryInput = summaryInput(messages.subList(from, boundary));
-        final var compactCfg = configuration.compaction();
-        var chunkCap = effectiveChunkCap(compactModelReference(settings));
+        final var summarizer = resolvedSummarizer(settings);
+        final var model = compactModelReference(settings);
+        var chunkCap = effectiveChunkCap(model, summarizer);
+        final var digestCap = effectiveDigestCap(chunkCap, summarizer);
+        final var toolOutputCap = effectiveToolOutputChars(summarizer);
         var halvings = 0;
         var lastSizeError = (String) null;
         // Nothing new to summarize: a repeated compaction over an already-fully-digested region (only a
@@ -847,28 +854,35 @@ public class CompactionCoordinator {
                     sessionId,
                     workdir));
         }
+        final var systemPrompt = configSystemPrompt();
+        final var turn = progress == null ? null : progress.turn();
+        final var template = summaryRequest(model, systemPrompt, "", settings)
+                .withContext(turn == null ? null : new ChatCompletionRequest.Context(turn, null));
+        final var inputBudget = singleRequestInputBudget(template, summarizer);
         Outcome outcome;
         while (true) {
-            final var chunks = chunkCompact(summaryInput.events(), chunkCap);
-            outcome = summarizeReducing(
+            final var chunks = chunkCompact(summaryInput.events(), chunkCap, toolOutputCap);
+            outcome = summarizeWithSingleRequest(
                     "compaction",
-                    configSystemPrompt(),
+                    systemPrompt,
                     summaryInput.events(),
                     chunks,
                     summaryInput.priorState(),
                     focus,
-                    halvings == 0,
                     cancelled,
                     settings,
                     false,
-                    progress == null ? null : progress.turn());
+                    template,
+                    digestCap,
+                    toolOutputCap,
+                    halvings == 0 ? inputBudget : 0);
             if (!outcome.sizeError()) {
                 break;
             }
             // a size-caused failure means the chunk cap is too optimistic for the effective model
             // window: halve it down to the floor and restart from the prior summary (the partial
             // digest was built at the wrong granularity and is discarded)
-            final var floor = Math.max(1, compactCfg.resolvedSummarizer().minChunkChars());
+            final var floor = summarizer.minChunkChars();
             lastSizeError = outcome.error();
             if (chunkCap <= floor) {
                 break;
@@ -894,7 +908,7 @@ public class CompactionCoordinator {
             out = ensureUnderWindow(
                     out, urgent || force ? usableWindowTokens() : compactionTriggerTokens(), force, digestIndex);
             if (halvings == 0
-                    && configuration.compaction().resolvedSummarizer().chunkChars() == 0
+                    && summarizer.chunkChars() == 0
                     && compactName(configuration.model().compact()) == null) {
                 emit(AgentEvent.Notice.compacted(
                         "Compacted the context in " + (outcome.calls() >= 1 ? outcome.calls() : 1)
@@ -1241,8 +1255,7 @@ public class CompactionCoordinator {
     }
 
     /** Renders a message for the summarizer input, capping tool outputs at the configured summarizer tool-output cap. */
-    private String renderForSummary(final Message m) {
-        final var cap = effectiveToolOutputChars();
+    private String renderForSummary(final Message m, final int cap) {
         final var content = str(m.content());
         final var truncated = content.length() > cap ? content.substring(0, cap) + " [truncated]" : content;
         if ("tool".equals(m.role())) {
@@ -1283,12 +1296,16 @@ public class CompactionCoordinator {
         return splice(arguments, cap);
     }
 
-    /** Flattens old compact messages into chunks, each bounded by the effective chunk cap. */
     List<String> chunkCompact(final List<Message> old, final int chunkCap) {
+        return chunkCompact(old, chunkCap, effectiveToolOutputChars());
+    }
+
+    /** Packs rendered history up to the chunk cap, keeping any individually oversized message intact. */
+    private List<String> chunkCompact(final List<Message> old, final int chunkCap, final int toolOutputCap) {
         final var chunks = new ArrayList<String>();
         final var current = new StringBuilder();
         for (final var m : old) {
-            final var line = renderForSummary(m) + '\n';
+            final var line = renderForSummary(m, toolOutputCap) + '\n';
             if (line.length() > chunkCap) {
                 if (!current.isEmpty()) {
                     chunks.add(current.toString());
@@ -1310,47 +1327,13 @@ public class CompactionCoordinator {
     }
 
     /**
-     * First tries one token-budgeted request when automatic chunks can be combined safely.
-     * Otherwise packs automatic batches against the same budget with the actual rolling digest.
-     * Size rejections fall back to the original chunks, then to the caller's halving recovery.
-     */
-    private Outcome summarizeReducing(
-            final String label,
-            final String systemPrompt,
-            final List<Message> events,
-            final List<String> chunks,
-            final String priorSummary,
-            final String focus,
-            final boolean allowSingleRequest,
-            final BooleanSupplier cancelled,
-            final ChatSettings settings,
-            final boolean quiet,
-            final TurnObservation.Correlation turn) {
-        final var model = compactModelReference(settings);
-        final var template = summaryRequest(model, systemPrompt, "", settings)
-                .withContext(turn == null ? null : new ChatCompletionRequest.Context(turn, null));
-        return summarizeWithSingleRequest(
-                label,
-                systemPrompt,
-                events,
-                chunks,
-                priorSummary,
-                focus,
-                cancelled,
-                settings,
-                quiet,
-                template,
-                effectiveDigestCap(model),
-                allowSingleRequest ? singleRequestInputBudget(template) : 0);
-    }
-
-    /**
      * Keep the existing model-specific output reserve and another 20% uncertainty margin, then
      * reserve the actual request's completion budget as well. This deliberately conservative bound
      * is only used for automatic batching, never to enlarge an explicit character cap.
      */
-    private int singleRequestInputBudget(final ChatCompletionRequest template) {
-        if (usageTracker == null || summarizerChunkChars() > 0) {
+    private int singleRequestInputBudget(
+            final ChatCompletionRequest template, final SummarizerConfiguration summarizer) {
+        if (usageTracker == null || summarizer.chunkChars() > 0) {
             return 0;
         }
         final var output = template.maxTokens() == null ? DEFAULT_SUMMARIZER_MAX_TOKENS : template.maxTokens();
@@ -1371,6 +1354,7 @@ public class CompactionCoordinator {
             final boolean quiet,
             final ChatCompletionRequest template,
             final int digestCap,
+            final int toolOutputCap,
             final int inputBudget) {
         if (inputBudget > 0 && !chunks.isEmpty()) {
             final var combined = List.of(String.join("", chunks));
@@ -1423,7 +1407,7 @@ public class CompactionCoordinator {
                         fallback.sizeError(),
                         fallback.transientFailure());
             }
-            final var units = summaryUnits(events);
+            final var units = summaryUnits(events, toolOutputCap);
             if (!units.isEmpty()) {
                 return summarizeReducing(
                         label,
@@ -1444,7 +1428,7 @@ public class CompactionCoordinator {
     }
 
     /** Render contiguous units without cutting a tool-call batch away from any of its results. */
-    private List<String> summaryUnits(final List<Message> events) {
+    private List<String> summaryUnits(final List<Message> events, final int toolOutputCap) {
         final var units = new ArrayList<String>();
         final var outstanding = new HashSet<String>();
         final var unit = new StringBuilder();
@@ -1459,7 +1443,7 @@ public class CompactionCoordinator {
             if ("tool".equals(message.role()) && !outstanding.remove(message.toolCallId())) {
                 return List.of();
             }
-            unit.append(renderForSummary(message)).append('\n');
+            unit.append(renderForSummary(message, toolOutputCap)).append('\n');
             if (outstanding.isEmpty()) {
                 units.add(unit.toString());
                 unit.setLength(0);
@@ -2054,28 +2038,17 @@ public class CompactionCoordinator {
         return configuration != null && configuration.compaction() != null;
     }
 
-    private int summarizerChunkChars() {
+    private SummarizerConfiguration resolvedSummarizer(final ChatSettings settings) {
+        if (providerManager != null) {
+            return providerManager.resolvedSummarizer(settings);
+        }
         return compactionConfigured()
-                ? configuration.compaction().resolvedSummarizer().chunkChars()
-                : 0;
-    }
-
-    private int summarizerMinChunkChars() {
-        return compactionConfigured()
-                ? configuration.compaction().resolvedSummarizer().minChunkChars()
-                : 12_000;
-    }
-
-    private int summarizerDigestChars() {
-        return compactionConfigured()
-                ? configuration.compaction().resolvedSummarizer().digestChars()
-                : 0;
-    }
-
-    private int summarizerToolOutputChars() {
-        return compactionConfigured()
-                ? configuration.compaction().resolvedSummarizer().toolOutputChars()
-                : 2_000;
+                ? configuration.compaction().resolvedSummarizer()
+                : new SummarizerConfiguration(
+                        SummarizerConfiguration.DEFAULT_CHUNK_CHARS,
+                        SummarizerConfiguration.DEFAULT_MIN_CHUNK_CHARS,
+                        SummarizerConfiguration.DEFAULT_DIGEST_CHARS,
+                        SummarizerConfiguration.DEFAULT_TOOL_OUTPUT_CHARS);
     }
 
     private int overflowSpliceChars() {
@@ -2096,11 +2069,15 @@ public class CompactionCoordinator {
     }
 
     int effectiveChunkCap(final String compactModel) {
-        final var explicit = summarizerChunkChars();
+        return effectiveChunkCap(compactModel, resolvedSummarizer(null));
+    }
+
+    private int effectiveChunkCap(final String compactModel, final SummarizerConfiguration summarizer) {
+        final var explicit = summarizer.chunkChars();
         if (explicit > 0) {
             return explicit;
         }
-        final var floor = Math.max(1, summarizerMinChunkChars());
+        final var floor = summarizer.minChunkChars();
         if (usageTracker == null) {
             return floor;
         }
@@ -2115,7 +2092,7 @@ public class CompactionCoordinator {
     }
 
     /**
-     * The effective rolling-digest cap: an explicit {@code yca.compaction.summarizerDigestChars}
+     * The effective rolling-digest cap: an explicit {@code compaction.summarizer.digestChars}
      * wins; otherwise half the chunk cap (the merge call then carries at most ~1.5x a chunk, well
      * inside the window for any chunk that fits).
      */
@@ -2124,16 +2101,25 @@ public class CompactionCoordinator {
     }
 
     int effectiveDigestCap(final String compactModel) {
-        final var explicit = summarizerDigestChars();
+        final var summarizer = resolvedSummarizer(null);
+        return effectiveDigestCap(effectiveChunkCap(compactModel, summarizer), summarizer);
+    }
+
+    private static int effectiveDigestCap(final int chunkCap, final SummarizerConfiguration summarizer) {
+        final var explicit = summarizer.digestChars();
         if (explicit > 0) {
             return explicit;
         }
-        return Math.max(1, effectiveChunkCap(compactModel) / 2);
+        return Math.max(1, chunkCap / 2);
     }
 
     /** The per-tool-output cap used when the history is serialized into the summarizer input. */
     int effectiveToolOutputChars() {
-        final var cap = summarizerToolOutputChars();
+        return effectiveToolOutputChars(resolvedSummarizer(null));
+    }
+
+    private static int effectiveToolOutputChars(final SummarizerConfiguration summarizer) {
+        final var cap = summarizer.toolOutputChars();
         return cap > 0 ? cap : Integer.MAX_VALUE;
     }
 

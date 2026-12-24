@@ -150,6 +150,8 @@ YCA first checks whether all rendered events fit in one request using the compac
 If they do not, it packs consecutive events into larger token-budgeted batches and checks each request with the actual rolling digest and any requested focus.
 The adaptive packer keeps tool calls and their results together.
 Explicit character caps, unavailable token budgets, and size recovery use the character-based path instead.
+The session provider's `compaction.summarizer` settings override the global values field by field for both foreground and speculative compaction.
+The chunk cap applies to rendered history, not to the full prompt: instructions and prior or rolling summaries are added separately, and an individually oversized rendered message stays in its own chunk.
 The automatic character cap is derived from a quarter of the compact model's usable window at about four characters per token, with a floor of `yca.compaction.summarizer.minChunkChars` (default `12000`).
 The rolling digest is bounded by `yca.compaction.summarizer.digestChars`; its default `0` means half the chunk cap.
 Each successful merge replaces the running digest rather than appending to it.

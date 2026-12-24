@@ -38,6 +38,7 @@ public final class SpeculativeCompaction {
             ChatCompletionRequest requestTemplate,
             int chunkCap,
             int digestCap,
+            int toolOutputCap,
             int singleRequestInputBudget,
             int minimumChunkCap,
             int capturedTokens) {

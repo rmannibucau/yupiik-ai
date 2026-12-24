@@ -27,8 +27,10 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
+import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
+import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
@@ -516,6 +518,81 @@ class AdaptiveCompactionTest {
     public static class SingleCallSucceedsByDefaultOnALargeWindowModule extends ConfigurationTestModule {
         public SingleCallSucceedsByDefaultOnALargeWindowModule() {
             super(configSettings(128_000, Map.of()));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = ProviderSummarizerLimitsModule.class)
+    class ProviderSummarizerLimits {
+        @Test
+        void explicitProviderCapPreventsOversizedDispatch(@Fusion final CodingAgentConfiguration cfg) {
+            final var prompts = new ArrayList<String>();
+            final var chat = new ChatClient() {
+                @Override
+                public ChatResult chat(
+                        final ChatCompletionRequest request,
+                        final Consumer<PauseEvent> listener,
+                        final BooleanSupplier cancelled)
+                        throws IOException {
+                    final var prompt = promptOf(request);
+                    prompts.add(prompt);
+                    // Synthetic gateway: keep the HTTP 504 path real, with a deterministic size threshold.
+                    if (prompt.length() > 45_000) {
+                        throw new LlmHttpFailureException(504, "Synthetic gateway timeout", null);
+                    }
+                    return new ChatResult(Message.assistant("digest: " + "d".repeat(15_000), null), Usage.EMPTY);
+                }
+            };
+            final var result = coordinator(cfg, chat).compact(oldHeavyHistory(68, 1_000), true, null, 0);
+            assertFalse(prompts.isEmpty());
+            assertTrue(
+                    prompts.getFirst().length() < 33_000,
+                    () -> "first request must use the 32,000-character history cap, got "
+                            + prompts.getFirst().length());
+            assertEquals(CompactionResult.Mode.SUMMARY, result.mode());
+            assertEquals(3, prompts.size());
+            assertTrue(prompts.get(1).contains("<summary>digest: " + "d".repeat(11_992) + "</summary>"));
+        }
+
+        @Test
+        void speculativeCompactionUsesTheSameProviderLimits(@Fusion final CodingAgentConfiguration cfg) {
+            final var prompts = new ArrayList<String>();
+            final var chat = new ChatClient() {
+                @Override
+                public ChatResult chat(
+                        final ChatCompletionRequest request,
+                        final Consumer<PauseEvent> listener,
+                        final BooleanSupplier cancelled) {
+                    prompts.add(promptOf(request));
+                    return new ChatResult(Message.assistant("digest: synthetic history", null), Usage.EMPTY);
+                }
+            };
+            final var history = oldHeavyHistory(68, 1_000);
+            final var call = new ToolCall("read-1", "function", new ToolCall.FunctionCall("read", "{}"), 0);
+            history.add(2, Message.assistant("Inspect file", List.of(call)));
+            history.add(3, Message.tool(call.id(), "t".repeat(1_500)));
+            final var coordinator = coordinator(cfg, chat);
+            final var prepared = coordinator
+                    .prepareSpeculation(history, ChatSettings.EMPTY, 0)
+                    .orElseThrow();
+            final var candidate = coordinator.generateSpeculativeSummary(prepared, () -> false);
+
+            assertEquals("digest: synthetic history", candidate.summary());
+            assertEquals(3, prompts.size());
+            assertTrue(prompts.getFirst().length() < 33_000);
+            assertTrue(prompts.getFirst().contains("[Tool result]: " + "t".repeat(1_024) + " [truncated]"));
+        }
+    }
+
+    public static class ProviderSummarizerLimitsModule extends ConfigurationTestModule {
+        public ProviderSummarizerLimitsModule() {
+            super(configSettings(
+                    500_000,
+                    Map.of(
+                            "yca.provider.providers.0.outputTokens", "32000",
+                            "yca.provider.providers.0.compaction.summarizer.chunkChars", "32000",
+                            "yca.provider.providers.0.compaction.summarizer.digestChars", "12000",
+                            "yca.provider.providers.0.compaction.summarizer.toolOutputChars", "1024")));
         }
     }
 
