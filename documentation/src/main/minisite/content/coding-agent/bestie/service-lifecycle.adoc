@@ -5,6 +5,9 @@ It does not create per-task timers, install packages, invoke a shell or sudo, en
 The existing `bestie service generate` renderer and its legacy optional learning-timer preview remain unchanged for compatibility; the new installer rejects that optional timer and installs only the coordinator.
 Generation is not installation, installation is not enablement, and systemd active state is not coordinator readiness.
 
+For deployment, xref:#_choose_a_launcher[choose a launcher], then either xref:#_first_systemd_installation[install the user service] or xref:#_replace_an_owned_installation_without_resetting_data[replace an owned installation].
+For release evidence, see the xref:implementation.adoc[Bestie implementation guide].
+
 == Choose a launcher
 
 Choose one Bash function below as the `bestie` command for this guide.
@@ -64,6 +67,8 @@ For all three launchers, point `YCA_BESTIE_HOME` to the private Bestie home and 
 For a new profile, use the directory and file preparation below regardless of launcher; do not run the installation commands for a plain JAR.
 
 == First systemd installation
+
+WARNING: Installing a unit does not qualify the distribution or authorize task execution.
 
 Run these steps as the intended owner in a Linux login with a working systemd user manager, without `sudo`.
 Verify the release against the published checksums and put its files in a stable, owner-controlled location.
@@ -430,13 +435,10 @@ Lifecycle tests use only fake service-manager command runners, with JUnit tempor
 Separate control-plane integration tests launch actual fixture JVMs and the private authenticated channel with synthetic resource supervisors; they do not activate systemd or establish real worker-descendant closure.
 They cover preview/inspect/status non-activation, native/JVM quoting, command action injection, invalid paths/symlinks, unrelated/modified units, staged verification, private replacement backups, concurrent independent-instance writers, rollback and rollback errors, manager transport errors, all uncertain drain facts, fence loss after stop, explicit command delegation and data preservation.
 The unchanged generator regression tests are also run.
-Current focused verification uses an offline isolated workspace at `/tmp/bestie-service-current.E0gcVF`, forked Java 25 compilation and forked Maven tests, without touching shared build targets or modifying the dependency seed workspace.
-The workspace copies current source and seeds dependency outputs from `/tmp/bestie-integrated-current.SKZaPx`; the selected reactor then compiles current dependencies and all Bestie main/test sources with normal annotation processing, rather than reusing stale Bestie bindings.
-The service package tests plus `BestieServiceLifecycleProducerTest` and `BestieServiceIntegrationTest` pass: 109 tests, zero failures, errors or skips, including 17 private-channel/subprocess integration tests.
+The recorded offline run recompiled the selected reactor and Bestie bindings with Java 25.
+It passed 109 tests across the service package, `BestieServiceLifecycleProducerTest`, and `BestieServiceIntegrationTest`, including 17 private-channel/subprocess integration tests.
 The subprocess fixture exercises an actual `BestieController`, coordinator ownership, journal and authenticated gate without authorizing any task execution.
 Regression coverage includes a drain refused while idle-learning holds the iteration, an explicit successful retry after it returns, bounded close that retains the controller lifetime lock while an iteration is active, and rejection of a handler joining itself without publishing closure.
-The source-reactor test log is `/tmp/bestie-service-current.E0gcVF/current-reactor-service-tests2.log`; the earlier stale-dependency and test-compilation attempts are retained separately and are not counted as passing tests.
-Unrelated source formatting checks are skipped for the selected reactor; the four service Java files receive a separate scoped Spotless check.
 This qualifies the selected current-source service/bootstrap tests, not the full test suite or a packaged/native release distribution.
 
 The production client, shared gate, explicit controller control-channel lifecycle and authenticated readiness probe are connected for supported positively closed resource paths.

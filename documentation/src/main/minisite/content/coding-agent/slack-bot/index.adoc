@@ -12,13 +12,11 @@ WARNING: This documentation describes source contracts and operator templates, n
 The assembled CLI, controller lifecycle, sandbox integration, recovery and network policy must be checked together before enabling service startup.
 No GitHub live-test evidence establishes Slack behavior.
 
-* xref:configuration.adoc[Admission, configuration and prompt contracts]
-* xref:context.adoc[Opt-in approved Slack context, privacy and acceptance]
-* xref:docker.adoc[Step-by-step Docker setup, private credentials and lifecycle gates]
-* xref:deployment.adoc[Manifest, image profiles and hardened deployment templates]
-* xref:installation.adoc[Generic installation checklist and conservative removal sample]
-* xref:../bots/docker-shared-slots.adoc[Docker shared-slot setup for participating controllers]
-* xref:../bots/cohosting.adoc[Same-machine GitHub and Slack security, resource and LLM caps]
+* Installing on Docker? Start with the xref:docker.adoc[Docker runbook] for credentials, images and lifecycle gates.
+* Comparing backends? Use the xref:installation.adoc[installation checklist] and xref:deployment.adoc[manifest, image profiles and hardened templates], then follow xref:../bots/qualification.adoc[backend qualification].
+* Setting access or context policy? Use xref:configuration.adoc[admission and configuration] and xref:context.adoc[opt-in approved Slack context].
+* Sharing a host with GitHub? Review xref:../bots/cohosting.adoc[co-hosting boundaries] before applying the xref:../bots/docker-shared-slots.adoc[Docker shared-slots add-on].
+* Inspecting or maintaining tasks? See the <<slack-cli-commands,generated command reference>>.
 
 == Mentioned natural-language requests
 
@@ -42,7 +40,7 @@ Conversation identity includes workspace, channel, root thread timestamp and req
 * Bot/self events, event subtypes and requests from other workspaces are rejected by admission.
 * Slack Connect/shared audiences are disabled by default; enabling them is an explicit audience disclosure decision, not merely a connectivity switch.
 
-With `allowSlackConnect=false`, admission requires Slack's top-level `is_ext_shared_channel` to be explicitly `false`; missing, malformed or shared-channel markers fail closed.
+With `allowSlackConnect=false`, admission requires Slack's top-level `is_ext_shared_channel` to be explicitly `false` and rejects an event-level `true` marker even if the top-level value is `false`.
 Do not describe this as an independent channel-membership or Slack Connect discovery check: minimal scopes do not grant such discovery.
 Operators must verify the actual audience of each allowed channel and avoid shared channels when that audience cannot be established.
 
@@ -74,3 +72,12 @@ A separate opt-in `YCA_PROVIDER_BUDGET_ROOT`/`ID`/`SLOTS` request ledger can con
 This is neither a token/spend ledger nor a cap on unmanaged provider traffic.
 
 See xref:deployment.adoc#_acceptance_before_startup[the acceptance checklist] for the remaining deployment checks.
+
+[[slack-cli-commands]]
+== Generated command reference
+
+* Controller: xref:../cli/slack-bot-run.adoc[`slack bot run`].
+* Inspection: xref:../cli/slack-bot-list.adoc[`slack bot list`] and xref:../cli/slack-bot-show.adoc[`slack bot show`].
+* Task operations: xref:../cli/slack-bot-cancel.adoc[`slack bot cancel`], xref:../cli/slack-bot-retry.adoc[`slack bot retry`] and xref:../cli/slack-bot-cleanup.adoc[`slack bot cleanup`].
+
+Use the xref:../cli/index.adoc[complete command index] for other YCA commands.

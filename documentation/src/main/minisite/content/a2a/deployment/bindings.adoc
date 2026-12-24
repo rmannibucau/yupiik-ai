@@ -4,8 +4,8 @@
 :minisite-nav-next-label: Internals
 :minisite-nav-next-link: ../internals/index.html
 
-A2A defines the same operations over several protocol bindings. This server implements the two JSON ones, on top of one
-service layer, so they are functionally equivalent as section 5.1 requires.
+A2A defines the same operations over several bindings.
+This server implements the two JSON bindings over one shared service layer.
 
 [options="header",cols="1,1,3"]
 |===
@@ -53,8 +53,7 @@ The JSON-RPC error object, with the codes of section 5.4 and the details as an a
         "reason": "TASK_NOT_FOUND",
         "domain": "a2a-protocol.org",
         "metadata": {
-          "taskId": "t-1",
-          "timestamp": "2026-08-01T10:30:00.000Z"
+          "taskId": "t-1"
         }
       }
     ]
@@ -120,8 +119,7 @@ The JSON representation of `google.rpc.Status`, with the HTTP status of the tabl
         "reason": "TASK_NOT_FOUND",
         "domain": "a2a-protocol.org",
         "metadata": {
-          "taskId": "t-1",
-          "timestamp": "2026-08-01T10:30:00.000Z"
+          "taskId": "t-1"
         }
       }
     ]

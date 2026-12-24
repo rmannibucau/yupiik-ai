@@ -3,7 +3,18 @@
 `io.yupiik.ai:testing` contains reusable opt-in JUnit support.
 Use test scope only; production applications must not depend on this artifact.
 Protocol libraries also work with Fusion testing and generated codecs without agent fixtures.
-Run `mvn clean verify` with Java 25 and Maven 3.9.9 or newer in the Maven 3 series.
-Default test class concurrency is eight workers; lifecycle and ownership tests use ephemeral ports.
 
-See xref:protocol-conformance.adoc[the versioned MCP, A2A and ACP conformance review] for support scope, confirmed defects and external runner evidence.
+* *Test JSON models without starting your application:* use the opt-in `TestJsonMapper` JUnit extension with `fusion-api` and `fusion-json` on your test classpath.
+* *Test a running A2A agent:* xref:../a2a/internals/testing.adoc[Testing your agent] shows Fusion test support and an `A2AClient` driving a real HTTP listener.
+* *Check protocol support and evidence:* see xref:protocol-conformance.adoc[the versioned MCP, A2A and ACP conformance review] for support scope, confirmed defects and external runner evidence, not certification.
+
+To run this repository's checks, run `mvn clean verify` with Java 25 and Maven 3.9.9 or newer in the Maven 3 series.
+Test classes run concurrently with a default target parallelism of four and a maximum pool size of eight.
+Lifecycle and ownership tests use ephemeral ports.
+
+== Inject a test JSON mapper
+
+Register `@ExtendWith(TestJsonMapper.class)` and take a `JsonMapper` parameter in the test method.
+Both `TestJsonMapper` and the optional parameter annotation `@JsonModels` live in `io.yupiik.ia.agent.testing`.
+Use `@JsonModels(MyRecord.class)` to select a generated codec, or omit the annotation to use the available codecs.
+JUnit closes the injected mapper with its owning context; do not close it in the test.

@@ -10,16 +10,16 @@ Keep environment-specific evidence in the operator's deployment records, not imp
 
 == Offline source checks
 
-From the repository root, run these existing checkers with Java 25 or later and Python 3:
+From the repository root, run these checks with JDK 25 or later and a POSIX shell:
 
 [source,bash]
 ----
 java documentation/src/test/java/io/yupiik/ia/agent/documentation/ValidateBotSamples.java
 sh -n coding-agent/extensions/bot-parent/slack-bot/src/main/docker/controller.sh.example
-python3 -B documentation/src/test/validate_slack_image_profile.py
 ----
 
-They read local source/samples without starting bots, containers or network clients.
+The Java checker covers local documentation links, deployment sample wiring, gateway packaging and mocked graceful stops.
+The shell check parses the controller sample without executing it.
 Record commands and exit statuses against the exact checkout, including uncommitted integration changes.
 Review failures rather than suppressing them or changing expectations just to obtain green output.
 These checks do not validate rendered HTML, configuration binding, unit/integration behavior or actual image contents.

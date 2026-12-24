@@ -1,5 +1,8 @@
 = LLM clients
 
-The `llm-client-api`, `llm-client-openai`, `llm-client-anthropic`, `llm-client-codex` and `llm-client-opencode` artifacts are independent of the coding agent.
-All artifacts use `io.yupiik.ai` and the version managed by `yupiik-ai-bom`.
-See xref:llm-client-api.adoc[the API], xref:llm-client-openai.adoc[OpenAI], xref:llm-client-anthropic.adoc[Anthropic] and xref:llm-client-codex.adoc[Codex].
+The LLM client libraries are independent of the coding agent.
+They use the `io.yupiik.ai` group ID and versions managed by `yupiik-ai-bom`.
+
+* *Choose a module or send a first request:* see xref:llm-client.adoc[LLM client setup].
+* *Configure your endpoint:* see xref:llm-client-openai.adoc[OpenAI] for Chat Completions or Responses, xref:llm-client-anthropic.adoc[Anthropic] for Messages, or xref:llm-client-codex.adoc[Codex] for the ChatGPT backend with OAuth rather than an OpenAI API key.
+* *Work with the shared API:* see xref:llm-client-api.adoc[the API guide] for request and response types, streaming, routing and resilience.

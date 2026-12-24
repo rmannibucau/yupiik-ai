@@ -9,12 +9,8 @@ the user and the model actually see.
 
 == Start a server
 
-[source,bash]
-----
-mvn package -pl :mcp-server-example exec:exec   # the demo of this repository, on http://localhost:8080/mcp
-----
-
-Any Fusion application embedding `mcp-server` behaves the same, see xref:setup.adoc[Setup].
+Use an existing Streamable HTTP endpoint or start the local example from xref:../first-server.adoc[the tutorial].
+The examples below use `http://localhost:8080/mcp`; replace that URL with your server's endpoint when connecting to another application.
 
 == Claude Code
 
@@ -37,27 +33,12 @@ or declare it in the project configuration:
 }
 ----
 
-Then `/mcp` in the session lists the server, its tools and its prompts. A prompt shows up as a slash command, a
-resource can be attached with `@`.
+Run `/mcp` in the session to check that Claude Code lists `demo` as connected.
 
 == Claude Desktop and other clients
 
-Same declaration, in the client configuration file (`claude_desktop_config.json` for Claude Desktop):
-
-[source,json]
-----
-{
-  "mcpServers": {
-    "demo": {
-      "type": "http",
-      "url": "http://localhost:8080/mcp"
-    }
-  }
-}
-----
-
-Clients which only support the stdio transport need a bridge - `npx mcp-remote http://localhost:8080/mcp` - since
-this server is HTTP only:
+If the client supports direct Streamable HTTP, configure it with the server URL using the client's remote-server settings.
+For a client configuration file that launches stdio servers, such as `claude_desktop_config.json`, use a bridge instead:
 
 [source,json]
 ----
@@ -89,31 +70,12 @@ description and schema read well before letting a model use them.
 
 == By hand, with curl
 
-Everything is plain JSON-RPC over HTTP, so `curl` is enough to explore or to script a smoke test:
-
-[source,bash]
-----
-MCP=http://localhost:8080/mcp
-
-# initialize, keep the session id
-SID=$(curl -si -X POST $MCP -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-        "protocolVersion":"2025-06-18","capabilities":{},
-        "clientInfo":{"name":"curl","version":"1"}}}' \
-  | grep -i mcp-session-id | tr -d '\r' | cut -d' ' -f2)
-
-post() { curl -s -X POST $MCP -H 'content-type: application/json' -H "mcp-session-id: $SID" -d "$1"; }
-
-post '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-post '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"demo/greet","arguments":{"name":"fusion"}}}'
-post '{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"demo://greeting"}}'
-
-# watch what the server pushes
-curl -N $MCP -H 'accept: text/event-stream' -H "mcp-session-id: $SID"
-----
+Use the xref:../first-server.adoc#_open_a_session[tutorial's curl commands] to open a session, list tools, and call one without installing a client application.
+See xref:../internals/demo.adoc[Demo] for prompt, resource, and event-stream examples.
 
 == What the user sees
+These are examples, not guarantees: each client decides which capabilities to support and how to present them.
+
 
 [options="header",cols="1,3"]
 |===
@@ -152,5 +114,5 @@ Check the result with the inspector or `tools/list`: what you read there is exac
 | A tool answers `isError: true` | the tool threw; this is by design so the model can react. The message is in the text content.
 |===
 
-Enable the access log (`fusion.http-server.accessLog=true`) to see the MCP traffic, and set the client log level to
-`debug` through `logging/setLevel` to get everything the server logs.
+For HTTP access logs, consult the configuration of your injected server or reverse proxy; the fallback listener does not consume Fusion's access-log option.
+To receive debug-level MCP log records on a session stream, set that session's level to `debug` through `logging/setLevel`.

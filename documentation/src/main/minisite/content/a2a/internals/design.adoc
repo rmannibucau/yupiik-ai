@@ -67,9 +67,11 @@ SendMessage
       └─ .copy().orTimeout(...) so a slow agent cannot hold the HTTP thread forever
 ----
 
-Each message opens a *turn* on the task: two promises, `firstAction` and `settled`. A blocking `SendMessage` returns the
-second, `returnImmediately` the first, and a streaming call returns neither - it answers the stream. A new turn is created
-for every message so a resumed task is never answered with the result of its previous turn.
+Each message opens a *turn* with two promises, `firstAction` and `settled`.
+A blocking `SendMessage` waits for `settled`; if the request times out, it fails without cancelling the task.
+With `returnImmediately`, the service returns `firstAction` if it is already available or a task snapshot otherwise.
+A streaming call sends events instead of waiting for either promise.
+Opening a new turn prevents a resumed task from returning the previous turn's result.
 
 The one place blocking is legitimate is the application's own agent logic, and it is handed off explicitly:
 `A2AThreads.async(...)` runs it on a virtual thread from a per-task executor which the container closes. The same executor

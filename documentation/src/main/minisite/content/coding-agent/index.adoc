@@ -1,7 +1,12 @@
 = Coding agent
 
 The coding agent builds on the independent libraries in this repository.
-See xref:features.adoc[features], xref:cli.adoc[commands], xref:configuration.adoc[configuration] and xref:acp.adoc[ACP integration].
-The separate Bestie distribution is documented under xref:bestie/index.adoc[Bestie implementation status and integration].
-See xref:observability.adoc[OpenTelemetry] for opt-in session/provider telemetry and Collector setup.
-Before running tools, review xref:features/permissions.adoc[permission modes] and xref:sandboxing/overview.adoc[sandboxing], including the xref:sandboxing/helper.adoc#_install_missing_dependencies_on_ubuntu_or_debian[Ubuntu/Debian prerequisites].
+
+* Explore the xref:features.adoc[interactive and automation features], or find the entry point you need in the xref:cli.adoc[command directory].
+* Before running tools, review xref:features/permissions.adoc[permission modes] and xref:sandboxing/overview.adoc[sandboxing], including the xref:sandboxing/helper.adoc#_install_missing_dependencies_on_ubuntu_or_debian[Ubuntu/Debian prerequisites].
+* Look up settings in the xref:configuration.adoc[configuration reference].
+* Connect an editor through xref:acp.adoc[ACP], or opt in to session and provider telemetry with xref:observability.adoc[OpenTelemetry].
+* Automate repository requests with the xref:github-bot/index.adoc[GitHub bot] or handle Slack mentions with the xref:slack-bot/index.adoc[Slack bot].
+  If you operate both on one host, start with the xref:bots/cohosting.adoc[co-hosting guide].
+* For an assistant with reusable background tasks and reports, see the separate xref:bestie/index.adoc[Bestie distribution].
+* To embed the clients rather than run the agent, see xref:libraries.adoc[Libraries].

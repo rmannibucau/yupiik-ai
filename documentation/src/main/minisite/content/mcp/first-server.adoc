@@ -1,0 +1,95 @@
+= Run your first Fusion MCP server
+:minisite-nav-prev-label: Fusion MCP Server
+:minisite-nav-prev-link: index.html
+:minisite-nav-next-label: Set up your application
+:minisite-nav-next-link: deployment/setup.html
+
+Run the repository's example server, discover a tool, and call it from `curl`.
+You do not need a coding agent, model, or API key.
+
+Start in the root of a source checkout with Java 25 or later, Maven 3.9.9 or later in the Maven 3 series, `curl`, and a Bash shell.
+Make sure port 8080 is free and use the example only for local testing.
+
+== Start the example
+
+[source,bash]
+----
+mvn -pl :mcp-server-example -am install -DskipTests
+mvn -pl :mcp-server-example exec:exec
+----
+
+The first command builds the example and installs its reactor dependencies locally.
+Leave the second command running while you use the endpoint at `http://localhost:8080/mcp` from another terminal.
+
+== Open a session
+
+In the second terminal, initialize a Streamable HTTP session and capture the ID from the response headers:
+
+[source,bash]
+----
+MCP=http://localhost:8080/mcp
+SID=$(curl -fsS -D - -o /dev/null "$MCP" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}' \
+  | awk 'tolower($1) == "mcp-session-id:" { sub(/\r$/, "", $2); print $2 }')
+printf 'Session: %s\n' "$SID"
+----
+
+Do not continue until the printed session ID is nonempty.
+If `curl` reports a connection error, check that the server is running in the first terminal.
+
+Use the session ID and protocol version on subsequent requests:
+
+[source,bash]
+----
+post() {
+  curl -fsS "$MCP" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -H "Mcp-Session-Id: $SID" \
+    -H 'MCP-Protocol-Version: 2025-06-18' \
+    -d "$1"
+}
+post '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+----
+
+The notification has no response body.
+
+== Find and call the tool
+
+[source,bash]
+----
+post '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+----
+
+Find `demo/greet` in the response.
+Its input schema describes the `name` and `times` arguments.
+Call the tool with both:
+
+[source,bash]
+----
+post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"demo/greet","arguments":{"name":"fusion","times":3}}}'
+----
+
+Check that `result.structuredContent.something` is `hello fusion!!!` and `result.isError` is `false`.
+You have discovered and called a tool over MCP rather than invoking the Java method directly.
+
+== Stop the example
+
+Close the MCP session:
+
+[source,bash]
+----
+curl -fsS -X DELETE "$MCP" \
+  -H "Mcp-Session-Id: $SID" \
+  -H 'MCP-Protocol-Version: 2025-06-18'
+----
+
+Press Ctrl+C in the terminal running Maven to stop the server.
+
+== Next steps
+
+* xref:deployment/setup.adoc[Add MCP to your Fusion application].
+* xref:deployment/clients.adoc[Connect another MCP client].
+* xref:internals/demo.adoc[Explore the example's other capabilities and generated reference].

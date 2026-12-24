@@ -20,6 +20,10 @@ This guide describes the implemented workflow, not permission to activate a serv
 
 [#automate]
 == Automate: save and run a task manually
+Saving and inspecting a task do not activate it.
+Before confirming RUN, make sure the selected route and platform are qualified for the work, the owner has authorized its scope and budget, and the intended controller is running.
+See xref:onboarding.adoc#_keep_the_authorities_separate[what each approval authorizes].
+
 
 . Open Tasks in the paired management browser, or enter `/management tasks` in `bestie tui`.
 . Use New task or SAVE to create a definition with a stable task ID, instructions, an execution policy and finite budgets.

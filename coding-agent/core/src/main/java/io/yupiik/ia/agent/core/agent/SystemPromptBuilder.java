@@ -377,8 +377,9 @@ public class SystemPromptBuilder {
                 + " shared caches without approval. Preserve useful incremental build outputs; avoid broad"
                 + " clean commands when targeted removal suffices. If ownership or continued usefulness is"
                 + " uncertain, ask rather than delete.\n");
-        sb.append("- Git repositories: keep .yca/ untracked, except .yca/memory/MEMORY.md when explicitly"
-                + " requested (git add -f). If git check-ignore -q .yca/ fails, append .yca/ to the file"
+        sb.append("- Git repositories: keep .yca/ untracked. When explicitly requested, force-add only the named"
+                + " .yca/memory/MEMORY.md or .yca/skills/<name>/SKILL.md file (git add -f)."
+                + " If git check-ignore -q .yca/ fails, append .yca/ to the file"
                 + " resolved by git rev-parse --git-path info/exclude."
                 + " Run these commands from <project-dir>.\n");
         sb.append("- Preserve existing app/test temp-dir handling (e.g. JUnit @TempDir).\n");

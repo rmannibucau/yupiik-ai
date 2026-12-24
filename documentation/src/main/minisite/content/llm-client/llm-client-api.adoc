@@ -12,19 +12,15 @@ It does not implement a provider's HTTP protocol; add a provider module to make 
 
 == Getting started
 
-Add the API dependency and at least one provider implementation:
+If you are sending requests, add your xref:llm-client.adoc#_modules[provider module]; it already brings in the API.
+Declare `llm-client-api` on its own if your module only needs the shared types, for example to accept an `LlmClient` from its caller:
 
-[source,xml]
+[source,xml,subs="verbatim,attributes"]
 ----
 <dependency>
   <groupId>io.yupiik.ai</groupId>
   <artifactId>llm-client-api</artifactId>
-  <version>1.0.0-SNAPSHOT</version>
-</dependency>
-<dependency>
-  <groupId>io.yupiik.ai</groupId>
-  <artifactId>llm-client-openai</artifactId>
-  <version>1.0.0-SNAPSHOT</version>
+  <version>{projectVersion}</version>
 </dependency>
 ----
 
@@ -61,7 +57,7 @@ try (final var llm = new DialectLlmClient(dialect, LlmResilienceConfig.defaults(
 ----
 
 `ProviderSpec.of(baseUrl, apiKey)` expects the full chat endpoint.
-It sets a 120-second timeout and empty headers.
+It sets a 120-second timeout, empty provider options and no extra header customization.
 Use the full constructor to supply a different timeout, headers or provider-specific options.
 
 === Streaming a response
@@ -158,6 +154,9 @@ Retry delays are capped at 60 seconds.
 
 A registered listener receives `PauseEvent`s while a call is throttled, backs off or waits for a concurrency permit.
 Concurrency wait events include the queue size.
+
+`ProviderSpec.timeout()` also bounds HTTP response establishment and, separately, streaming body consumption.
+The streaming budget is a maximum lifetime, not an idle timeout; increase it for generations expected to take longer.
 
 == Error classification
 

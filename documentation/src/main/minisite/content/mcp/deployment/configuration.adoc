@@ -35,8 +35,8 @@ FUSION_MCP_SESSIONTIMEOUT=600
 
 === instructions
 
-`fusion.mcp.instructions` is sent in the `initialize` result and prepended to the model context by most clients. It
-is the one option worth writing carefully: it is where you tell the model *when* to use this server.
+`fusion.mcp.instructions` is sent in the `initialize` result.
+Use it to describe when to use the server; the client decides how to present the instructions to the model.
 
 [source,text]
 ----
@@ -46,15 +46,14 @@ Never guess a price, always call my/price.
 
 === Session strictness
 
-`fusion.mcp.requireSession` (default `false`) trades interoperability for strictness - see
-xref:transport.adoc[Stateless clients]. Keep the default unless every client you target is known to send the
-`Mcp-Session-Id` header back.
+Use `fusion.mcp.requireSession` to reject older clients that omit the session header after initialization.
+It does not affect the `2026-07-28` protocol; see xref:transport.adoc#_stateless_clients[Stateless clients].
 
 == Inherited Fusion options
 
-A MCP server is a plain Fusion HTTP application, so the whole Fusion configuration applies as is - the server port
-and host, the access log, observability, tracing, JWT. Those keys are documented - and generated - in the
-https://yupiik.github.io/fusion/[Fusion documentation], they are deliberately not duplicated here:
+When you inject a Fusion `WebServer`, configure that server and its optional features using the https://yupiik.github.io/fusion/[Fusion documentation].
+The fallback JRE listener only consumes the xref:#_fallback_jre_listener[listener settings below].
+For example, set the listener port with:
 
 [source,bash]
 ----

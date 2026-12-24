@@ -1,6 +1,11 @@
 = ACP server
 
 `io.yupiik.ai:acp-server` provides `AcpConnection`: newline framing, envelope validation, parse errors, typed dispatch and serialized concurrent output.
-The hosting application owns its streams and mapper and supplies dispatch, connection cancellation and method/session policy.
-The library never replaces global stdout and never starts an agent runtime.
-See `examples/acp-stdio` for a minimal independent initialize handler.
+Create the connection with a Fusion `JsonMapper`, a second mapper built with `serializeNulls()`, a `PrintStream` and a writable check.
+The second mapper preserves `id: null` on parse and invalid-request errors.
+
+Call `read` with your input stream, stop check and envelope handler.
+The handler runs on the reader thread; the application supplies session policy and cancellation and owns both mappers and streams.
+The library does not replace stdout or start an agent runtime.
+
+See xref:../examples/index.adoc#_acp_framing[the minimal initialize handler] for the connection lifecycle.
