@@ -28,6 +28,9 @@ import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.configuration.PermissionsConfiguration;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -43,7 +46,17 @@ class SessionSystemPromptTest {
 
     private SystemPromptBuilder builder(final CodingAgentConfiguration config, final PermissionService permissions) {
         return new SystemPromptBuilder(
-                config, null, null, permissions, null, null, new TodoPromptResolver(), null, null, home);
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                config,
+                null,
+                null,
+                permissions,
+                null,
+                null,
+                new TodoPromptResolver(),
+                null,
+                null,
+                home);
     }
 
     private static CodingAgentConfiguration promptConfiguration(
@@ -84,10 +97,30 @@ class SessionSystemPromptTest {
             final var permissions = new PermissionService(config, a);
             permissions.setMode(AgentMode.PLAN);
             permissions.setPermissionMode(PermissionMode.ASK);
-            final var append =
-                    new SystemPromptBuilder(config, null, null, permissions, null, null, null, null, null, a);
-            final var override =
-                    new SystemPromptBuilder(config, null, null, permissions, null, null, null, null, null, b);
+            final var append = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    config,
+                    null,
+                    null,
+                    permissions,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    a);
+            final var override = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    config,
+                    null,
+                    null,
+                    permissions,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    b);
             append.configureSessionContext(List.of(b), new SessionMetadata.Instructions("append", List.of("client-A")));
             override.configureSessionContext(
                     List.of(), new SessionMetadata.Instructions("override", List.of("client-B")));
@@ -125,7 +158,18 @@ class SessionSystemPromptTest {
                     configuration, 24_000, configuration.permissions().bash().readOnlyPromptHints());
             final var instructions = new SessionMetadata.Instructions(
                     "append", List.of("client-start-" + "x".repeat(7000) + "-client-end"));
-            final var builder = new SystemPromptBuilder(config, null, null, null, null, null, null, null, null, home);
+            final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    config,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    home);
             builder.configureSessionContext(List.of(), instructions);
             final var rendered = builder.build();
             assertTrue(rendered.contains(instructions.text().getFirst()));
@@ -136,7 +180,18 @@ class SessionSystemPromptTest {
             assertTrue(rendered.length() <= 24_000, "the omission marker must count towards the cap too");
             final var small = promptConfiguration(
                     configuration, 6_000, configuration.permissions().bash().readOnlyPromptHints());
-            final var rejected = new SystemPromptBuilder(small, null, null, null, null, null, null, null, null, home);
+            final var rejected = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    small,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    home);
             assertThrows(
                     IllegalArgumentException.class, () -> rejected.configureSessionContext(List.of(), instructions));
             // Failed setup has not frozen or partially installed the rejected options.

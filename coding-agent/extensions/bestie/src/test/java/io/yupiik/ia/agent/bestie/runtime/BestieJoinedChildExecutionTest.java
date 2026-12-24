@@ -66,6 +66,9 @@ import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
@@ -635,6 +638,7 @@ class BestieJoinedChildExecutionTest {
                     }
                 };
                 final var runner = new SubagentRunner(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         bus,
                         // Histories close in reverse order: signal only after the transcript close receipt.
                         List.of(observeClosure, childSessions),
@@ -670,6 +674,7 @@ class BestieJoinedChildExecutionTest {
                                 new AgentModelResolver(providers)),
                         new CheckSubagentsTool(registry, mapper));
                 final var factory = new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         bus,
                         forbidden,
                         ToolRegistry.isolated(List.of()),
@@ -919,6 +924,7 @@ class BestieJoinedChildExecutionTest {
                     rootId.set(transcript.id());
                     final var selection = CanonicalKnowledgeAccess.Selection.canonicalRequired(transcript);
                     final var prompt = new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             configuration,
                             memory,
                             null,

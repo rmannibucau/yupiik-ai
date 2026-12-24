@@ -35,6 +35,9 @@ import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommandSet;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.tui.TuiConfigurationTestModule;
@@ -175,6 +178,7 @@ class SlashCommandCompleterTest {
             Files.writeString(a.resolve("entry-a"), "a");
             Files.writeString(b.resolve("entry-b"), "b");
             final var factory = new SessionRuntimeFactory(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     new SubagentDeliveryBus(),
                     null,
                     null,

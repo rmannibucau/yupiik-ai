@@ -24,8 +24,12 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -138,6 +142,7 @@ class SessionRuntimeFactoryTest {
 
     private static SessionRuntimeFactory factory(final CodingAgentConfiguration config, final SessionStore store) {
         return new SessionRuntimeFactory(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 new SubagentDeliveryBus(),
                 null,
                 null,

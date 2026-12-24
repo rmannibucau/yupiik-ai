@@ -26,6 +26,9 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.sandbox.SandboxPaths;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -343,7 +346,7 @@ class SandboxToolEnforcementTest {
             final var service = new ToolExecutionService(configuration, null, List.of());
             for (final var tool : List.of(
                     external,
-                    new SkillTool(null),
+                    new SkillTool(new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), null),
                     new MavenKnowledgeContentTool(),
                     new MavenRepositoryKnowledgeTool(null),
                     new MemoryWriteTool(null))) {

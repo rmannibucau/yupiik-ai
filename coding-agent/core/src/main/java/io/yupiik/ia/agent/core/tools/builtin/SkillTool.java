@@ -32,9 +32,12 @@ import java.util.Map;
 
 @ApplicationScoped
 public class SkillTool implements EmbeddedTool {
+    private final SkillLocator skillLocator;
+
     private final CodingAgentConfiguration configuration;
 
-    public SkillTool(final CodingAgentConfiguration configuration) {
+    public SkillTool(final SkillLocator skillLocator, final CodingAgentConfiguration configuration) {
+        this.skillLocator = skillLocator;
         this.configuration = configuration;
     }
 
@@ -66,7 +69,13 @@ public class SkillTool implements EmbeddedTool {
 
     @Override
     public Map<String, Object> schema() {
-        return Schemas.object(Map.of("name", Schemas.str("The skill name to load.")), "name");
+        return Schemas.object(
+                Map.of(
+                        "name",
+                        Schemas.str("The skill name to load."),
+                        "resource",
+                        Schemas.str("Optional UTF-8 companion path relative to the selected JAR skill.")),
+                "name");
     }
 
     @Override
@@ -82,18 +91,29 @@ public class SkillTool implements EmbeddedTool {
         }
         final var workingDir = context.projectDir();
         try {
-            final var body = SkillLocator.skill(configuration, name, workingDir, context.knowledgeSelection());
+            final var requestedResource = arg(args, "resource");
+            final var resource = requestedResource == null || requestedResource.isBlank() ? null : requestedResource;
+            final var selection = context.knowledgeSelection();
+            final var body = resource == null
+                    ? skillLocator.skill(configuration, name, workingDir, selection)
+                    : skillLocator.skillResource(configuration, name, resource, workingDir, selection);
             return body == null
-                    ? ToolResult.error("Skill not found: " + name + ". Available: "
-                            + String.join(
-                                    ", ",
-                                    SkillLocator.availableSkills(
-                                                    configuration, workingDir, context.knowledgeSelection())
-                                            .stream()
-                                            .map(SkillLocator.SkillDescriptor::name)
-                                            .toList()))
+                    ? ToolResult.error(
+                            resource != null
+                                    ? "Skill resource not found: " + resource
+                                    : "Skill not found: " + name + ". Available: "
+                                            + String.join(
+                                                    ", ",
+                                                    skillLocator
+                                                            .catalog(
+                                                                    configuration,
+                                                                    workingDir,
+                                                                    context.knowledgeSelection())
+                                                            .stream()
+                                                            .map(SkillLocator.SkillDescriptor::name)
+                                                            .toList()))
                     : ToolResult.ok(body);
-        } catch (final IOException | UncheckedIOException e) {
+        } catch (final IOException | UncheckedIOException | IllegalArgumentException e) {
             return ToolResult.error("Cannot read skill " + name + ": " + e.getMessage());
         }
     }

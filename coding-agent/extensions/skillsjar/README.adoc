@@ -1,0 +1,43 @@
+= SkillsJars
+
+YCA can load published SkillsJars without unpacking them or adding them to the application classpath.
+Declare skill names and exact release coordinates in the project's `.yca/skills.jar.json`:
+
+[source,json]
+----
+{
+  "skills": [
+    {
+      "name": "review-checklist",
+      "gav": "com.example:team-skills:1.2.0"
+    },
+    {
+      "name": "custom-review",
+      "gav": "com.example:team-skills:1.2.0",
+      "entry": "custom/instructions.md"
+    }
+  ]
+}
+----
+
+By default, YCA reads `META-INF/skills/<name>/SKILL.md` inside the JAR.
+For a different layout or alias, specify the exact, case-sensitive relative JAR file path as `entry`; it does not have to be named `SKILL.md`.
+Entry and resource paths use `/` separators and cannot be absolute or contain empty, blank, `.` or `..` segments, backslashes, colons, or control characters.
+YCA validates the manifest before fetching any artifact.
+YCA resolves a declared skill on first use: it checks the local Maven cache first, then tries matching configured repositories.
+Use `yca skills sync` to validate the declarations, diagnose resolution failures, or warm the cache ahead of time.
+Session discovery lists declared aliases without fetching artifacts and reads descriptions from valid cached entries.
+For unavailable skills, discovery distinguishes an uncached artifact from a cached archive that cannot provide the requested skill, without exposing local paths.
+Set `yca.skillsjar.enabled=false` to turn off SkillsJars without disabling filesystem skills.
+The manifest is relative to the session project directory (the working directory captured when the session starts), not a shell tool call override.
+To share the manifest while keeping `.yca/` ignored, check that it contains no secrets and force-add only that file with `git add -f -- .yca/skills.jar.json`.
+Use the declared `name` in `AGENTS.md`; `skill` accepts an optional `resource` path relative to the selected skill file's directory.
+Project and user filesystem skills take precedence over a bundle alias of the same name.
+Exclusive roots and Bestie canonical sessions do not use project declarations.
+Bestie uses its configured global and task-specific registrations and does not fetch at runtime.
+
+Set `yca.skillsjar.maxEntryBytes` to change the uncompressed byte limit per skill file or resource (default: 1 MiB, 1048576 bytes).
+Entries must be valid UTF-8, and archive skills use the same frontmatter parser as filesystem skills.
+Archives are read directly, never extracted or executed.
+Replacing a JAR at the same local coordinates can change the content read by a later lookup.
+See link:../simple-maven-resolver/README.adoc[Simple Maven resolver] for repository and authentication configuration.

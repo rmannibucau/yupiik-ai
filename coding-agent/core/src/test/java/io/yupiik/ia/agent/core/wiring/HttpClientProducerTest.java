@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.wiring;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -466,6 +467,12 @@ class HttpClientProducerTest {
     @Nested
     @FusionSupport(modules = DefaultsSources.class)
     class Defaults {
+        @Test
+        void httpClientInjectionUsesTheSharedBean(
+                @Fusion final HttpClient client, @Fusion final HttpClientProducer.SessionCapableClient shared) {
+            assertSame(shared, client);
+        }
+
         @Test
         void sessionBlocksRedirectsBeforeForwardingSyncAndAsync(@Fusion final CodingAgentConfiguration configuration)
                 throws Exception {

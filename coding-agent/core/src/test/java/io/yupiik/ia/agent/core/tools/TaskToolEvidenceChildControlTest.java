@@ -30,6 +30,9 @@ import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.tools.builtin.CheckSubagentsTool;
@@ -271,6 +274,7 @@ class TaskToolEvidenceChildControlTest {
                     "missing-execution".equals(scenario) ? null : execution.forTurn(turn, "parent"));
             final var runner =
                     new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             List.of(),
                             null,
@@ -347,16 +351,6 @@ class TaskToolEvidenceChildControlTest {
         @Override
         public String write(final boolean global, final String fact, final Path workdir) {
             return "denied";
-        }
-
-        @Override
-        public List<CanonicalKnowledgeAccess.Skill> skills(final Path workdir) {
-            return List.of();
-        }
-
-        @Override
-        public String skill(final String id, final Path workdir) {
-            return "";
         }
     }
 }

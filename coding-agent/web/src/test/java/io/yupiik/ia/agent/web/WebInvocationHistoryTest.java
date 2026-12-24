@@ -16,6 +16,9 @@ import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
@@ -35,6 +38,7 @@ class WebInvocationHistoryTest {
                 new WebSessionManager(null, null, null, null, null, store, null, null, mapper, null, null, null, null);
         final var factory =
                 new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         new SubagentDeliveryBus(),
                         null,
                         null,

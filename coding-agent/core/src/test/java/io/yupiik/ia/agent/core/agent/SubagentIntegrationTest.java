@@ -43,6 +43,9 @@ import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -445,6 +448,7 @@ class SubagentIntegrationTest {
 
         TestSubagentRunner(final SubagentDeliveryBus deliveryBus, final SubagentRunner delegate) {
             super(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     deliveryBus,
                     List.of(),
                     delegate.chatClient,
@@ -551,6 +555,7 @@ class SubagentIntegrationTest {
         };
 
         final var baseRunner = new SubagentRunner(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 deliveryBus,
                 List.of(),
                 client,

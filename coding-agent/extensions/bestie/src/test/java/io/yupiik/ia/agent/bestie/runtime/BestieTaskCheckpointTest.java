@@ -41,6 +41,9 @@ import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.TurnToolResources;
@@ -348,6 +351,7 @@ class BestieTaskCheckpointTest {
                 return List.copyOf(operations);
             });
             final var core = new SessionRuntimeFactory(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
                     client,
                     ToolRegistry.isolated(List.of()),
@@ -586,16 +590,6 @@ class BestieTaskCheckpointTest {
         @Override
         public String write(final boolean global, final String fact, final Path workdir) {
             return "denied";
-        }
-
-        @Override
-        public List<CanonicalKnowledgeAccess.Skill> skills(final Path workdir) {
-            return List.of();
-        }
-
-        @Override
-        public String skill(final String id, final Path workdir) {
-            return null;
         }
     }
 }

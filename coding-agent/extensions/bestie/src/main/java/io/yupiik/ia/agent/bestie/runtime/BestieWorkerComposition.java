@@ -143,8 +143,8 @@ public final class BestieWorkerComposition implements WorkerRuntime {
         final var selected = knowledge.loadPin(required(spec, BestieWorkerSessionFactory.KNOWLEDGE_PIN_KEY));
         require(selected.project().equals(spec.task().project()), "canonical project changed");
         final var policy = mapper.fromString(KnowledgePolicy.class, required(spec, POLICY_PIN_KEY));
-        final var access =
-                adapter.bind(selected, Path.of(pin.workspace()), "bestie-admitted", "invocation", policy, null);
+        final var access = adapter.bind(
+                selected, Path.of(pin.workspace()), "bestie-admitted", "invocation", policy, null, spec.taskId());
         return new BestieWorkerSessionFactory(
                 sessions, client, configuration, providers, scratch, tools, mapper, access, qualification, credentials);
     }

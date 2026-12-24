@@ -43,6 +43,9 @@ import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
 import io.yupiik.ia.agent.core.security.SecretVault;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
@@ -105,6 +108,7 @@ class SessionRuntimeTest {
 
     private SessionRuntimeFactory factory(final SecretRedactor redactor) {
         return new SessionRuntimeFactory(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 new SubagentDeliveryBus(),
                 new ChatClient() {},
                 null,

@@ -12,6 +12,7 @@ import static io.yupiik.ia.agent.bestie.task.TaskValidationService.MAX_REPORT_ST
 import static io.yupiik.ia.agent.bestie.task.TaskValidationService.isExactModelRef;
 import static io.yupiik.ia.agent.bestie.task.TaskValidationService.validateReportStylesheets;
 
+import io.yupiik.ia.agent.bestie.configuration.BestieKnowledgeConfiguration.SkillJarRegistration;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition.Recovery;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.math.BigDecimal;
@@ -151,6 +152,12 @@ public final class BestieConfigurationMerger {
         }
         final var bestie = object(document.getOrDefault("bestie", Map.of()));
         final var tasks = object(bestie.getOrDefault("tasks", Map.of()));
+        skillJars(bestie).values().forEach(value -> {
+            final var registration = object(value);
+            if (!tasks.keySet().containsAll(ids(registration.getOrDefault("tasks", List.of())))) {
+                throw new IllegalArgumentException("SkillsJar references an unknown Bestie task ID");
+            }
+        });
         for (final var definition : tasks.values()) {
             final var task = object(definition);
             reference(task, "project", object(bestie.getOrDefault("projects", Map.of())));
@@ -447,7 +454,23 @@ public final class BestieConfigurationMerger {
             }
             booleanField(project, "foreground");
         }
-        shape(bestie, "knowledge", Set.of("defaultDataPolicy"));
+        shape(bestie, "knowledge", Set.of("defaultDataPolicy", "skillJars"));
+        final var skillJars = skillJars(bestie);
+        definitions(skillJars);
+        skillJars.values().forEach(value -> {
+            final var registration = object(value);
+            unknown(registration, Set.of("gav", "entry", "global", "tasks"));
+            booleanField(registration, "global");
+            if (!(registration.get("gav") instanceof String gav)
+                    || !(registration.get("entry") instanceof String entry)) {
+                throw new IllegalArgumentException("SkillsJar requires a Maven GAV and an exact skill file entry");
+            }
+            new SkillJarRegistration(
+                    gav,
+                    entry,
+                    (Boolean) registration.get("global"),
+                    ids(registration.getOrDefault("tasks", List.of())));
+        });
         shape(bestie, "monitoring", Set.of("refreshInterval"));
         final var resources = Set.of("maxAge", "runs", "inbox", "sessions", "diagnostics", "proposals", "backups");
         shape(bestie, "retention", resources);
@@ -636,6 +659,10 @@ public final class BestieConfigurationMerger {
             }
         }
         return result;
+    }
+
+    private static Map<String, Object> skillJars(final Map<String, Object> bestie) {
+        return object(object(bestie.getOrDefault("knowledge", Map.of())).getOrDefault("skillJars", Map.of()));
     }
 
     private static List<String> ids(final Object value) {

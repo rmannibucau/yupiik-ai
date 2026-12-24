@@ -72,6 +72,9 @@ import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
@@ -831,6 +834,7 @@ class CliSessionSwitchTest {
                     chat, mcp, agents, store, memory, null, null, null, configuration, null, null);
             final var factory =
                     new SessionRuntimeFactory(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             chat,
                             null,
@@ -876,6 +880,7 @@ class CliSessionSwitchTest {
                                     new PermissionService(Fixture.this.configuration, Fixture.this.emitter, root);
                             final var todos = new InMemoryTodoStore();
                             final var builder = new SystemPromptBuilder(
+                                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                                     Fixture.this.configuration,
                                     memory,
                                     todos,

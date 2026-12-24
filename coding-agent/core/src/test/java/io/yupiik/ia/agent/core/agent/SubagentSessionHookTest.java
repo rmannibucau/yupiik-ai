@@ -18,6 +18,9 @@ import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.SessionEntry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
@@ -96,6 +99,7 @@ class SubagentSessionHookTest {
         };
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var runner = new SubagentRunner(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     new SubagentDeliveryBus(),
                     List.of(hook),
                     client,

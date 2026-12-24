@@ -15,6 +15,7 @@ import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding;
 import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding.InvocationIdentity;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
+import io.yupiik.ia.agent.bestie.knowledge.BestieSkillAccess;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
@@ -288,7 +289,7 @@ public final class BestieTaskSessions {
 
     public final class Session
             implements AutoCloseable,
-                    CanonicalKnowledgeAccess.Access,
+                    BestieSkillAccess,
                     SessionEvidence,
                     SessionInvocationEvidence,
                     ServiceAdmissionGate.Bound {
@@ -586,7 +587,7 @@ public final class BestieTaskSessions {
         }
 
         @Override
-        public List<CanonicalKnowledgeAccess.Skill> skills(final Path workdir) {
+        public List<BestieSkillAccess.Skill> skills(final Path workdir) {
             checkActive();
             return access.skills(workdir);
         }
@@ -595,6 +596,12 @@ public final class BestieTaskSessions {
         public String skill(final String skill, final Path workdir) {
             checkActive();
             return access.skill(skill, workdir);
+        }
+
+        @Override
+        public String skillResource(final String id, final String resource, final Path workdir) {
+            checkActive();
+            return access.skillResource(id, resource, workdir);
         }
 
         /** Stop append authority immediately without publishing a closure/termination receipt. */

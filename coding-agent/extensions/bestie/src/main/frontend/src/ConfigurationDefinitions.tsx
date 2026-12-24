@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { isConfigurationDocument as isObject, type ConfigurationChange, type ConfigurationDocument, type ConfigurationDraft,
   type ConfigurationLayer } from './configuration';
 import { ReferenceMultiPicker } from './ReferencePicker';
+import { SkillJarConfiguration } from './SkillJarConfiguration';
 
 const hidden = '<redacted>';
 const artifactOutput = 'artifact_output';
@@ -90,6 +91,7 @@ export function ConfigurationDefinitions({ document, other, layer, readOnly, onC
   const suggestions = referenceSuggestions(document, other);
   return <section aria-label="Agents, projects, and policies">
     <h2>Agents, projects, and policies</h2>
+    <SkillJarConfiguration document={document} readOnly={readOnly} onChange={onChange} />
     <p>Apply each form to the selected draft, then preview and confirm to save. Forms do not start a chat or task.</p>
     <AgentForm document={document} other={other} layer={layer} readOnly={readOnly} onChange={onChange} suggestions={suggestions.tools} />
     {definitions.map(definition => <DefinitionForm key={definition.key} definition={definition} document={document}
@@ -372,6 +374,7 @@ export function DefinitionReview({ initial, change }: { initial: ConfigurationDr
     const previous = initial[layer];
     const groups = [
       ...(!equivalent(previous.agents, next.agents) ? ['Agents'] : []),
+      ...(!equivalent(object(object(previous.bestie).knowledge).skillJars, object(object(next.bestie).knowledge).skillJars) ? ['SkillsJars'] : []),
       ...definitions.filter(({ key }) => !equivalent(object(previous.bestie)[key], object(next.bestie)[key])).map(({ title }) => title),
     ];
     return groups.map(group => <li key={`${layer}:${group}`}>{layer === 'base' ? 'Shared defaults' : 'Bestie settings'}: {group}</li>);

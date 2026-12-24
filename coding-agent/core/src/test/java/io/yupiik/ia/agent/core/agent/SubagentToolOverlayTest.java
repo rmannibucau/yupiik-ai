@@ -50,6 +50,9 @@ import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -248,6 +251,7 @@ class SubagentToolOverlayTest {
                 }
             };
             runner = new SubagentRunner(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     deliveryBus,
                     List.of(),
                     client,
@@ -313,6 +317,7 @@ class SubagentToolOverlayTest {
                     new ContextView(configuration.compression()),
                     new InMemorySessionStore(clock),
                     new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             configuration,
                             null,
                             todos,

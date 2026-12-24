@@ -33,6 +33,9 @@ import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
@@ -167,7 +170,17 @@ public abstract class AgentLoopSandbox implements Sandbox {
             };
             final var agents = new AgentProvider(configuration);
             final var system = new SystemPromptBuilder(
-                    configuration, null, todos, permissions, agents, providers, null, null, null, workdir);
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    configuration,
+                    null,
+                    todos,
+                    permissions,
+                    agents,
+                    providers,
+                    null,
+                    null,
+                    null,
+                    workdir);
             final var tool = new SlackContextTool(new SlackContextClient(
                     new AgentSlackContextConfiguration(true, mailbox.toString(), channel, 15), json));
             final var websearch = scenario.websearch() ? new WebSearchManager(json, configuration, http) : null;

@@ -42,6 +42,9 @@ import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
@@ -208,6 +211,7 @@ class BestieForegroundTaskFeedbackHttpTest {
                     public <T> void emit(final T event) {}
                 };
                 final var factory = new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         bus,
                         client,
                         ToolRegistry.isolated(List.of(tool)),

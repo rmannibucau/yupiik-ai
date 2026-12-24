@@ -8,12 +8,19 @@ package io.yupiik.ia.agent.bestie.knowledge;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.ia.agent.bestie.configuration.BestieKnowledgeConfiguration.SkillJarRegistration;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.maven.MavenConfiguration;
+import io.yupiik.ia.agent.maven.MavenResolver;
+import io.yupiik.ia.agent.skillsjar.SkillJar;
+import io.yupiik.ia.agent.skillsjar.SkillsJarConfiguration;
 import java.io.IOException;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,10 +31,84 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BoundAccessCoherentReadTest {
+    @Test
+    void canonicalSkillsJarsAreScopedAndReadOnlyFromTheLocalRepository(@TempDir final Path directory) throws Exception {
+        final var repository = directory.resolve("repository");
+        final var jar = repository.resolve("example/check/1/check-1.jar");
+        Files.createDirectories(jar.getParent());
+        try (final var zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+            for (final var entry : Map.of(
+                            "checks/instructions.md",
+                                    "---\nname: check\ndescription: Check things\n---\nRun the checks!\n",
+                            "checks/examples/demo.md", "Example input",
+                            "other/SKILL.md", "---\nname: other\ndescription: Another skill\n---\nDo not read.\n")
+                    .entrySet()) {
+                zip.putNextEntry(new ZipEntry(entry.getKey()));
+                zip.write(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        final var catalog = Map.of(
+                "global", new SkillJarRegistration("example:check:1", "checks/instructions.md", true, null),
+                "scoped",
+                        new SkillJarRegistration("example:check:1", "checks/instructions.md", false, List.of("audit")),
+                "disabled", new SkillJarRegistration("example:check:1", "other/SKILL.md", null, null),
+                "missing", new SkillJarRegistration("example:missing:1", "SKILL.md", true, null));
+        try (final var fixture = new Fixture(directory);
+                final var http = HttpClient.newHttpClient();
+                final var adapter = new BestieKnowledgeAdapter(
+                        fixture.support.mapper().fromString(CodingAgentConfiguration.class, "{}"),
+                        fixture.knowledge,
+                        fixture.records,
+                        fixture.support.clock(),
+                        () -> BestieKnowledgeService.Mode.OFF,
+                        () -> catalog,
+                        new MavenResolver(new MavenConfiguration(repository.toString(), List.of()), http),
+                        new SkillJar(
+                                new SkillsJarConfiguration(SkillsJarConfiguration.DEFAULT_MAX_ENTRY_BYTES),
+                                new FrontmatterParser()))) {
+            final var pin = fixture.pin(Set.of());
+            final var revision = fixture.records.revision();
+            final var foreground = adapter.bind(pin, fixture.root, "foreground", "turn", fixture.policy, null);
+            final var task = adapter.bind(pin, fixture.root, "task", "turn", fixture.policy, null, "audit");
+            final var otherTask = adapter.bind(pin, fixture.root, "other", "turn", fixture.policy, null, "other");
+            assertEquals(
+                    List.of("jar:global"),
+                    foreground.skills(fixture.root).stream()
+                            .map(skill -> skill.id())
+                            .toList());
+            assertEquals(foreground.skills(fixture.root), otherTask.skills(fixture.root));
+            assertEquals(
+                    List.of("jar:global", "jar:scoped"),
+                    task.skills(fixture.root).stream().map(skill -> skill.id()).toList());
+            assertEquals("Check things", task.skills(fixture.root).getFirst().description());
+            assertEquals(
+                    "Run the checks!", task.skill("jar:scoped", fixture.root).strip());
+            assertNull(task.skill("jar:disabled", fixture.root));
+            assertNull(task.skill("jar:missing", fixture.root));
+            assertNull(foreground.skillResource("jar:scoped", "examples/demo.md", fixture.root));
+            assertNull(task.skillResource("jar:scoped", "../other/SKILL.md", fixture.root));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> task.skillResource("jar:scoped", "examples/demo.md", fixture.root.resolve("other")));
+            for (final var access :
+                    List.of(task, task.turn("task", "next"), task.child("child", "turn", fixture.policy))) {
+                assertEquals("Example input", access.skillResource("jar:scoped", "examples/demo.md", fixture.root));
+            }
+            Files.delete(jar);
+            assertTrue(task.skills(fixture.root).isEmpty());
+            assertNull(task.skill("jar:global", fixture.root));
+            assertNull(task.skillResource("jar:global", "examples/demo.md", fixture.root));
+            assertEquals(revision, fixture.records.revision(), "Reading a local SkillsJar must not publish knowledge");
+        }
+    }
+
     @Test
     void eachOperationUsesOneActualReadBoundaryForOneAndFourDocuments(@TempDir final Path directory) {
         for (final var size : List.of(1, 4)) {

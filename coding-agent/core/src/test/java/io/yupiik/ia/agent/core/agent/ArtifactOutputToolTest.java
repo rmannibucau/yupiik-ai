@@ -26,6 +26,9 @@ import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ArtifactOutput;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
@@ -136,6 +139,7 @@ class ArtifactOutputToolTest {
             final var memory = new MemoryStore(configuration);
             final var pin = CanonicalKnowledgeAccess.Selection.legacy();
             final Supplier<SystemPromptBuilder> prompt = () -> new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     configuration,
                     memory,
                     null,
@@ -160,6 +164,7 @@ class ArtifactOutputToolTest {
             };
             try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 final var factory = new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         new SubagentDeliveryBus(),
                         new ChatClient() {},
                         ToolRegistry.isolated(List.of()),

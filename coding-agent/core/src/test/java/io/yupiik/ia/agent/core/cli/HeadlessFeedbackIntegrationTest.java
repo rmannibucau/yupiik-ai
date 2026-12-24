@@ -51,6 +51,9 @@ import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
@@ -149,7 +152,17 @@ class HeadlessFeedbackIntegrationTest {
                 };
                 final var agents = new AgentProvider(configuration);
                 final var prompt = new SystemPromptBuilder(
-                        configuration, null, todos, permissions, agents, providers, null, null, null, home);
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                        configuration,
+                        null,
+                        todos,
+                        permissions,
+                        agents,
+                        providers,
+                        null,
+                        null,
+                        null,
+                        home);
 
                 final var context = new ContextManager(configuration, usage, null);
                 final var mcp = new McpManager(configuration, mapper, List.of(new AskUserTool(mapper)), null, null);

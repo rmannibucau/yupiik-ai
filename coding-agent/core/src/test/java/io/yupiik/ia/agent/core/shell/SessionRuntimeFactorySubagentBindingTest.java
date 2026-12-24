@@ -29,6 +29,9 @@ import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
@@ -92,6 +95,7 @@ class SessionRuntimeFactorySubagentBindingTest {
                 effectiveClient = client;
             } else {
                 final var prompt = new SystemPromptBuilder(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         configuration,
                         new MemoryStore(configuration),
                         null,
@@ -296,16 +300,6 @@ class SessionRuntimeFactorySubagentBindingTest {
             public String write(final boolean global, final String fact, final Path workdir) {
                 return "denied";
             }
-
-            @Override
-            public List<CanonicalKnowledgeAccess.Skill> skills(final Path workdir) {
-                return List.of();
-            }
-
-            @Override
-            public String skill(final String id, final Path workdir) {
-                return "";
-            }
         });
     }
 
@@ -315,6 +309,7 @@ class SessionRuntimeFactorySubagentBindingTest {
             final ChatClient client,
             final ToolExecutionService service) {
         return new SessionRuntimeFactory(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 new SubagentDeliveryBus(),
                 client,
                 ToolRegistry.isolated(List.of()),

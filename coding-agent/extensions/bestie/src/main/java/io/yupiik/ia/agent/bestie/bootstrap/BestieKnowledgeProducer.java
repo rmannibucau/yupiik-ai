@@ -23,7 +23,11 @@ import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
+import io.yupiik.ia.agent.maven.MavenResolver;
+import io.yupiik.ia.agent.skillsjar.SkillJar;
+import io.yupiik.ia.agent.skillsjar.SkillsJarConfiguration;
 import java.time.Clock;
+import java.util.Map;
 
 /** Single journal-backed knowledge authority, shared by foreground, workers and bounded learning. */
 @DefaultScoped
@@ -92,17 +96,33 @@ public class BestieKnowledgeProducer {
             final BestieKnowledgeService knowledge,
             final KnowledgeRecords records,
             final Clock clock,
-            final BestieConfigurationService configuration) {
-        return new BestieKnowledgeAdapter(runtime, knowledge, records, clock, () -> {
-            final var learning = configuration.resolve().settings().learning();
-            if (learning == null || !Boolean.TRUE.equals(learning.enabled()) || learning.publication() == null) {
-                return BestieKnowledgeService.Mode.OFF;
-            }
-            return switch (learning.publication()) {
-                case off -> BestieKnowledgeService.Mode.OFF;
-                case review -> BestieKnowledgeService.Mode.REVIEW;
-                case automatic -> BestieKnowledgeService.Mode.AUTOMATIC;
-            };
-        });
+            final BestieConfigurationService configuration,
+            final MavenResolver resolver,
+            final SkillJar archive,
+            final SkillsJarConfiguration skillsJars) {
+        return new BestieKnowledgeAdapter(
+                runtime,
+                knowledge,
+                records,
+                clock,
+                () -> {
+                    final var learning = configuration.resolve().settings().learning();
+                    if (learning == null
+                            || !Boolean.TRUE.equals(learning.enabled())
+                            || learning.publication() == null) {
+                        return BestieKnowledgeService.Mode.OFF;
+                    }
+                    return switch (learning.publication()) {
+                        case off -> BestieKnowledgeService.Mode.OFF;
+                        case review -> BestieKnowledgeService.Mode.REVIEW;
+                        case automatic -> BestieKnowledgeService.Mode.AUTOMATIC;
+                    };
+                },
+                () -> {
+                    final var settings = configuration.resolve().settings().knowledge();
+                    return settings == null || !skillsJars.enabled() ? Map.of() : settings.skillJars();
+                },
+                resolver,
+                archive);
     }
 }

@@ -58,6 +58,9 @@ import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -140,6 +143,7 @@ class WebSessionManagerPromptTest {
         sessionStore = new FileSessionStore(configuration, mapper, Clock.systemUTC());
         runtimeFactory =
                 new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         new SubagentDeliveryBus(),
                         null,
                         null,

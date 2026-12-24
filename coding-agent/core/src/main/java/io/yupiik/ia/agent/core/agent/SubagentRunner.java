@@ -43,6 +43,7 @@ import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionInvocationEvidence;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -71,6 +72,8 @@ import java.util.stream.Stream;
 
 @ApplicationScoped
 public class SubagentRunner {
+    private final SkillLocator skillLocator;
+
     private final SubagentDeliveryBus deliveryBus;
     private final List<SubagentSessionHook> sessionHooks;
     protected final ChatClient chatClient;
@@ -96,6 +99,7 @@ public class SubagentRunner {
     protected final QuotaSnapshotStore quotaStore;
 
     public SubagentRunner(
+            final SkillLocator skillLocator,
             final SubagentDeliveryBus deliveryBus,
             final List<SubagentSessionHook> sessionHooks,
             final ChatClient chatClient,
@@ -119,6 +123,7 @@ public class SubagentRunner {
             final BackoffSleeper backoffSleeper,
             final SecretRedactor secretRedactor,
             final QuotaSnapshotStore quotaStore) {
+        this.skillLocator = skillLocator;
         this.deliveryBus = Objects.requireNonNull(deliveryBus, "deliveryBus");
         this.sessionHooks = List.copyOf(sessionHooks);
         this.chatClient = chatClient;
@@ -145,6 +150,7 @@ public class SubagentRunner {
     }
 
     protected SubagentRunner() {
+        this.skillLocator = null;
         this.deliveryBus = null;
         this.sessionHooks = List.of();
         this.chatClient = null;
@@ -636,6 +642,7 @@ public class SubagentRunner {
         final var subagentPermissions = retained.permissions;
 
         final var subagentSystemPromptBuilder = new SystemPromptBuilder(
+                skillLocator,
                 configuration,
                 memoryStore,
                 subagentTodoStore,

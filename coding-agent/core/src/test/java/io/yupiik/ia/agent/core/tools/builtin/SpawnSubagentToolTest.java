@@ -40,6 +40,9 @@ import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -136,6 +139,7 @@ class SpawnSubagentToolTest {
 
     private SubagentRunner mockRunner(final SubagentRegistry registry) {
         return new SubagentRunner(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 new SubagentDeliveryBus(),
                 List.of(),
                 null,
@@ -349,6 +353,7 @@ class SpawnSubagentToolTest {
             final var forwarded = new AtomicReference<BooleanSupplier>();
             final var runner =
                     new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             List.of(),
                             null,
@@ -481,6 +486,7 @@ class SpawnSubagentToolTest {
             final var captured = new AtomicReference<String>();
             final var runner =
                     new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             List.of(),
                             null,
@@ -582,6 +588,7 @@ class SpawnSubagentToolTest {
             final var captured = new AtomicReference<String>();
             final var runner =
                     new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             List.of(),
                             null,
@@ -640,6 +647,7 @@ class SpawnSubagentToolTest {
             final AtomicReference<Integer> captured = new AtomicReference<>();
             final var runner =
                     new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             List.of(),
                             null,

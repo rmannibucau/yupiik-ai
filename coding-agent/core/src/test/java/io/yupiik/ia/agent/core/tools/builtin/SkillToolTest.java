@@ -24,11 +24,15 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -45,21 +49,27 @@ class SkillToolTest {
         static Path temp;
 
         @Test
-        void sharedToolLoadsSameNamedSkillsFromEachSessionRoot(@Fusion final CodingAgentConfiguration configuration)
-                throws IOException {
+        void sharedToolLoadsSameNamedSkillsFromEachSessionRoot(@Fusion final SkillTool tool) throws IOException {
             final var first = temp.resolve("first");
             final var second = temp.resolve("second");
-            skill(first.resolve(".opencode/skills"), "shared", "First instructions");
+            final var raw = "\uFEFF---\r\nname: 'declared'\r\n---\r\nFirst instructions";
+            skill(first.resolve(".opencode/skills"), "shared", raw);
             skill(second.resolve(".opencode/skills"), "shared", "Second instructions");
-            final var tool = new SkillTool(configuration);
+            for (final var blankResource : List.of("", " ")) {
+                assertEquals(
+                        ToolResult.ok(raw),
+                        tool.execute(
+                                Map.of("name", "shared", "resource", blankResource),
+                                ToolContext.empty(first, new DisabledSandbox(first))));
+            }
             assertEquals(
-                    ToolResult.ok("First instructions"),
+                    ToolResult.ok(raw),
                     tool.execute(Map.of("name", "shared"), ToolContext.empty(first, new DisabledSandbox(first))));
             assertEquals(
                     ToolResult.ok("Second instructions"),
                     tool.execute(Map.of("name", "shared"), ToolContext.empty(second, new DisabledSandbox(second))));
             assertEquals(
-                    ToolResult.ok("First instructions"),
+                    ToolResult.ok(raw),
                     tool.execute(Map.of("name", "shared"), ToolContext.empty(first, new DisabledSandbox(first))));
         }
     }
@@ -78,15 +88,16 @@ class SkillToolTest {
             skill(first.resolve(".opencode/skills"), "only-first", "First instructions");
             skill(second.resolve(".claude/skills"), "only-second", "Second instructions");
             skill(temp.resolve("storage/skills"), "global", "Global instructions");
-            final var tool = new SkillTool(configuration);
+            final var tool = new SkillTool(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration);
             final var inSecond =
                     tool.execute(Map.of("name", "only-first"), ToolContext.empty(second, new DisabledSandbox(second)));
             assertFalse(inSecond.success());
-            assertEquals("Skill not found: only-first. Available: only-second, global", inSecond.output());
+            assertEquals("Skill not found: only-first. Available: global, only-second", inSecond.output());
             final var inFirst =
                     tool.execute(Map.of("name", "only-second"), ToolContext.empty(first, new DisabledSandbox(first)));
             assertFalse(inFirst.success());
-            assertEquals("Skill not found: only-second. Available: only-first, global", inFirst.output());
+            assertEquals("Skill not found: only-second. Available: global, only-first", inFirst.output());
         }
     }
 
@@ -104,7 +115,8 @@ class SkillToolTest {
             final var second = temp.resolve("second");
             skill(first.resolve(".yca/skills"), "local", "Local instructions");
             skill(temp.resolve("home/.agents/skills"), "global", "Global instructions");
-            final var tool = new SkillTool(configuration);
+            final var tool = new SkillTool(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration);
             final var args = Map.<String, Object>of("name", "local");
             assertEquals(
                     ToolResult.ok("Local instructions"),
@@ -133,7 +145,8 @@ class SkillToolTest {
             final var second = temp.resolve("second");
             skill(first.resolve(".opencode/skills"), "first-secret-skill", "First private description");
             skill(second.resolve(".opencode/skills"), "second-secret-skill", "Second private description");
-            final var tool = new SkillTool(configuration);
+            final var tool = new SkillTool(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration);
             final var description = tool.description(temp);
             assertTrue(description.contains("session"));
             assertFalse(description.contains("first-secret-skill"));
@@ -141,7 +154,12 @@ class SkillToolTest {
             assertFalse(description.contains("<available_skills>"));
             tool.execute(Map.of("name", "second-secret-skill"), ToolContext.empty(second, new DisabledSandbox(second)));
             assertEquals(description, tool.description(temp));
-            assertEquals(description, new SkillTool(configuration).description(second));
+            assertEquals(
+                    description,
+                    new SkillTool(
+                                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                                    configuration)
+                            .description(second));
         }
     }
 
@@ -157,7 +175,8 @@ class SkillToolTest {
             final var first = temp.resolve("first");
             skill(first.resolve(".opencode/skills"), "local", "Local instructions");
             skill(temp.resolve("storage/skills"), "global", "Global instructions");
-            final var tool = new SkillTool(configuration);
+            final var tool = new SkillTool(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration);
             assertTrue(tool.description(temp).contains("No skills are currently enabled"));
             assertFalse(tool.description(temp).contains("<available_skills>"));
             for (final var name : new String[] {"local", "global"}) {
@@ -170,7 +189,8 @@ class SkillToolTest {
                         tool.execute(args, ToolContext.empty(first, new DisabledSandbox(first))));
                 assertEquals(
                         ToolResult.error("Skills are disabled."),
-                        new SkillTool(null).execute(args, ToolContext.empty(first, new DisabledSandbox(first))));
+                        new SkillTool(new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), null)
+                                .execute(args, ToolContext.empty(first, new DisabledSandbox(first))));
             }
         }
     }
@@ -186,7 +206,8 @@ class SkillToolTest {
                 throws IOException {
             final var first = temp.resolve("first");
             skill(first.resolve(".opencode/skills"), "local", "Local instructions");
-            final var tool = new SkillTool(configuration);
+            final var tool = new SkillTool(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration);
             assertEquals(
                     ToolResult.error("name is required"),
                     tool.execute(Map.of(), ToolContext.empty(first, new DisabledSandbox(first))));

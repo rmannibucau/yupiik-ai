@@ -43,6 +43,9 @@ import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import java.io.StringReader;
@@ -116,6 +119,7 @@ class WebSessionResolveNullResultTest {
 
         final var sessionStore = new SessionStore() {};
         runtimeFactory = new SessionRuntimeFactory(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 new SubagentDeliveryBus(),
                 null,
                 null,

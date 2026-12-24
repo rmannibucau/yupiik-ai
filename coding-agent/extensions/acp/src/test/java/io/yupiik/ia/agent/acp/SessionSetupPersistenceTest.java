@@ -45,6 +45,9 @@ import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
 import io.yupiik.ia.agent.core.shell.*;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -306,6 +309,7 @@ class SessionSetupPersistenceTest {
 
         private SystemPromptBuilder builder(final Path root, final PermissionService permissions) {
             return new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     support.configuration,
                     null,
                     null,

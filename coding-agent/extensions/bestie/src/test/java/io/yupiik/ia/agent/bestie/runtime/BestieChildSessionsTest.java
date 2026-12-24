@@ -34,6 +34,9 @@ import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.*;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
@@ -231,6 +234,7 @@ class BestieChildSessionsTest {
                 final var registry = new SubagentRegistry(configuration, providers);
                 final var executions = new ToolExecutionService(configuration, emitter, List.of());
                 final var runner = new SubagentRunner(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         deliveryBus,
                         List.of(observer),
                         client,

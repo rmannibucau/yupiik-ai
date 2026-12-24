@@ -32,6 +32,9 @@ import io.yupiik.ia.agent.core.configuration.SecretRedactionMode;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.ToolCall;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -291,8 +294,18 @@ class SecretRedactorTest {
         void projectPromptUsesOwningIdentity(@TempDir final Path project) throws Exception {
             Files.writeString(project.resolve("AGENTS.md"), "Project token: " + GITHUB);
             final var redactor = redactorWithMatchers(config);
-            final var builder =
-                    new SystemPromptBuilder(config, null, null, null, null, null, null, null, redactor, project);
+            final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    config,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    redactor,
+                    project);
             builder.attachSession("prompt-owner");
             final var prompt = builder.build();
             assertFalse(prompt.contains(GITHUB));

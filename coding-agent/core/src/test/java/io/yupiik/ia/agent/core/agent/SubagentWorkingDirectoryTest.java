@@ -43,6 +43,9 @@ import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -177,6 +180,7 @@ class SubagentWorkingDirectoryTest {
                 };
                 try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                     final var runner = new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             bus,
                             List.of(),
                             client,
@@ -314,6 +318,7 @@ class SubagentWorkingDirectoryTest {
             final var clock = Clock.systemUTC();
             try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 final var runner = new SubagentRunner(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         new SubagentDeliveryBus(),
                         List.of(),
                         client,

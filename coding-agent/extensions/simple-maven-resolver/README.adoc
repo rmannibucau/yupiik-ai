@@ -1,0 +1,61 @@
+= Simple Maven Resolver
+
+The resolver downloads exact release JARs without Maven runtime dependencies.
+Configure repository URLs and settings paths only through trusted user configuration, not from project manifests or dependency metadata.
+
+[source,properties]
+----
+yca.maven.repositories.length=2
+yca.maven.repositories.0.id=internal
+yca.maven.repositories.0.url=https://packages.example.org/maven
+yca.maven.repositories.0.includes=com/example
+yca.maven.repositories.1.url=https://repo.maven.apache.org/maven2/
+yca.maven.repositories.1.excludes=com/example
+yca.maven.settingsXml=/path/to/trusted/settings.xml
+yca.maven.maxDownloadBytes=104857600
+----
+
+On a cache miss, matching repositories are tried in list order.
+The resolver streams each JAR download to a temporary file, enforcing `yca.maven.maxDownloadBytes` even when the response has no `Content-Length` header.
+The limit is a positive byte count and defaults to 104,857,600 bytes (100 MiB); it does not apply to existing local JARs.
+A download is published atomically only if it can be opened as a JAR; an oversized or unreadable download is discarded and the resolver tries the next matching repository.
+Includes and excludes match slash-separated path prefixes at segment boundaries; excludes win and an empty include list allows all paths.
+An optional `id` selects the matching `<servers><server><id>` entry in the user settings file; a missing file or unmatched ID means anonymous access.
+`yca.maven.settingsXml` defaults to `~/.m2/settings.xml` and is only read when attempting a named repository after a local cache miss.
+If settings cannot be read or parsed, the named repository attempt fails without sending a request, and repositories without an ID can still be tried.
+Local-only reads never consult settings or make network requests.
+
+The supported settings are `<username>` and `<password>` for preemptive Basic authentication, and `<configuration><httpHeaders><property><name>...` with a companion `<value>` for each header.
+Use an `Authorization` header for a token *instead of* Basic authentication.
+Settings values support one pass of `${env.NAME}` or `${property.name}` interpolation; unresolved expressions fail the affected attempt without printing their values.
+Mirrors, profiles and Maven proxy settings are not supported.
+
+The resolver borrows the injected `java.net.http.HttpClient`; it neither closes the client nor overrides its redirect policy.
+YCA uses its existing shared HTTP client, including its configured proxy and TLS policy and its normal redirect handling.
+Only use repositories and redirect destinations you trust with your credentials; standalone callers can disable redirects on the client they supply.
+Credential-bearing requests require HTTPS by default, including loopback.
+For a trusted HTTP repository only, set `yca.maven.repositories.<index>.allowCredentialsOverHttp` to true.
+WARNING: HTTP does not encrypt credentials in transit.
+Keep TLS certificate verification enabled and disable HTTP debug and JVM-level wire logging when sending credentials.
+
+== Encrypted server passwords
+
+This read-only compatibility layer resolves `<server><password>` using authorized master material already configured by the user.
+It does not encrypt passwords, look for missing keys, or resolve encrypted usernames, headers, or other fields.
+Use Maven's tooling to create the password values and security files.
+
+* https://maven.apache.org/guides/mini/guide-encryption.html[Maven 3 legacy]: `{base64}` passwords (including annotated legacy values) use the decorated `<master>` in `settings-security.xml`.
+The JVM system property `settings.security` overrides the default location, which is beside the selected `settings.xml`.
+Relocated masters and legacy custom dispatchers are not supported.
+Legacy encryption is for compatibility only; prefer Maven 4 for new settings.
+* https://maven.apache.org/guides/mini/guide-encryption-4.html[Maven 4]: dispatcher envelopes with version `4.0` through `4.4` are recognized.
+`master` accepts `AES/GCM/NoPadding` and the equivalent `PBKDF2WithHmacSHA512/AES/GCM/NoPadding` name, and obtains its `source` from the `master` configuration in `settings-security4.xml`.
+The JVM system property `maven.settings.security` overrides the default location, which is beside the selected `settings.xml`.
+`masterSourceLookup` resolves its inline source without reading a security file, and `legacy` uses the Maven 3 rules above.
+* Maven 4 sources are `env:NAME`, `system-property:NAME`, and `file:/absolute/path` (the first non-comment line, trimmed).
+Protect files containing cleartext secrets and only point trusted settings at sources you authorize for the destination repository.
+The resolver does not invoke helpers or prompts, load custom dispatchers or sources, or read Maven CLI or project configuration for these overrides.
+Security XML is not interpolated.
+
+Missing or unsupported security configuration and decryption errors fail the affected repository attempt without sending the password or reporting secret values.
+Plaintext credentials and local cache hits do not read either security file.

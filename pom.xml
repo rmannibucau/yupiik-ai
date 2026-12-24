@@ -435,8 +435,9 @@
             <systemPropertyVariables>
               <java.util.logging.manager>io.yupiik.logging.jul.YupiikLogManager</java.util.logging.manager>
               <org.jline.terminal.type>dumb</org.jline.terminal.type>
-              <yca.secrets.maven.settings>/tmp/yca-test-does-not-exist/settings.xml</yca.secrets.maven.settings>
-              <yca.secrets.maven.masterSecret>/tmp/yca-test-does-not-exist/settings-security4.xml</yca.secrets.maven.masterSecret>
+              <yca.maven.settingsXml>${maven.multiModuleProjectDirectory}/.mvn/test-settings.xml</yca.maven.settingsXml>
+              <yca.secrets.maven.settings>${maven.multiModuleProjectDirectory}/.mvn/test-settings.xml</yca.secrets.maven.settings>
+              <yca.secrets.maven.masterSecret>${maven.multiModuleProjectDirectory}/.mvn/settings-security4.xml</yca.secrets.maven.masterSecret>
               <project.build.directory>${project.build.directory}</project.build.directory>
               <fusion.launcher.useHook>false</fusion.launcher.useHook>
               <fusion.http-server.port>0</fusion.http-server.port>

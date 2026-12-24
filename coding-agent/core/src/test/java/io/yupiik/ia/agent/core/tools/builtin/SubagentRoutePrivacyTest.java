@@ -43,6 +43,9 @@ import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -1262,6 +1265,7 @@ class SubagentRoutePrivacyTest {
             final var registry = new SubagentRegistry(config, manager);
             final var runner =
                     new SubagentRunner(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             new SubagentDeliveryBus(),
                             List.of(),
                             null,

@@ -36,11 +36,15 @@ import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLoader;
 import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -54,6 +58,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 @ExtendWith(TestJsonMapper.class)
 class SystemPromptBuilderTest {
+    private static final SkillLocator LOCATOR =
+            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser())));
 
     @TempDir
     Path storageHome;
@@ -106,6 +112,7 @@ class SystemPromptBuilderTest {
     private SystemPromptBuilder builder(
             final CodingAgentConfiguration cfg, final TodoPromptResolver resolver, final ProviderManager manager) {
         return new SystemPromptBuilder(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                 cfg,
                 null,
                 null,
@@ -142,6 +149,7 @@ class SystemPromptBuilderTest {
             Files.createDirectories(storageAgents.getParent());
             Files.writeString(storageAgents, "# Storage AGENTS\nstorage rule");
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     withStorageHomeHomeWorkingDir(
                             configuration,
                             storageAgents.getParent().toString(),
@@ -180,7 +188,17 @@ class SystemPromptBuilderTest {
             Files.writeString(skill, "---\nname: custom-name\ndescription: a skill\n---\nUse the skill body here.");
             final var cfg = withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString());
             final var builder = new SystemPromptBuilder(
-                    cfg, null, null, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var prompt = builder.build();
             assertFalse(
                     prompt.contains("<skill name=\"custom-name\">"),
@@ -188,10 +206,11 @@ class SystemPromptBuilderTest {
             assertFalse(
                     prompt.contains("Use the skill body here."),
                     "skill bodies should never be inlined; they load on demand via the skill tool");
-            final var catalog = SkillLocator.availableSkillsCatalog(cfg, cfg.resolveWorkingDir());
+            final var catalog = LOCATOR.availableSkillsCatalog(cfg, cfg.resolveWorkingDir());
             assertTrue(prompt.contains(catalog), "metadata must be available in this session's prompt");
             assertTrue(
-                    catalog.contains("<skill><name>custom-name</name>"), "catalog should list the skill: " + catalog);
+                    catalog.contains("<skill><name>my-skill</name>"),
+                    "catalog should use the loadable directory name: " + catalog);
             assertTrue(
                     catalog.contains("<description>a skill</description>"),
                     "catalog should carry the description: " + catalog);
@@ -207,15 +226,57 @@ class SystemPromptBuilderTest {
             Files.writeString(skill, "---\nname: proj-skill\n---\nproject skill body");
             final var cfg = withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString());
             final var builder = new SystemPromptBuilder(
-                    cfg, null, null, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var prompt = builder.build();
             assertFalse(
                     prompt.contains("<skill name=\"proj-skill\">"),
                     "no skill block should be inlined in the system prompt");
             assertTrue(
-                    SkillLocator.availableSkillsCatalog(cfg, cfg.resolveWorkingDir())
+                    LOCATOR.availableSkillsCatalog(cfg, cfg.resolveWorkingDir())
                             .contains("<skill><name>proj-skill</name>"),
                     "the skill tool catalog should still list project skills");
+        }
+
+        @Test
+        void malformedExternalCatalogFallsBackToFilesystemSkills() throws IOException {
+            final var skill = project.resolve(".yca/skills/local-skill/SKILL.md");
+            Files.createDirectories(skill.getParent());
+            Files.writeString(skill, "---\ndescription: Local & <safe>\n---\nprivate body");
+            final var failing = new SkillLoader() {
+                @Override
+                public List<SkillLocator.SkillDescriptor> catalog(
+                        final CodingAgentConfiguration config, final Path workdir) throws IOException {
+                    throw new IOException("Invalid external declarations");
+                }
+
+                @Override
+                public String load(
+                        final CodingAgentConfiguration config,
+                        final Path workdir,
+                        final String name,
+                        final String resource) {
+                    throw new AssertionError("Prompt discovery must not load a skill body");
+                }
+            };
+            final var locator = new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()), failing));
+            final var cfg = withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString());
+            final var builder =
+                    new SystemPromptBuilder(locator, cfg, null, null, null, null, null, null, null, null, project);
+            final var prompt = builder.build();
+            assertTrue(prompt.contains("External skills could not be listed: Invalid external declarations"));
+            assertTrue(prompt.contains("<name>local-skill</name><description>Local &amp; &lt;safe&gt;</description>"));
+            assertFalse(prompt.contains("private body"));
+            assertEquals(prompt, builder.build());
         }
 
         @Test
@@ -238,6 +299,7 @@ class SystemPromptBuilderTest {
                     final var permissions = new PermissionService(cfg, workdir);
                     permissions.setMode(mode);
                     final var builder = new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             cfg,
                             null,
                             null,
@@ -290,6 +352,7 @@ class SystemPromptBuilderTest {
                     final var permissions = new PermissionService(cfg, workdir);
                     permissions.setMode(mode);
                     final var builder = new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             cfg,
                             null,
                             null,
@@ -332,8 +395,30 @@ class SystemPromptBuilderTest {
                     storageHome.toString(),
                     storageHome.resolve("home").toString(),
                     first.toString());
-            final var a = new SystemPromptBuilder(cfg, null, null, null, null, null, null, null, null, first);
-            final var b = new SystemPromptBuilder(cfg, null, null, null, null, null, null, null, null, second);
+            final var a = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    first);
+            final var b = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    second);
 
             final var promptA = a.build();
             final var promptB = b.build();
@@ -353,6 +438,7 @@ class SystemPromptBuilderTest {
             Files.writeString(project.resolve("AGENTS.md"), "# unrelated framework rule\nframework-specific rule");
             final var target = Files.createDirectory(project.getParent().resolve(project.getFileName() + "-scaffold"));
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     withStorageHomeWorkingDirProjectDir(
                             configuration, storageHome.toString(), project.toString(), target.toString()),
                     null,
@@ -380,6 +466,7 @@ class SystemPromptBuilderTest {
         @Test
         void promptDrivenTargetGuidanceIsEmittedForScaffoldRequests() throws Exception {
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString()),
                     null,
                     null,
@@ -405,6 +492,7 @@ class SystemPromptBuilderTest {
         void promptWithoutScaffoldTargetKeepsWorkingDirContext() throws Exception {
             Files.writeString(project.resolve("README.md"), "# my repo\nowner docs");
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString()),
                     null,
                     null,
@@ -444,7 +532,7 @@ class SystemPromptBuilderTest {
         @Test
         void skillsLocatorIncludesAgentsGlobalDir() {
             final var cfg = configuration;
-            final var dirs = SkillLocator.skillDirectories(cfg, cfg.resolveWorkingDir());
+            final var dirs = LOCATOR.skillDirectories(cfg, cfg.resolveWorkingDir());
             assertTrue(
                     dirs.contains(Path.of(cfg.resolveHome(), ".agents", "skills")),
                     "~/.agents/skills should be a global skill directory: " + dirs);
@@ -455,7 +543,18 @@ class SystemPromptBuilderTest {
             final var working = project.resolve("launch");
             final var target = project.resolve("target");
             final var cfg = withWorkingDirProjectDir(configuration, working.toString(), target.toString());
-            final var builder = new SystemPromptBuilder(cfg, null, null, null, null, null, null, null, null, target);
+            final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    target);
 
             final var prompt = builder.build();
 
@@ -466,8 +565,18 @@ class SystemPromptBuilderTest {
 
         @Test
         void temporaryFileGuidanceUsesOnlyRuntimeSuppliedScratch() {
-            final var builder =
-                    new SystemPromptBuilder(configuration, null, null, null, null, null, null, null, null, project);
+            final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    configuration,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    project);
             final var withoutScratch = builder.build();
             assertTrue(withoutScratch.contains("If absent, ask; never invent it."), withoutScratch);
             assertFalse(withoutScratch.contains("- Session scratch directory (<scratch>):"), withoutScratch);
@@ -485,7 +594,8 @@ class SystemPromptBuilderTest {
             assertTrue(prompt.contains("git rev-parse --git-path info/exclude"), prompt);
             assertTrue(
                     prompt.contains("keep .yca/ untracked. When explicitly requested, force-add only the named"
-                            + " file (git add -f): .yca/memory/MEMORY.md, .yca/skills/<name>/SKILL.md, or"
+                            + " file (git add -f): .yca/memory/MEMORY.md, .yca/skills/<name>/SKILL.md,"
+                            + " .yca/skills.jar.json, or"
                             + " .yca/configuration.json after checking it contains no credentials or other secrets."),
                     prompt);
             assertTrue(prompt.contains("Preserve existing app/test temp-dir handling"), prompt);
@@ -497,7 +607,17 @@ class SystemPromptBuilderTest {
             final var todos = new TodoStore(cfg, mapper);
             todos.replace(List.of(new TodoItem("step one", "pending")));
             final var builder = new SystemPromptBuilder(
-                    cfg, null, todos, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    todos,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var prompt = builder.build();
             assertFalse(prompt.contains("Current todo list"), "todos must not be part of the system prompt anymore");
             assertFalse(prompt.contains("Date: "), "the date must not be part of the system prompt anymore");
@@ -515,7 +635,17 @@ class SystemPromptBuilderTest {
             final var memory = new MemoryStore(cfg);
             memory.append(true, List.of("- a durable global fact"), cfg.resolveWorkingDir());
             final var builder = new SystemPromptBuilder(
-                    cfg, memory, null, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    memory,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var prompt = builder.build();
             assertTrue(
                     prompt.contains("<memory>") && prompt.contains("a durable global fact"),
@@ -535,7 +665,17 @@ class SystemPromptBuilderTest {
             final var memory = new MemoryStore(cfg);
             memory.append(true, List.of("- fact one", "- fact one", "- fact two"), cfg.resolveWorkingDir());
             final var builder = new SystemPromptBuilder(
-                    cfg, memory, null, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    memory,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var prompt = builder.build();
             final var section = prompt.substring(prompt.indexOf("<memory>"), prompt.indexOf("</memory>"));
             assertEquals(1, occurrences(section, "- fact one"), "duplicated bullets must be deduplicated: " + section);
@@ -548,7 +688,17 @@ class SystemPromptBuilderTest {
             final var memory = new MemoryStore(cfg);
             memory.append(true, List.of("- a durable global fact"), cfg.resolveWorkingDir());
             final var builder = new SystemPromptBuilder(
-                    cfg, memory, null, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    memory,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var first = builder.build();
             // a mid-session memory_write mutates MEMORY.md but must not rewrite the frozen prompt snapshot
             memory.append(true, List.of("- a fact added mid-session"), cfg.resolveWorkingDir());
@@ -605,7 +755,17 @@ class SystemPromptBuilderTest {
             Files.writeString(skill, "---\nname: my-skill\n---\nbody");
             final var cfg = withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString());
             final var builder = new SystemPromptBuilder(
-                    cfg, null, null, null, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var prompt = builder.build();
             assertFalse(prompt.contains("<skill name=\"my-skill\">"));
             assertFalse(prompt.contains("<available_skills>"));
@@ -633,7 +793,17 @@ class SystemPromptBuilderTest {
             final var permissions = new PermissionService(cfg, (cfg).resolveWorkingDir());
             permissions.setMode(AgentMode.PLAN);
             final var builder = new SystemPromptBuilder(
-                    cfg, null, null, permissions, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    permissions,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             assertTrue(
                     builder.sessionState(null).contains("Mode: PLAN"),
                     "plan mode must be reported in the volatile tail");
@@ -654,7 +824,17 @@ class SystemPromptBuilderTest {
             final var permissions = new PermissionService(cfg, (cfg).resolveWorkingDir());
             permissions.setMode(AgentMode.PLAN);
             final var builder = new SystemPromptBuilder(
-                    cfg, null, null, permissions, null, null, null, null, null, (cfg).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    cfg,
+                    null,
+                    null,
+                    permissions,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (cfg).resolveWorkingDir());
             final var state = builder.sessionState(null);
             assertTrue(
                     state.contains(
@@ -672,6 +852,7 @@ class SystemPromptBuilderTest {
             final var permissions = new PermissionService(cfg, (cfg).resolveWorkingDir());
             permissions.setMode(AgentMode.PLAN);
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     cfg,
                     null,
                     null,
@@ -709,6 +890,7 @@ class SystemPromptBuilderTest {
             final var permissions = new PermissionService(cfg, (cfg).resolveWorkingDir());
             permissions.setMode(AgentMode.PLAN);
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     cfg,
                     null,
                     null,
@@ -737,6 +919,7 @@ class SystemPromptBuilderTest {
             final var permissions = new PermissionService(cfg, (cfg).resolveWorkingDir());
             permissions.setMode(AgentMode.PLAN);
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     cfg,
                     null,
                     null,
@@ -760,6 +943,7 @@ class SystemPromptBuilderTest {
             final var svc = new PermissionService(cfg, (cfg).resolveWorkingDir());
             svc.setMode(AgentMode.PLAN);
             final var prompt = new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             cfg,
                             null,
                             null,
@@ -861,6 +1045,7 @@ class SystemPromptBuilderTest {
             final var permissions = new PermissionService(cfg, (cfg).resolveWorkingDir());
             permissions.setMode(AgentMode.PLAN);
             final var builder = new SystemPromptBuilder(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     cfg,
                     null,
                     null,
@@ -1169,6 +1354,7 @@ class SystemPromptBuilderTest {
             final var svc = new PermissionService(cfg, (cfg).resolveWorkingDir());
             svc.setMode(AgentMode.PLAN);
             final var prompt = new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             cfg,
                             null,
                             null,
@@ -1208,6 +1394,7 @@ class SystemPromptBuilderTest {
             final var svc = new PermissionService(cfg, (cfg).resolveWorkingDir());
             svc.setMode(AgentMode.PLAN);
             final var prompt = new SystemPromptBuilder(
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                             cfg,
                             null,
                             null,
@@ -1355,7 +1542,17 @@ class SystemPromptBuilderTest {
                 final var permissions = new PermissionService(cfg, project);
                 permissions.setMode(AgentMode.BUILD);
                 final var builder = new SystemPromptBuilder(
-                        cfg, null, null, permissions, null, manager, todoResolver(), null, null, project);
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                        cfg,
+                        null,
+                        null,
+                        permissions,
+                        null,
+                        manager,
+                        todoResolver(),
+                        null,
+                        null,
+                        project);
                 final var instructions = new SessionMetadata.Instructions(instructionMode, List.of("accepted-client"));
                 if ("append".equals(instructionMode)) {
                     // Huge defaults for another provider are real retained text, not a fixed setup allowance.

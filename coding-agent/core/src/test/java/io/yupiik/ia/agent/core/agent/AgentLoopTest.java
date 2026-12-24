@@ -74,6 +74,9 @@ import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.PlanTodoSeeder;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -2333,7 +2336,18 @@ class AgentLoopTest {
                         registryOf(),
                         null,
                         null,
-                        new SystemPromptBuilder(sessionConfig, null, null, null, null, null, null, null, null, root));
+                        new SystemPromptBuilder(
+                                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                                sessionConfig,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                root));
 
                 loop.updateChatSettings(ChatSettings.EMPTY.withModel("replacement"));
                 assertEquals("done", loop.run("check", null, "session", null, () -> false));
@@ -5197,7 +5211,17 @@ class AgentLoopTest {
             });
             final var builder =
                     new SystemPromptBuilder(
-                            cfg, memory, null, null, null, null, null, null, null, (cfg).resolveWorkingDir()) {
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                            cfg,
+                            memory,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            (cfg).resolveWorkingDir()) {
                         @Override
                         public String build(final String prompt, final AgentConfiguration agent) {
                             return "system\n\n" + memorySection(prompt);
@@ -5241,7 +5265,17 @@ class AgentLoopTest {
             final var registry = registryOf(new MemoryWriteTool(memory));
             final var builder =
                     new SystemPromptBuilder(
-                            cfg, memory, null, null, null, null, null, null, null, (cfg).resolveWorkingDir()) {
+                            new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                            cfg,
+                            memory,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            (cfg).resolveWorkingDir()) {
                         @Override
                         public String build(final String prompt, final AgentConfiguration agent) {
                             return "system\n\n" + memorySection(prompt);

@@ -62,6 +62,9 @@ import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionInvocationEvidence;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.builtin.BashTool;
@@ -464,6 +467,7 @@ class BestieEnvironmentSecretTest {
                 }
             };
             final var core = new SessionRuntimeFactory(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
                     null,
                     null,

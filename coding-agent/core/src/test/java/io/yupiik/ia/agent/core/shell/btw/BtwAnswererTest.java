@@ -49,6 +49,9 @@ import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.TestSessionStores;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -662,7 +665,17 @@ class BtwAnswererTest {
             // loop.
             final var configuration = baseline;
             final var builder = new SystemPromptBuilder(
-                    configuration, null, null, null, null, null, null, null, null, (configuration).resolveWorkingDir());
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                    configuration,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    (configuration).resolveWorkingDir());
             final var expectedSystem = builder.build(null, null);
             final var expectedNames = toolRegistry.toWireTools(configuration.resolveWorkingDir()).stream()
                     .map(t -> t.function().name())
@@ -1007,8 +1020,18 @@ class BtwAnswererTest {
 
     private SystemPromptBuilder rootBuilder(final Path root) {
         final var configuration = rootConfig(root);
-        final var builder =
-                new SystemPromptBuilder(configuration, null, null, null, null, null, null, null, null, root);
+        final var builder = new SystemPromptBuilder(
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                configuration,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                root);
 
         return builder;
     }
@@ -1023,7 +1046,8 @@ class BtwAnswererTest {
                     }
                 },
                 new BashTool(NOOP, new ProcessService()),
-                new SkillTool(configuration));
+                new SkillTool(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration));
         toolRegistry = new ToolRegistry(null) {
             @Override
             public List<EmbeddedTool> tools() {

@@ -1,3 +1,36 @@
 = Bestie
 
 See the link:../../../documentation/src/main/minisite/content/coding-agent/bestie/index.adoc[Bestie documentation] for implementation status, bootstrap and configuration ownership, maintainer guidance and qualification limits.
+
+== Local SkillsJars
+
+In the trusted Bestie Configuration UI, open *SkillsJars* in guided mode.
+Register an unused skill ID, an exact Maven `groupId:artifactId:version`, and the case-sensitive relative path to the skill file, for example `review/instructions.md`.
+Enable the registration globally or enter the IDs of the Bestie tasks that may use it, then preview and confirm the draft.
+Without either selection, the registration is disabled.
+The equivalent trusted configuration is:
+
+[source,json]
+----
+{
+  "bestie": {
+    "knowledge": {
+      "skillJars": {
+        "review": {
+          "gav": "com.example:skills:1.0",
+          "entry": "skills/review/SKILL.md",
+          "tasks": ["audit"]
+        }
+      }
+    }
+  }
+}
+----
+
+Use `"global": true` for foreground sessions and all tasks; children inherit their parent's selection.
+Task-only registrations are not visible to foreground sessions or other tasks.
+The Bestie settings catalog, when present, replaces the Shared defaults catalog; use an empty object to disable all inherited registrations.
+Selections are made when canonical access is bound, so existing sessions do not pick up registry edits mid-session.
+Enabled skills appear under their `jar:<id>` name and observe the session's existing model disclosure policy.
+Bestie reads the JAR in the configured local Maven repository (`yca.maven.localRepository`); it neither downloads it nor copies, extracts, or digests it.
+Missing, invalid, or unreadable local entries are unavailable.

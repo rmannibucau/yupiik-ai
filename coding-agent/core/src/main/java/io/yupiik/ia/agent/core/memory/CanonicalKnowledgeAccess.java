@@ -11,7 +11,6 @@ import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import java.nio.file.Path;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -194,10 +193,9 @@ public final class CanonicalKnowledgeAccess {
 
         String write(boolean global, String fact, Path workdir);
 
-        List<Skill> skills(Path workdir);
-
-        String skill(String id, Path workdir);
+        /** Optional product-owned capability from this pin; decorators must retain its authorization boundary. */
+        default <T> T extension(final Class<T> type) {
+            return null;
+        }
     }
-
-    public record Skill(String id, String description) {}
 }

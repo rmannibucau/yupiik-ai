@@ -98,6 +98,9 @@ import io.yupiik.ia.agent.core.shell.ShellFrontend;
 import io.yupiik.ia.agent.core.shell.ShellIO;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
@@ -316,6 +319,7 @@ class BestieForegroundSessionsTest {
         };
         factory =
                 new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         deliveryBus,
                         client,
                         ToolRegistry.isolated(List.of()),
@@ -1830,6 +1834,7 @@ class BestieForegroundSessionsTest {
                     managed ? durable.config : foregroundConfiguration(),
                     profile());
             final var runner = new SubagentRunner(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     deliveryBus,
                     List.of(children),
                     forbidden,

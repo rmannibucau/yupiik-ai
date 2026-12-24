@@ -57,6 +57,9 @@ import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionInvocationEvidence;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
@@ -465,6 +468,7 @@ class TaskBudgetDispatchAcceptanceTest {
                 }
             };
             final var sessions = new SessionRuntimeFactory(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     bus,
                     null,
                     null,

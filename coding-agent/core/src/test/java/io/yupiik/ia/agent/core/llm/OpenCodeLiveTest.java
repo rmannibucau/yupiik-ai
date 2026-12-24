@@ -24,6 +24,9 @@ import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
@@ -31,6 +34,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.*;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -64,7 +68,17 @@ class OpenCodeLiveTest {
         // Exercise the real agent prompt, not a short stand-in or captured OpenCode instructions.
         final var providers = new ProviderManager(cfg, mapper);
         messages.add(Message.system(new SystemPromptBuilder(
-                        cfg, null, null, null, null, providers, null, null, null, (cfg).resolveWorkingDir())
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                        cfg,
+                        null,
+                        null,
+                        null,
+                        null,
+                        providers,
+                        null,
+                        null,
+                        null,
+                        (cfg).resolveWorkingDir())
                 .build()));
         messages.add(
                 Message.user("Call read for " + fixture + ". Then reply only with the file content. Do not reason."));

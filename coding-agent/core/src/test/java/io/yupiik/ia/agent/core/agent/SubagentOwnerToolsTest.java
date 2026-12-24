@@ -22,6 +22,9 @@ import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -164,6 +167,7 @@ class SubagentOwnerToolsTest {
         try (client;
                 final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             runner.set(new SubagentRunner(
+                    new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                     new SubagentDeliveryBus(),
                     List.of(),
                     client,

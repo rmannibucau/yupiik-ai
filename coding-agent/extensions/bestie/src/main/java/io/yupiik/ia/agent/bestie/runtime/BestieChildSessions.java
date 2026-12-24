@@ -14,6 +14,7 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
+import io.yupiik.ia.agent.bestie.knowledge.BestieSkillAccess;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
@@ -296,7 +297,7 @@ public class BestieChildSessions implements SubagentSessionHook {
         }
     }
 
-    private static class ChildAccess implements CanonicalKnowledgeAccess.Access, SessionInvocationEvidence {
+    private static class ChildAccess implements BestieSkillAccess, SessionInvocationEvidence {
         private final BestieKnowledgeAdapter.BoundAccess access;
         private final Runnable parentActive;
         private final Consumer<ChatSettings> route;
@@ -390,7 +391,7 @@ public class BestieChildSessions implements SubagentSessionHook {
         }
 
         @Override
-        public List<CanonicalKnowledgeAccess.Skill> skills(final Path workdir) {
+        public List<BestieSkillAccess.Skill> skills(final Path workdir) {
             checkActive();
             return access.skills(workdir);
         }
@@ -399,6 +400,12 @@ public class BestieChildSessions implements SubagentSessionHook {
         public String skill(final String id, final Path workdir) {
             checkActive();
             return access.skill(id, workdir);
+        }
+
+        @Override
+        public String skillResource(final String id, final String resource, final Path workdir) {
+            checkActive();
+            return access.skillResource(id, resource, workdir);
         }
     }
 

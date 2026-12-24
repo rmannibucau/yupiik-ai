@@ -60,6 +60,7 @@ import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.tools.ArtifactOutput;
@@ -96,6 +97,8 @@ import java.util.concurrent.ExecutorService;
  */
 @ApplicationScoped
 public class SessionRuntimeFactory {
+    private final SkillLocator skillLocator;
+
     private final SubagentDeliveryBus deliveryBus;
     private final ChatClient chatClient;
     private final ToolRegistry toolRegistry;
@@ -123,6 +126,7 @@ public class SessionRuntimeFactory {
     private final NotificationService notificationService;
 
     public SessionRuntimeFactory(
+            final SkillLocator skillLocator,
             final SubagentDeliveryBus deliveryBus,
             final ChatClient chatClient,
             final ToolRegistry toolRegistry,
@@ -148,6 +152,7 @@ public class SessionRuntimeFactory {
             final QuotaSnapshotStore quotaStore,
             final SecretRedactor secretRedactor,
             final NotificationService notificationService) {
+        this.skillLocator = skillLocator;
         this.deliveryBus = Objects.requireNonNull(deliveryBus, "deliveryBus");
         this.chatClient = chatClient;
         this.toolRegistry = toolRegistry;
@@ -585,6 +590,7 @@ public class SessionRuntimeFactory {
         }
         final var prompt =
                 new SystemPromptBuilder(
+                        skillLocator,
                         configuration,
                         memoryStore,
                         null,
@@ -794,6 +800,7 @@ public class SessionRuntimeFactory {
             final var systemPromptBuilder = wiring != null
                     ? wiring.prompt()
                     : new SystemPromptBuilder(
+                            skillLocator,
                             configuration,
                             memoryStore,
                             todos,
@@ -1045,6 +1052,7 @@ public class SessionRuntimeFactory {
             final List<Path> additionalDirectories,
             final SessionMetadata.Instructions instructions) {
         final var builder = new SystemPromptBuilder(
+                skillLocator,
                 configuration,
                 memoryStore,
                 null,
@@ -1089,6 +1097,7 @@ public class SessionRuntimeFactory {
 
     /** For subclasses wiring a fake session (tests). */
     protected SessionRuntimeFactory() {
+        this.skillLocator = null;
         this.deliveryBus = null;
         this.chatClient = null;
         this.toolRegistry = null;

@@ -264,13 +264,8 @@ public final class SubagentExecution {
         }
 
         @Override
-        public List<CanonicalKnowledgeAccess.Skill> skills(final Path workdir) {
-            return delegate.skills(workdir);
-        }
-
-        @Override
-        public String skill(final String id, final Path workdir) {
-            return delegate.skill(id, workdir);
+        public <T> T extension(final Class<T> type) {
+            return delegate.extension(type);
         }
     }
 

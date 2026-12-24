@@ -37,6 +37,9 @@ import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import java.io.OutputStream;
 import java.io.PrintStream;
@@ -94,6 +97,7 @@ class WebSessionManagerCloseTest {
         final var sessionStore = new SessionStore() {};
         final var runtimeFactory =
                 new SessionRuntimeFactory(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
                         new SubagentDeliveryBus(),
                         null,
                         null,

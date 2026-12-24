@@ -108,8 +108,10 @@ public class SystemPromptBuilder {
      * {@code null} until the first build; {@code ""} when memory is disabled or empty.
      */
     private String cachedMemorySection;
-    /** Metadata only, frozen for this session just like its durable memory snapshot. */
-    private String cachedSkillsCatalog;
+    /** Rendered metadata and any discovery warning, frozen for this session. */
+    private List<String> cachedSkillBlocks;
+
+    private final SkillLocator skillLocator;
     /** Rendered once at successful setup, including the client headers and root-policy explanation. */
     private String retainedContext = "";
 
@@ -218,6 +220,7 @@ public class SystemPromptBuilder {
     }
 
     public SystemPromptBuilder(
+            final SkillLocator skillLocator,
             final CodingAgentConfiguration configuration,
             final MemoryStore memoryStore,
             final TodoStore todoStore,
@@ -229,6 +232,7 @@ public class SystemPromptBuilder {
             final SecretRedactor secretRedactor,
             final Path workdir) {
         this(
+                skillLocator,
                 configuration,
                 memoryStore,
                 todoStore,
@@ -243,6 +247,7 @@ public class SystemPromptBuilder {
     }
 
     public SystemPromptBuilder(
+            final SkillLocator skillLocator,
             final CodingAgentConfiguration configuration,
             final MemoryStore memoryStore,
             final TodoStore todoStore,
@@ -254,6 +259,7 @@ public class SystemPromptBuilder {
             final SecretRedactor secretRedactor,
             final Path workdir,
             final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+        this.skillLocator = Objects.requireNonNull(skillLocator, "skillLocator");
         this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = configuration;
@@ -272,6 +278,7 @@ public class SystemPromptBuilder {
     }
 
     protected SystemPromptBuilder(final Path workdir, final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+        this.skillLocator = null;
         this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = null;
@@ -378,7 +385,7 @@ public class SystemPromptBuilder {
                 + " clean commands when targeted removal suffices. If ownership or continued usefulness is"
                 + " uncertain, ask rather than delete.\n");
         sb.append("- Git repositories: keep .yca/ untracked. When explicitly requested, force-add only the named"
-                + " file (git add -f): .yca/memory/MEMORY.md, .yca/skills/<name>/SKILL.md, or"
+                + " file (git add -f): .yca/memory/MEMORY.md, .yca/skills/<name>/SKILL.md, .yca/skills.jar.json, or"
                 + " .yca/configuration.json after checking it contains no credentials or other secrets."
                 + " If git check-ignore -q .yca/ fails, append .yca/ to the file"
                 + " resolved by git rev-parse --git-path info/exclude."
@@ -453,6 +460,25 @@ public class SystemPromptBuilder {
         return render(prompt, null, includeDroppedText).check();
     }
 
+    private List<String> skillBlocks() {
+        if (cachedSkillBlocks == null) {
+            final var blocks = new ArrayList<String>();
+            List<SkillLocator.SkillDescriptor> skills;
+            try {
+                skills = skillLocator.catalog(configuration, workdir, knowledgeSelection);
+            } catch (final IOException e) {
+                blocks.add("\nExternal skills could not be listed: " + e.getMessage());
+                skills = skillLocator.filesystemSkills(configuration, workdir, knowledgeSelection);
+            }
+            final var catalog = skillLocator.renderCatalog(skills);
+            if (!catalog.isEmpty()) {
+                blocks.add("\n" + catalog + '\n');
+            }
+            cachedSkillBlocks = List.copyOf(blocks);
+        }
+        return cachedSkillBlocks;
+    }
+
     private RenderedPrompt render(
             final String prompt, final AgentConfiguration agent, final boolean includeDroppedText) {
         knowledgeSelection.checkActive();
@@ -481,12 +507,7 @@ public class SystemPromptBuilder {
         final var instructions = projectContext(workdir);
         final var optional = new ArrayList<String>();
         if (configuration.skills() != null && configuration.skills().enabled()) {
-            if (cachedSkillsCatalog == null) {
-                cachedSkillsCatalog = SkillLocator.availableSkillsCatalog(configuration, workdir, knowledgeSelection);
-            }
-            if (!cachedSkillsCatalog.isBlank()) {
-                optional.add("\n" + cachedSkillsCatalog + '\n');
-            }
+            optional.addAll(skillBlocks());
         }
         if (mavenRepositoryKnowledge != null
                 && (configuration.skills() == null || !configuration.skills().exclusiveRoots())) {

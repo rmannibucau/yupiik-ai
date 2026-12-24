@@ -59,6 +59,16 @@
       <version>${project.version}</version>
     </dependency>
     <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>simple-maven-resolver</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>skillsjar</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
       <groupId>io.yupiik.fusion</groupId>
       <artifactId>fusion-build-api</artifactId>
       <scope>provided</scope>

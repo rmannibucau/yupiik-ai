@@ -46,6 +46,9 @@ import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.security.ToolExecutionPrepare;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.tools.builtin.EditFileTool;
 import io.yupiik.ia.agent.core.tools.builtin.ListSubagentOptionsTool;
 import io.yupiik.ia.agent.core.tools.builtin.SkillTool;
@@ -391,7 +394,13 @@ class ToolExecutionServiceTest {
                         service()
                                 .execute(catalog, Map.of("kind", "invalid"), context)
                                 .output());
-                final var skill = service().execute(new SkillTool(configuration), Map.of("name", "any"), context);
+                final var skill = service()
+                        .execute(
+                                new SkillTool(
+                                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                                        configuration),
+                                Map.of("name", "any"),
+                                context);
                 assertFalse(skill.success());
                 assertTrue(skill.output().contains("Sandbox restriction"), skill.output());
             }

@@ -26,8 +26,8 @@ public record SkillsConfiguration(
                 defaultValue = "true",
                 documentation =
                         "Discover reusable instructions from project and user skill directories. On by default. For project skills, "
-                                + "search `.opencode/skills`, `.claude/skills`, and `.yca/skills` upward from the working directory. User roots "
-                                + "are `~/.yupiik/coding-agent/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, and `~/.agents/skills`.")
+                                + "search `.yca/skills`, `.agents/skills`, and compatibility roots `.opencode/skills` and `.claude/skills`. User roots "
+                                + "are searched in the same tiers as project roots, with project ancestors first in each tier.")
         boolean enabled,
 
         @Property(
