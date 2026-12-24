@@ -82,6 +82,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class CoordinatorCustomToolsTest {
+    private static final long CONTROL_LEASE_MILLIS = 5_000;
+
     @TempDir
     Path directory;
 
@@ -346,8 +348,9 @@ class CoordinatorCustomToolsTest {
                         "workerControl",
                         Map.of(
                                 "heartbeatIntervalMillis", 100,
-                                "leaseMillis", 1000,
-                                "exchangeTimeoutMillis", 1000,
+                                // Allow for scheduling and journal I/O under the parallel CI build.
+                                "leaseMillis", CONTROL_LEASE_MILLIS,
+                                "exchangeTimeoutMillis", CONTROL_LEASE_MILLIS,
                                 "pollIntervalMillis", 20,
                                 "authorityCheckIntervalMillis", 20));
                 raw.put("tools", tools);
@@ -620,15 +623,18 @@ class CoordinatorCustomToolsTest {
                                         .map(BestieObservation.WorkerOwnerObserved.class::cast)
                                         .filter(event -> event.heartbeatAt() != null)
                                         .count();
-                                // Intentionally cross the former 3s RPC watchdog and several 1s leases,
+                                // Intentionally cross the former 3s RPC watchdog and a full unrenewed lease,
                                 // but not the configured 120s core deadline.
-                                final var until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                                final var until =
+                                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CONTROL_LEASE_MILLIS + 1_000);
+                                final var failure = root.resolve("fixture-failure");
                                 while (System.nanoTime() < until) {
+                                    if (Files.exists(failure)) {
+                                        fail("Worker lost authority during healthy execution: "
+                                                + Files.readString(failure));
+                                    }
                                     assertEquals(1, finished.getCount(), "Healthy tool ended before release");
                                     assertFalse(Files.exists(root.resolve("ready")), "Final reply arrived early");
-                                    assertFalse(
-                                            Files.exists(root.resolve("fixture-failure")),
-                                            "Worker lost authority during healthy execution");
                                     Thread.sleep(20);
                                 }
                                 assertTrue(

@@ -114,7 +114,11 @@ class TableRendererTest {
         }
         // the ✅ row emits fewer characters than the plain row: the 2-cell emoji
         // stole exactly one trailing space worth of padding, keeping the grid on-grid
-        assertTrue(texts.get(3).length() < texts.get(5).length(), texts.toString());
+        final var emoji =
+                texts.stream().filter(line -> line.contains("✅")).findFirst().orElseThrow();
+        final var plain =
+                texts.stream().filter(line -> line.contains("T11")).findFirst().orElseThrow();
+        assertEquals(plain.length() - 1, emoji.length(), texts.toString());
     }
 
     @Test

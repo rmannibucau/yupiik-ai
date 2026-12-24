@@ -28,8 +28,8 @@ import org.jline.utils.WCWidth;
  * Renders a markdown GFM table as a bordered grid of {@link Line}s that never
  * exceeds the available width: column widths are computed from the natural
  * content measured in terminal display cells (East Asian wide and emoji glyphs
- * count 2). When the table is wider than the pane, compact columns keep their
- * natural width when possible and wider columns share the remaining space.
+ * count 2). When the table is wider than the pane, columns first reserve room
+ * for short cells or whole words, then wider columns share the remaining space.
  * Long cells are word-wrapped (overlong tokens hard-split). Every physical grid row stays
  * a separate {@link Line} so the output participates in the transcript's
  * text pipeline (search rows, click hit-areas, Ctrl+O overlay, Ctrl+Y modes).
@@ -56,8 +56,6 @@ public final class TableRenderer {
     /** Horizontal padding of each cell: one space on each side. */
     private static final int CELL_PAD = 2;
 
-    private static final int COMPACT_COLUMN_WIDTH = 16;
-    private static final int PREFERRED_MIN_WIDTH = 4;
     /** Matches Unicode characters with Emoji_Presentation = Yes (rendered on one cell, displayed on two by most terminals). */
     private static final Pattern EMOJI_PRESENTATION = Pattern.compile("\\p{IsEmoji_Presentation}");
     /** Variation selector 16: turns the preceding text-presentation glyph into an emoji-presentation one. */
@@ -149,8 +147,14 @@ public final class TableRenderer {
         final var frame = (columns + 1) + CELL_PAD * columns; // borders + per-cell padding
         final var contentBudget = Math.max(1, avail - frame);
         final var natural = new int[columns];
-        collectNatural(header, rows, natural);
-        final var widths = fit(natural, contentBudget, columns);
+        Arrays.fill(natural, 1);
+        if (header != null) {
+            measureNatural(header, natural);
+        }
+        for (final var row : rows) {
+            measureNatural(row, natural);
+        }
+        final var widths = fit(header, rows, natural, contentBudget);
         final var listWidths = new ArrayList<Integer>(widths.length);
         for (final var w : widths) {
             listWidths.add(w);
@@ -169,7 +173,12 @@ public final class TableRenderer {
                 appendBorder(out, listWidths, LEFT_T, MIDDLE_T, RIGHT_T, contPrefix, base);
             }
         }
+        var firstRow = true;
         for (final var row : rows) {
+            if (!firstRow) {
+                appendBorder(out, listWidths, LEFT_T, MIDDLE_T, RIGHT_T, contPrefix, base);
+            }
+            firstRow = false;
             final var grid = gridRow(wrapCells(row, widths), listWidths);
             appendGridLines(out, grid, contPrefix, base, listWidths);
         }
@@ -177,23 +186,27 @@ public final class TableRenderer {
         return out;
     }
 
-    /** Fills {@code natural} with the full single-line width of the widest cell (min 1). */
-    private static void collectNatural(final List<Cell> header, final List<List<Cell>> rows, final int[] natural) {
-        Arrays.fill(natural, 1);
-        if (header != null) {
-            for (int i = 0; i < header.size() && i < natural.length; i++) {
-                natural[i] = Math.max(natural[i], cellWidth(header.get(i)));
-            }
-        }
-        for (final var row : rows) {
-            for (int i = 0; i < row.size() && i < natural.length; i++) {
-                natural[i] = Math.max(natural[i], cellWidth(row.get(i)));
+    private static void measureNatural(final List<Cell> row, final int[] natural) {
+        for (int i = 0; i < row.size(); i++) {
+            final var spans = row.get(i).spans();
+            if (!isBlank(spans)) {
+                natural[i] = Math.max(natural[i], spanWidth(spans));
             }
         }
     }
 
-    private static int cellWidth(final Cell cell) {
-        return isBlank(cell.spans()) ? 1 : spanWidth(cell.spans());
+    private static void measureWords(
+            final List<Cell> row, final int[] natural, final int[] wordWidths, final int share) {
+        for (int i = 0; i < row.size(); i++) {
+            if (natural[i] > share && wordWidths[i] < share) {
+                for (final var word : words(row.get(i).spans())) {
+                    wordWidths[i] = Math.max(wordWidths[i], spanWidth(word));
+                    if (wordWidths[i] >= share) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     private static boolean isBlank(final List<Span> spans) {
@@ -216,68 +229,61 @@ public final class TableRenderer {
 
     /**
      * Scales the natural widths to fit {@code budget}: when the natural total
-     * already fits, the natural widths are kept (the table stays content-tight,
-     * never stretched to the full pane). Otherwise, keep compact columns intact
-     * if wider columns can still get their preferred minimum. On narrower panes,
-     * fall back to proportional shrink with floors of 4, then 3, 2, and 1.
+     * already fits, keep the table content-tight. Otherwise, a column that fits
+     * in its fair share keeps its natural width. Larger columns reserve space
+     * for word wrapping, capped at that share so an unusually long token cannot
+     * crowd out other columns. Distribute the remainder by unmet demand.
      */
-    static int[] fit(final int[] natural, final int budget, final int columns) {
-        final var widths = natural.clone();
-        final var total = sum(widths);
+    private static int[] fit(
+            final List<Cell> header, final List<List<Cell>> rows, final int[] natural, final int budget) {
+        final var total = sum(natural);
         if (total <= budget) {
-            return widths;
+            return natural;
         }
 
-        final var reserved = new int[columns];
-        for (int i = 0; i < columns; i++) {
-            reserved[i] = natural[i] <= COMPACT_COLUMN_WIDTH ? natural[i] : PREFERRED_MIN_WIDTH;
+        final var share = fairShare(natural, budget);
+        final var wordWidths = new int[natural.length];
+        if (header != null) {
+            measureWords(header, natural, wordWidths, share);
         }
-        final var reservedTotal = sum(reserved);
-        if (reservedTotal <= budget) {
-            var remaining = budget - reservedTotal;
-            var unmet = total - reservedTotal;
-            for (int i = 0; i < columns; i++) {
-                final var extra = natural[i] - reserved[i];
-                if (extra > 0) {
-                    // Allocate against the remaining demand so rounding never
-                    // gives a column more than its natural width.
-                    final var share = (int) ((long) remaining * extra / unmet);
-                    reserved[i] += share;
-                    remaining -= share;
-                    unmet -= extra;
-                }
-            }
-            return reserved;
+        for (final var row : rows) {
+            measureWords(row, natural, wordWidths, share);
         }
 
-        for (int floor = PREFERRED_MIN_WIDTH; floor >= 1; floor--) {
-            final var next = new int[columns];
-            var t = 0;
-            for (int i = 0; i < columns; i++) {
-                next[i] = Math.max(floor, (int) Math.round((double) natural[i] * budget / total));
-                t += next[i];
-            }
-            if (t <= budget) {
-                next[columns - 1] += budget - t;
-                return next;
-            }
+        final var widths = new int[natural.length];
+        final var minimum = Math.max(1, share / 2);
+        for (int i = 0; i < widths.length; i++) {
+            widths[i] = natural[i] <= share ? natural[i] : Math.min(share, Math.max(minimum, wordWidths[i]));
         }
-        // minimum (1 per column) still exceeds: reduce the widest columns until it fits
-        var t = sum(widths);
-        while (t > budget) {
-            var widest = 0;
-            for (int i = 1; i < columns; i++) {
-                if (widths[i] > widths[widest]) {
-                    widest = i;
-                }
+        final var reserved = sum(widths);
+        // If even one cell per column cannot fit, keep that minimum for clipping.
+        var remaining = budget - reserved;
+        var unmet = total - reserved;
+        for (int i = 0; i < widths.length && remaining > 0; i++) {
+            final var extra = natural[i] - widths[i];
+            if (extra > 0) {
+                final var allocation = (int) ((long) remaining * extra / unmet);
+                widths[i] += allocation;
+                remaining -= allocation;
+                unmet -= extra;
             }
-            if (widths[widest] <= 1) {
-                break; // cannot shrink further; let the terminal clip
-            }
-            widths[widest]--;
-            t--;
         }
         return widths;
+    }
+
+    /** Computes the share of the remaining columns after compact columns take only what they need. */
+    private static int fairShare(final int[] natural, final int budget) {
+        final var sorted = natural.clone();
+        Arrays.sort(sorted);
+        var remaining = budget;
+        for (int i = 0; i < sorted.length; i++) {
+            final var share = Math.max(1, remaining / (sorted.length - i));
+            if (sorted[i] > share) {
+                return share;
+            }
+            remaining -= sorted[i];
+        }
+        return 1;
     }
 
     private static int sum(final int[] values) {

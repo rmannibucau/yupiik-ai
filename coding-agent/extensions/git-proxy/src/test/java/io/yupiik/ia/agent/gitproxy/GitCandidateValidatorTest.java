@@ -14,6 +14,7 @@
  */
 package io.yupiik.ia.agent.gitproxy;
 
+import static io.yupiik.ia.agent.gitproxy.TestScript.writeScript;
 import static java.util.stream.Collectors.toSet;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -24,7 +25,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -496,9 +496,9 @@ class GitCandidateValidatorTest {
             final var pid = temporary.resolve("helper-" + mode + ".pid");
             final var helper = temporary.resolve("helper-" + mode);
             // Fixture-only trusted executable to force the native runner's failure boundaries.
-            Files.writeString(
+            writeScript(
                     helper,
-                    "#!/bin/sh\nprintf '%s' \"$$\" > '" + pid + "'\n"
+                    "printf '%s' \"$$\" > '" + pid + "'\n"
                             + (overflow ? "printf 'output exceeding the four byte ceiling'\n" : "")
                             + switch (mode) {
                                 case "inherited-pipe" -> "/bin/sleep 30 &\nwait\n";
@@ -506,13 +506,13 @@ class GitCandidateValidatorTest {
                                 case "nonzero" -> "exit 7\n";
                                 default -> "exec /bin/sleep 30\n";
                             });
-            Files.setPosixFilePermissions(helper, PosixFilePermissions.fromString("rwx------"));
             final var bounded = new GitCandidateValidator(helper, 8, overflow ? 4 : 1024, Duration.ofSeconds(1));
             final var start = System.nanoTime();
             final var failure = assertThrows(
                     IOException.class, () -> bounded.validate(repository, base, candidate, List.of("src/")));
             assertFalse(failure.getMessage().contains("cleanup"), "Process and reader cleanup must finish");
             assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5), "Cleanup must remain bounded");
+            assertTrue(Files.exists(pid), () -> mode + " helper did not record its PID: " + failure);
             final var identity = Long.parseLong(Files.readString(pid));
             assertFalse(
                     ProcessHandle.of(identity).map(ProcessHandle::isAlive).orElse(false),
@@ -525,8 +525,7 @@ class GitCandidateValidatorTest {
         final var candidate = commit(tree("src/a"), base);
         final var pid = temporary.resolve("interrupted.pid");
         final var helper = temporary.resolve("interrupted-helper");
-        Files.writeString(helper, "#!/bin/sh\nprintf '%s' \"$$\" > '" + pid + "'\nexec /bin/sleep 30\n");
-        Files.setPosixFilePermissions(helper, PosixFilePermissions.fromString("rwx------"));
+        writeScript(helper, "printf '%s' \"$$\" > '" + pid + "'\nexec /bin/sleep 30\n");
         final var bounded = new GitCandidateValidator(helper, 8, 1024, Duration.ofSeconds(10));
         final var task = new FutureTask<Boolean>(() -> {
             assertThrows(IOException.class, () -> bounded.validate(repository, base, candidate, List.of("src/")));

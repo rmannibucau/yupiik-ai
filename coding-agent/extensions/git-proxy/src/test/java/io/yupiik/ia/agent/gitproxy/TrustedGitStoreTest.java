@@ -15,6 +15,8 @@
  */
 package io.yupiik.ia.agent.gitproxy;
 
+import static io.yupiik.ia.agent.gitproxy.TestScript.scriptBody;
+import static io.yupiik.ia.agent.gitproxy.TestScript.writeScript;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpServer;
@@ -22,10 +24,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -1163,28 +1163,6 @@ class TrustedGitStoreTest {
                         shell(temporary.resolve("fetch-auth").toString()),
                         shell(temporary.resolve("serving-environment").toString()),
                         SHELL_GIT));
-    }
-
-    private static Path scriptBody(final Path executable) {
-        return executable.resolveSibling(executable.getFileName() + ".body");
-    }
-
-    private static Path writeScript(final Path executable, final String body) throws IOException {
-        final Path launcher;
-        try {
-            launcher = Path.of(
-                    TrustedGitStoreTest.class.getResource("script-launcher.sh").toURI());
-        } catch (final URISyntaxException e) {
-            throw new IOException(e);
-        }
-        // Never open the executable inode for writing: a concurrent fork can inherit the
-        // writable descriptor and cause exec to fail with ETXTBSY even after we close it.
-        Files.setPosixFilePermissions(launcher, PosixFilePermissions.fromString("r-x------"));
-        Files.writeString(scriptBody(executable), body);
-        if (!Files.exists(executable, LinkOption.NOFOLLOW_LINKS)) {
-            Files.createSymbolicLink(executable, launcher);
-        }
-        return executable;
     }
 
     private static String shell(final String value) {

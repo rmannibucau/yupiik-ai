@@ -191,6 +191,9 @@ class McpManagerTest {
         final var initializations = new AtomicInteger();
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/mcp", exchange -> {
+            // Exercise the MCP lifecycle without depending on HTTP connection reuse after the
+            // client closes an unread discovery error response.
+            exchange.getResponseHeaders().set("Connection", "close");
             final var headers = exchange.getRequestHeaders();
             if (keyHeaders
                     ? headers.containsKey("Authorization")
@@ -289,7 +292,8 @@ class McpManagerTest {
 
         manager.reset();
         assertEquals(3, initializations.get());
-        assertEquals(1, manager.tools().size());
+        assertEquals(1, manager.tools().size(), () -> "reset should re-import tools: " + manager.serverStatuses());
+        assertEquals("hello from server", manager.call("test", "find_docs", Map.of("q", "x")));
 
         final var error = assertThrows(IllegalArgumentException.class, () -> manager.reset("does-not-exist"));
         assertTrue(error.getMessage().contains("does-not-exist"));

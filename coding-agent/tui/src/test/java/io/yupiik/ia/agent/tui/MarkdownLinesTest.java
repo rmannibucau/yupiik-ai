@@ -225,10 +225,60 @@ class MarkdownLinesTest {
                 | a | bb |
                 |---|----|
                 | 1 | 22 |
+                | 3 | 44 |
                 """;
+        final var lines = renderer.render(md, 80, Style.EMPTY, MarkdownStyles.DEFAULTS);
         assertEquals(
-                List.of("┌───┬────┐", "│ a │ bb │", "├───┼────┤", "│ 1 │ 22 │", "└───┴────┘"),
-                plain(renderer.render(md, 80, Style.EMPTY, MarkdownStyles.DEFAULTS)));
+                List.of(
+                        "┌───┬────┐",
+                        "│ a │ bb │",
+                        "├───┼────┤",
+                        "│ 1 │ 22 │",
+                        "├───┼────┤",
+                        "│ 3 │ 44 │",
+                        "└───┴────┘"),
+                plain(lines));
+        for (final var heading : List.of("a", "bb")) {
+            assertTrue(lines.get(1).spans().stream()
+                    .anyMatch(span -> span.content().equals(heading)
+                            && span.style().effectiveModifiers().contains(Modifier.BOLD)));
+        }
+    }
+
+    @Test
+    void wrappedTableKeepsLabelsReadableAndMarksLogicalRows() {
+        final var md = """
+                | Layer | Recommendation |
+                |---|---|
+                | Repository-root `AGENTS.md` | Add a short, always-visible trigger: before editing minisite docs or changing user-visible behavior, read the authoring guide and assess doc impact. Update the canonical page in the same PR, or say why no update is needed. A rule only under documentation/ would miss sessions launched at the repository root. |
+                | Existing `authoring.adoc` | Make it the single source of truth. Preserve its renderer, navigation, and generated-file conventions. |
+                | Tracked project skill | Add `.opencode/skills/yupiik-minisite-docs/SKILL.md`, a project path YCA already discovers. |
+                | CI and human review | Reuse the existing rendered-site acceptance test for links and anchors. |
+                """;
+        final var wide = plain(renderer.render(md, 80, Style.EMPTY, MarkdownStyles.DEFAULTS));
+        final var narrow = plain(renderer.render(md, 48, Style.EMPTY, MarkdownStyles.DEFAULTS));
+        for (final var label : List.of(
+                "Repository-root AGENTS.md",
+                "Existing authoring.adoc",
+                "Tracked project skill",
+                "CI and human review")) {
+            assertTrue(wide.stream().anyMatch(line -> line.startsWith("│ " + label + " ")), wide.toString());
+        }
+        assertTrue(narrow.stream().anyMatch(line -> line.startsWith("│ Repository-root ")), narrow.toString());
+        assertTrue(narrow.stream().anyMatch(line -> line.startsWith("│ AGENTS.md ")), narrow.toString());
+        assertTrue(narrow.stream().anyMatch(line -> line.startsWith("│ authoring.adoc ")), narrow.toString());
+        for (final var grid : List.of(wide, narrow)) {
+            final var width = grid == wide ? 80 : 48;
+            assertTrue(grid.stream().allMatch(line -> TableRenderer.displayWidth(line) == width), grid.toString());
+            assertEquals(4, grid.stream().filter(line -> line.startsWith("├")).count(), grid.toString());
+            for (final var start : List.of("Repository-root", "Existing", "Tracked", "CI and human")) {
+                final var firstLine = grid.stream()
+                        .filter(line -> line.startsWith("│ " + start))
+                        .findFirst()
+                        .orElseThrow();
+                assertTrue(grid.get(grid.indexOf(firstLine) - 1).startsWith("├"), grid.toString());
+            }
+        }
     }
 
     @Test
@@ -254,6 +304,31 @@ class MarkdownLinesTest {
         assertTrue(gridWidth <= 24, narrow.toString());
         assertTrue(narrow.stream().allMatch(line -> TableRenderer.displayWidth(line) == gridWidth), narrow.toString());
         assertTrue(narrow.size() > wide.size(), narrow.toString());
+    }
+
+    @Test
+    void tableKeepsShortFieldsIntactInAProseHeavyGrid() {
+        final var md = """
+                | ID | Owner | Status | Due | Prio | Description |
+                |---|---|---|---|---|---|
+                | T-101 | Romain | In progress | 24 Dec 2026 | High | Improve the rendering of long tables so that every row is easy to identify, even when the description wraps over several physical lines. |
+                """;
+        final var lines = plain(renderer.render(md, 80, Style.EMPTY, MarkdownStyles.DEFAULTS));
+        assertTrue(lines.stream().anyMatch(line -> line.contains("│ In progress │ 24 Dec 2026 │")), lines.toString());
+        assertTrue(lines.stream().allMatch(line -> TableRenderer.displayWidth(line) == 80), lines.toString());
+    }
+
+    @Test
+    void tableUsesSpaceFromSmallColumnsToAvoidSplittingIdentifiers() {
+        final var md = """
+                | Module | Tests | Result | Notes |
+                |---|---|---|---|
+                | `maven-repository-knowledge` | 21 | Pass | This longer note describes how the module behaves when Maven artifact metadata is missing from the local cache and has to be indexed before use. |
+                """;
+        final var lines = plain(renderer.render(md, 80, Style.EMPTY, MarkdownStyles.DEFAULTS));
+        assertTrue(
+                lines.stream().anyMatch(line -> line.startsWith("│ maven-repository-knowledge │")), lines.toString());
+        assertTrue(lines.stream().allMatch(line -> TableRenderer.displayWidth(line) == 80), lines.toString());
     }
 
     @Test
