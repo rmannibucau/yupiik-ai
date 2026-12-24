@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -165,11 +166,12 @@ class BestieSecretsPageTest {
             final var pending = prompts.request(VaultUnlock.Purpose.UNLOCK).toCompletableFuture();
             final var old = prompts.challenge();
             assertNotNull(old);
-            assertThrows(ExecutionException.class, () -> pending.get(2, TimeUnit.SECONDS));
+            final var failure = assertThrows(ExecutionException.class, () -> pending.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(TimeoutException.class, failure.getCause());
+            assertNull(prompts.challenge());
             final var password = "not-retained".toCharArray();
             assertThrows(SecurityException.class, () -> prompts.answer(old.id(), password));
             assertArrayEquals(new char[password.length], password);
-            assertNull(prompts.challenge());
         }
         try (final var prompts = new BestieVaultPrompts()) {
             final var pending = prompts.request(VaultUnlock.Purpose.PERSIST).toCompletableFuture();

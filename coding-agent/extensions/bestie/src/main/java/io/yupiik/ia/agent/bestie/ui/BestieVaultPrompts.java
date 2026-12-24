@@ -53,18 +53,21 @@ public class BestieVaultPrompts implements VaultUnlock.HiddenInput, AutoCloseabl
             challenge = new Challenge(UUID.randomUUID().toString(), purpose.name());
             pending = new CompletableFuture<>();
             final var requested = pending;
-            requested.orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS).whenComplete((value, failure) -> {
-                lock.lock();
-                try {
-                    if (pending == requested) {
-                        pending = null;
-                        challenge = null;
-                    }
-                } finally {
-                    lock.unlock();
-                }
-            });
-            return requested.copy();
+            // Publish completion only after the challenge has been retired.
+            return requested
+                    .orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS)
+                    .whenComplete((value, failure) -> {
+                        lock.lock();
+                        try {
+                            if (pending == requested) {
+                                pending = null;
+                                challenge = null;
+                            }
+                        } finally {
+                            lock.unlock();
+                        }
+                    })
+                    .copy();
         } finally {
             lock.unlock();
         }
@@ -100,9 +103,13 @@ public class BestieVaultPrompts implements VaultUnlock.HiddenInput, AutoCloseabl
             lock.unlock();
         }
         if (password == null) {
-            target.completeExceptionally(new java.util.concurrent.CancellationException("Vault input cancelled"));
+            if (!target.completeExceptionally(
+                    new java.util.concurrent.CancellationException("Vault input cancelled"))) {
+                throw new SecurityException("Vault challenge is no longer available");
+            }
         } else if (!target.complete(password)) {
             Arrays.fill(password, '\0');
+            throw new SecurityException("Vault challenge is no longer available");
         }
     }
 
