@@ -49,11 +49,13 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
@@ -219,20 +221,27 @@ class CodexLoginServiceTest {
     void browserFlowRecordsProvenanceAndApiKey(final JsonMapper mapper) throws Exception {
         final var service = service(mapper);
         final var authorizeUrl = new CompletableFuture<String>();
-        // run the browser flow off-thread (it blocks waiting for the callback), then drive the redirect
-        final CompletableFuture<CodexTokenStore> result = CompletableFuture.supplyAsync(
-                () -> service.signIn("browser-p", false, authorizeUrl::complete, b -> false, issuerConfig()));
-
-        final var url = authorizeUrl.get(5, TimeUnit.SECONDS);
-        final var callback = HttpRequest.newBuilder(URI.create(
-                        "http://127.0.0.1:" + portOf(url) + "/auth/callback?state=" + stateOf(url) + "&code=thecode"))
-                .GET()
-                .build();
-        try (final var http = HttpClient.newHttpClient()) {
-            http.send(callback, HttpResponse.BodyHandlers.discarding());
+        final CodexTokenStore store;
+        // The login must run on a separate thread while this test sends the callback.
+        try (final var executor = Executors.newVirtualThreadPerTaskExecutor();
+                final var http = HttpClient.newHttpClient()) {
+            final var result = executor.submit(
+                    () -> service.signIn("browser-p", false, authorizeUrl::complete, b -> false, issuerConfig()));
+            try {
+                final var url = authorizeUrl.get(5, TimeUnit.SECONDS);
+                final var callback = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + portOf(url)
+                                + "/auth/callback?state=" + stateOf(url) + "&code=thecode"))
+                        .timeout(Duration.ofSeconds(5))
+                        .GET()
+                        .build();
+                final var response = http.send(callback, HttpResponse.BodyHandlers.discarding());
+                assertEquals(200, response.statusCode());
+                store = result.get(5, TimeUnit.SECONDS);
+            } finally {
+                result.cancel(true);
+            }
         }
 
-        final CodexTokenStore store = result.get(5, TimeUnit.SECONDS);
         assertNotNull(store);
         assertEquals("acc-1", store.accountId());
         // provenance recorded in the browser flow

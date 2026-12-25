@@ -43,6 +43,7 @@ class GrepToolTest {
 
     @Test
     void skipsIgnoredDirsAndHonorsGitignore() throws IOException {
+        write(root.resolve(".git/HEAD"), "ref: refs/heads/main\n");
         write(root.resolve(".gitignore"), "generated/\n");
         write(root.resolve("src/App.java"), "needle here\n");
         write(root.resolve("generated/Gen.java"), "needle here\n");
