@@ -38,6 +38,7 @@ class GlobToolTest {
 
     @Test
     void skipsIgnoredDirsAndHonorsGitignore() throws IOException {
+        write(root.resolve(".git/HEAD"), "ref: refs/heads/main\n");
         write(root.resolve(".gitignore"), "vendor/\n");
         write(root.resolve("src/Main.java"), "class Main {}\n");
         write(root.resolve("vendor/Lib.java"), "class Lib {}\n");
