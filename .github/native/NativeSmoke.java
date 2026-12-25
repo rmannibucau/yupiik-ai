@@ -36,11 +36,12 @@ public class NativeSmoke {
         final var binary = Path.of(args[0]).toRealPath();
         final var home = Files.createDirectories(Path.of(args[1]).toAbsolutePath());
         Files.writeString(home.resolve("configuration.json"), "{}");
-        run(binary, home, "completion", List.of("completion", "bash"), "");
+        // Exercise startup next to the thin and shaded JARs, where they share an automatic module name.
+        run(binary, home, binary.getParent(), "completion", List.of("completion", "bash"), "");
         if (Files.size(home.resolve("completion.stdout.log")) == 0) {
             throw new IllegalStateException("CLI completion output is empty");
         }
-        run(binary, home, "acp", List.of("acp"), """
+        run(binary, home, home, "acp", List.of("acp"), """
                 {"jsonrpc":"2.0","id":9007199254740993,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}
                 """);
         final var acp = Files.readString(home.resolve("acp.stdout.log")).strip();
@@ -95,9 +96,9 @@ public class NativeSmoke {
         System.out.println("Native CLI, ACP large-id/EOF, bundled web UI and JSON-RPC smoke checks passed without provider calls.");
     }
 
-    private static void run(final Path binary, final Path home, final String label,
-                            final List<String> arguments, final String input) throws Exception {
-        final var process = process(binary, home, label, arguments).start();
+    private static void run(final Path binary, final Path home, final Path workingDirectory,
+                            final String label, final List<String> arguments, final String input) throws Exception {
+        final var process = process(binary, home, label, arguments).directory(workingDirectory.toFile()).start();
         try {
             try (final var stdin = process.getOutputStream()) {
                 stdin.write(input.getBytes(StandardCharsets.UTF_8));

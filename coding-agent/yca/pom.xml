@@ -125,15 +125,15 @@
         <plugins>
           <plugin>
             <!--
-              mvn [process-classes] arthur:native-image -Pnative (for binaries)
-              mvn arthur:native-image arthur:docker -Pnative (for build docker image with binaries)
-              mvn arthur:native-image arthur:image -Pnative (for build OCI image)
+              mvn package arthur:native-image -Pnative (for binaries)
+              mvn package arthur:native-image arthur:docker -Pnative (for Docker images)
+              mvn package arthur:native-image arthur:image -Pnative (for OCI images)
               -->
             <groupId>org.apache.geronimo.arthur</groupId>
             <artifactId>arthur-maven-plugin</artifactId>
             <version>1.0.10</version>
             <configuration>
-              <main>io.yupiik.fusion.framework.api.main.CliLauncher</main>
+              <main>io.yupiik.ia.agent.yca.NativeLauncher</main>
               <usePackagedArtifact>true</usePackagedArtifact>
               <graalVersion>${graalvm.version}</graalVersion>
               <!--
