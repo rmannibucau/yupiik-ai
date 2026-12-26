@@ -15,12 +15,13 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - name: Set up Maven 3 and GraalVM 25
+      - name: Set up Maven 3 and Temurin 25.0.5.1
         uses: s4u/setup-maven-action@8da9a2ce045f6f610f43985a87a62f256e963374
         with:
           maven-version: '3.9.16'
-          java-version: '25'
-          java-distribution: graalvm
+          # Match the JDK version of the GraalVM 25i6 pin in coding-agent/yca/pom.xml.
+          java-version: '25.0.5.1+2'
+          java-distribution: temurin
           checkout-fetch-depth: '0'
 
       - name: Verify and install the standalone reactor
@@ -37,7 +38,6 @@ jobs:
           --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
           -Daether.remoteRepositoryFilter.groupId=true
           "-Daether.remoteRepositoryFilter.groupId.basedir=$GITHUB_WORKSPACE/.github/maven/filters"
-          -Darthur.nativeImage="$JAVA_HOME/bin/native-image"
           arthur:native-image
 
       - name: Smoke-test CLI, ACP and web wiring without provider calls

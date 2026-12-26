@@ -152,8 +152,6 @@ After building the native binary, you can check startup from the Maven output di
 (cd "$REPO_ROOT/coding-agent/yca/target" && ./yca-bin.graal.bin completion bash)
 ----
 
-If an older binary fails there with `Two versions of module yca.bin found`, rebuild it or run it from the repository root using the alias above.
-
 === Startup performance
 
 On JDK 25, you can train a JVM AOT cache to reduce class loading and warm-up work.

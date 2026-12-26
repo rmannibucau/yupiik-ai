@@ -121,6 +121,10 @@
       -->
     <profile>
       <id>native</id>
+      <properties>
+        <!-- GR-79955: leave jdk.module.path unset so service loading does not scan the working directory. -->
+        <graalvm.version>25.6.5.1</graalvm.version>
+      </properties>
       <build>
         <plugins>
           <plugin>
@@ -133,14 +137,10 @@
             <artifactId>arthur-maven-plugin</artifactId>
             <version>1.0.10</version>
             <configuration>
-              <main>io.yupiik.ia.agent.yca.NativeLauncher</main>
+              <main>io.yupiik.fusion.framework.api.main.CliLauncher</main>
               <usePackagedArtifact>true</usePackagedArtifact>
               <graalVersion>${graalvm.version}</graalVersion>
-              <!--
-                <graalDownloadUrl>https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-${graalvm.version}/graalvm-community-jdk-${graalvm.version}_linux-x64_bin.tar.gz</graalDownloadUrl>
-                -->
-              <!-- to be able to use build-report option or manually set it up in ~/.m2/repository/org/apache/geronimo/arthur/cache/graal/... and -Dgraalvm.version=25.4.4+1 the specific version -->
-              <graalDownloadUrl>https://gds.oracle.com/download/graal/25i4/latest/graalvm-jdk-25i4-25_linux-x64_bin.tar.gz</graalDownloadUrl>
+              <graalDownloadUrl>https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-${graalvm.version}/graalvm-community-jdk-25i6-25.0.5.1_linux-x64_bin.tar.gz</graalDownloadUrl>
               <buildStaticImage>false</buildStaticImage>
               <useLDD>true</useLDD>
               <includeNatives>false</includeNatives>

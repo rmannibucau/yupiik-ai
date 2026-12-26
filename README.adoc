@@ -86,12 +86,13 @@ For example, generate shell completion without making a provider call:
 java -jar coding-agent/yca/target/yca-bin-1.0.0-SNAPSHOT-fatjar.jar completion bash
 ----
 
-After installing the reactor, select GraalVM 25 as `JAVA_HOME` and build the native distribution:
+After installing the reactor, build the native distribution on Linux x86-64 with Java 25.
+
+NOTE: CI runs Maven on Temurin 25.x.x.x and the YCA Maven profile downloads the pinned GraalVM Community Edition 25iX Native Image toolchain. Both must stay aligned since from time to time GraalVM minors are not compatible with previous/future java releases (even same major). So changing one can require changing the other even if generally unlikely.
 
 [source,bash]
 ----
-mvn -B -ntp -pl :yca-bin -Pnative \
-  -Darthur.nativeImage="$JAVA_HOME/bin/native-image" arthur:native-image
+mvn -B -ntp -pl :yca-bin -Pnative package arthur:native-image
 
 coding-agent/yca/target/yca-bin.graal.bin completion bash
 ----
