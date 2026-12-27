@@ -25,13 +25,16 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -56,13 +59,13 @@ import java.util.regex.Pattern;
  *
  * <p>Because javac today runs in-process with the parser, the single child JVM spawned by the parser must satisfy both
  * roles: {@link #locate()} returns the one that covers both (the project JDK when it is newer than the parser bytecode,
- * otherwise the parser JDK). Each role selects an exact match for its floor first, then the closest <em>higher</em>
- * version, then the highest version that still clears the floor.</p>
+ * otherwise the parser JDK). Each search stops at the first exact match and falls back to the closest higher version
+ * only after exhausting the candidates.</p>
  *
  * <p>Candidates come from {@code yca.structuralCodeGraph.javac.jdkHome} (explicit override, still validated against the
- * parser floor), {@code JAVA_HOME}, {@code PATH}, Maven toolchains (version trusted from {@code toolchains.xml}, no
- * probe), then common install roots (per-platform). Each non-toolchain candidate is probed once - a single child spawn
- * reports both compiler presence and the class-file major it can load, so a JRE or a too-old JDK is rejected.</p>
+ * parser floor), {@code JAVA_HOME}, {@code PATH}, common install roots (per-platform), and Maven toolchains. The same
+ * cached probe checks each launcher for both compiler presence and the class-file major it can load, so a JRE or a
+ * too-old JDK is rejected even if a toolchain declares a compatible version.</p>
  */
 public class JdkLocator {
 
@@ -81,16 +84,14 @@ public class JdkLocator {
     private static final Pattern INTEGER = Pattern.compile("[0-9]+");
     private static final Pattern TOOLCHAIN = Pattern.compile("<toolchain>(.*?)</toolchain>", Pattern.DOTALL);
     private static final Pattern TOOLCHAIN_TYPE = Pattern.compile("<type>(.*?)</type>", Pattern.DOTALL);
-    private static final Pattern TOOLCHAIN_VERSION = Pattern.compile("<version>(.*?)</version>", Pattern.DOTALL);
     private static final Pattern TOOLCHAIN_HOME = Pattern.compile("<jdkHome>(.*?)</jdkHome>", Pattern.DOTALL);
 
     private final Function<String, InputStream> classResource;
     private final Settings settings;
 
     private final ReentrantLock lock = new ReentrantLock();
-    private volatile boolean resolved;
-    private volatile Path jarJdk;
-    private volatile Path projectJdk;
+    private final Map<Integer, Optional<Path>> selections = new HashMap<>();
+    private final Map<Path, Optional<Candidate>> candidates = new HashMap<>();
 
     /**
      * Normalized {@code os.name}, read once (the OS does not change at runtime) for every platform test in this
@@ -108,7 +109,7 @@ public class JdkLocator {
      */
     public record Settings(Path jdkHome, Integer pinnedFeature, Path projectDir) {}
 
-    /** A candidate {@code java} with the class-file major it can load (measured by the probe, or declared by a toolchain). */
+    /** A candidate {@code java} with the class-file major it can load, measured by the probe. */
     public record Candidate(Path path, int classFileMajor) {}
 
     /** Runtime defaults (no configured keys, current working directory as the project anchor). */
@@ -126,14 +127,14 @@ public class JdkLocator {
 
     /** The JVM that runs the parser jar (floor = V1), or {@code null} when none clears the parser floor. */
     public Path locateJarJdk() {
-        ensureResolved();
-        return jarJdk;
+        return findJdk(ParserClassSet.requiredFeatureVersion(classResource), true);
     }
 
     /** The JVM that parses project sources (floor = V2), or {@code null} when none clears the project floor. */
     public Path locateProjectJdk() {
-        ensureResolved();
-        return projectJdk;
+        final int v1 = ParserClassSet.requiredFeatureVersion(classResource);
+        final int v2 = projectFeature().orElse(v1);
+        return findJdk(v2, v2 == v1);
     }
 
     /**
@@ -145,65 +146,76 @@ public class JdkLocator {
         final int v1 = ParserClassSet.requiredFeatureVersion(classResource);
         final int v2 = projectFeature().orElse(v1);
         if (v2 > v1) {
-            final Path project = locateProjectJdk();
+            final Path project = findJdk(v2, false);
             if (project != null) {
                 return project;
             }
         }
-        return locateJarJdk();
+        return findJdk(v1, true);
     }
 
-    private void ensureResolved() {
-        if (resolved) {
-            return;
-        }
+    private Path findJdk(final int required, final boolean parserFloor) {
         lock.lock();
         try {
-            if (resolved) {
-                return;
+            var selection = selections.get(required);
+            if (selection == null) {
+                selection = Optional.ofNullable(search(required));
+                selections.put(required, selection);
+                if (parserFloor && selection.isEmpty()) {
+                    LOGGER.warning(
+                            "No JDK exposing a Java compiler new enough to run the parser was found (checked "
+                                    + summary() + " against the parser bytecode floor " + required
+                                    + "); the native structural code graph is disabled for this session. Parse output "
+                                    + "will be empty until a compatible JDK or a 'yca.structuralCodeGraph.javac.jdkHome' is provided.");
+                }
             }
-            resolve();
-            resolved = true;
+            return selection.orElse(null);
         } finally {
             lock.unlock();
         }
     }
 
-    private void resolve() {
-        final int v1 = ParserClassSet.requiredFeatureVersion(classResource);
-        final int v2 = projectFeature().orElse(v1);
-        LOGGER.fine(() -> "Spawned-JVM parser: parser bytecode floor=" + v1 + ", project source level=" + v2);
-
-        final var launchers = new ArrayList<Path>();
+    private Path search(final int required) {
         final var seen = new LinkedHashSet<Path>();
         final var names = launcherNames();
-        if (settings.jdkHome() != null) {
-            addHomeJava(launchers, seen, settings.jdkHome(), names);
-            addExec(launchers, seen, settings.jdkHome());
-        }
-        addEnvironment(launchers, seen, names);
-        addCommonRoots(launchers, seen, names);
-
-        final var probed = new ArrayList<Candidate>();
-        for (final var launcher : launchers) {
-            final var candidate = cachedProbe(launcher);
-            if (candidate != null) {
-                probed.add(candidate);
+        final var sources = List.<Consumer<List<Path>>>of(
+                out -> {
+                    if (settings.jdkHome() != null) {
+                        addHomeJava(out, seen, settings.jdkHome(), names);
+                        addExec(out, seen, settings.jdkHome());
+                    }
+                },
+                out -> {
+                    final var javaHome = env("JAVA_HOME");
+                    if (javaHome != null && !javaHome.isBlank()) {
+                        addHomeJava(out, seen, Path.of(javaHome), names);
+                    }
+                },
+                out -> addPath(out, seen),
+                out -> addCommonRoots(out, seen, names),
+                out -> toolchainHomes().forEach(home -> addHomeJava(out, seen, home, names)));
+        Candidate closest = null;
+        final var launchers = new ArrayList<Path>();
+        for (final var source : sources) {
+            launchers.clear();
+            source.accept(launchers);
+            for (final var launcher : launchers) {
+                final var candidate =
+                        candidates.computeIfAbsent(launcher, path -> Optional.ofNullable(cachedProbe(path)));
+                if (candidate.isEmpty()) {
+                    continue;
+                }
+                final var jdk = candidate.get();
+                final int feature = featureLevel(jdk.classFileMajor());
+                if (feature == required) {
+                    return jdk.path();
+                }
+                if (feature > required && (closest == null || jdk.classFileMajor() < closest.classFileMajor())) {
+                    closest = jdk;
+                }
             }
         }
-        addToolchains(probed, names); // toolchain versions are trusted, no probe
-
-        final Candidate jar = bestFor(probed, v1);
-        final Candidate project = bestFor(probed, v2);
-        jarJdk = jar == null ? null : jar.path();
-        projectJdk = project == null ? null : project.path();
-        if (jarJdk == null) {
-            LOGGER.warning(
-                    "No JDK exposing a Java compiler new enough to run the parser was found (checked " + summary()
-                            + " against the parser bytecode floor "
-                            + v1 + "); the native structural code graph is disabled for this session. Parse output "
-                            + "will be empty until a compatible JDK or a 'yca.structuralCodeGraph.javac.jdkHome' is provided.");
-        }
+        return closest == null ? null : closest.path();
     }
 
     private Candidate cachedProbe(final Path launcher) {
@@ -298,30 +310,6 @@ public class JdkLocator {
     }
 
     // ---- role selection -----------------------------------------------------
-
-    /** Best candidate >= {@code required}: exact match first, then the closest higher version, then the highest
-     * available (never below the required level). */
-    private static Candidate bestFor(final List<Candidate> candidates, final int required) {
-        Candidate exact = null;
-        Candidate closestHigher = null;
-        Candidate highest = null;
-        for (final var candidate : candidates) {
-            final int lvl = featureLevel(candidate.classFileMajor());
-            if (lvl < required) {
-                continue; // cannot serve this role - never usable
-            }
-            if (lvl == required && exact == null) {
-                exact = candidate;
-            } else if (lvl > required
-                    && (closestHigher == null || lvl < featureLevel(closestHigher.classFileMajor()))) {
-                closestHigher = candidate;
-            }
-            if (highest == null || lvl > featureLevel(highest.classFileMajor())) {
-                highest = candidate;
-            }
-        }
-        return exact != null ? exact : closestHigher != null ? closestHigher : highest;
-    }
 
     private static int featureLevel(final int classFileMajor) {
         return classFileMajor - 44;
@@ -520,27 +508,13 @@ public class JdkLocator {
 
     // ---- candidate discovery -------------------------------------------------
 
-    private void addEnvironment(final List<Path> out, final LinkedHashSet<Path> seen, final List<String> names) {
-        final var javaHome = env("JAVA_HOME");
-        if (javaHome != null && !javaHome.isBlank()) {
-            addHomeJava(out, seen, Path.of(javaHome), names);
-        }
+    private void addPath(final List<Path> out, final LinkedHashSet<Path> seen) {
         final var path = env("PATH");
         if (path != null) {
             for (final var dir : path.split(File.pathSeparator)) {
                 if (dir != null && !dir.isBlank()) {
                     addExec(out, seen, Path.of(dir, "java"));
                 }
-            }
-        }
-    }
-
-    /** Maven toolchain JDKs, declared with a version, so no probe is needed (the class-file major is derived). */
-    private void addToolchains(final List<Candidate> out, final List<String> names) {
-        for (final var toolchain : toolchainHomes()) {
-            final var javaBin = jdkBin(toolchain.path(), names);
-            if (javaBin.isPresent()) {
-                out.add(new Candidate(javaBin.get().normalize(), toolchain.classFileMajor()));
             }
         }
     }
@@ -583,16 +557,6 @@ public class JdkLocator {
         }
     }
 
-    private static Optional<Path> jdkBin(final Path home, final List<String> names) {
-        for (final var name : names) {
-            final var bin = home.resolve("bin").resolve(name);
-            if (Files.isRegularFile(bin)) {
-                return Optional.of(bin);
-            }
-        }
-        return Optional.empty();
-    }
-
     /** The {@code java} launcher file names for the current platform: {@code ["java"]} elsewhere, {@code ["java",
      * "java.cmd", "java.exe"]} on Windows (sdkman/Installer produce {@code java.exe}, older setups {@code java.cmd}). */
     protected List<String> launcherNames() {
@@ -601,7 +565,7 @@ public class JdkLocator {
 
     /**
      * Common JDK install roots, selected per platform so a non-Windows OS never scans Windows paths and vice versa.
-     * The {@code HOME}-relative user roots ({@code ~/.sdkman}, {@code ~/.jdks}) apply on any non-Windows OS; the
+     * The SDKMAN candidates directory and {@code HOME}-relative roots apply on any non-Windows OS; the
      * absolute system roots differ between macOS ({@code /Library/Java/JavaVirtualMachines}) and Linux
      * ({@code /usr/lib/jvm}, {@code /usr/java}, {@code /opt}).
      */
@@ -614,9 +578,19 @@ public class JdkLocator {
             roots.add(Path.of("C:\\Program Files\\Amazon Corretto"));
             return roots;
         }
+        final var candidates = env("SDKMAN_CANDIDATES_DIR");
+        final var sdkman = env("SDKMAN_DIR");
+        if (candidates != null && !candidates.isBlank()) {
+            roots.add(Path.of(candidates, "java"));
+        } else if (sdkman != null && !sdkman.isBlank()) {
+            roots.add(Path.of(sdkman, "candidates", "java"));
+        }
         final var home = env("HOME");
         if (home != null) {
-            roots.add(Path.of(home, ".sdkman", "candidates", "java"));
+            final var defaultSdkman = Path.of(home, ".sdkman", "candidates", "java");
+            if (!roots.contains(defaultSdkman)) {
+                roots.add(defaultSdkman);
+            }
             roots.add(Path.of(home, ".jdks"));
         }
         if (isMac()) {
@@ -646,10 +620,10 @@ public class JdkLocator {
 
     /**
      * Parses {@code toolchains.xml} for {@code <type>jdk</type>} toolchains, returning each declared
-     * {@code <jdkHome>} mapped to a class-file major derived from its declared {@code <version>}. Looks in the
+     * {@code <jdkHome>}. A toolchain's version is matching metadata, not a runtime version check. Looks in the
      * user home ({@code ~/.m2/toolchains.xml}) then the project ({@code .mvn/toolchains.xml}).
      */
-    protected List<Toolchain> toolchainHomes() {
+    protected List<Path> toolchainHomes() {
         final var toolchains = new ArrayList<Path>();
         final var home = env("HOME");
         if (home != null) {
@@ -658,7 +632,7 @@ public class JdkLocator {
         if (settings.projectDir() != null) {
             toolchains.add(settings.projectDir().resolve(".mvn").resolve("toolchains.xml"));
         }
-        final var out = new ArrayList<Toolchain>();
+        final var out = new ArrayList<Path>();
         for (final var file : toolchains) {
             if (!Files.isRegularFile(file)) {
                 continue;
@@ -668,10 +642,7 @@ public class JdkLocator {
         return out;
     }
 
-    /** A Maven toolchain JDK: its home plus the class-file major derived from its declared version. */
-    public record Toolchain(Path path, int classFileMajor) {}
-
-    private static void parseToolchains(final String xml, final List<Toolchain> out) {
+    private static void parseToolchains(final String xml, final List<Path> out) {
         final var toolchain = TOOLCHAIN.matcher(xml);
         while (toolchain.find()) {
             final var block = toolchain.group(1);
@@ -679,16 +650,10 @@ public class JdkLocator {
             if (!"jdk".equalsIgnoreCase(type)) {
                 continue;
             }
-            final var version = first(rawGroup(block, TOOLCHAIN_VERSION));
             final var home = first(rawGroup(block, TOOLCHAIN_HOME));
-            if (version == null || home == null) {
-                continue;
+            if (home != null) {
+                out.add(Path.of(home));
             }
-            final var feature = parseJavaVersion(version).orElse(-1);
-            if (feature < 0) {
-                continue;
-            }
-            out.add(new Toolchain(Path.of(home), feature + 44));
         }
     }
 

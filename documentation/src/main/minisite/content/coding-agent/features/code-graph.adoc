@@ -37,27 +37,27 @@ Project source-level detection tries, in order:
 . Numeric `yca.structuralCodeGraph.jdkFeature` pin.
 . `.sdkmanrc` or `.java-version` in the project or its parents.
 . Effective POM `maven-compiler-plugin` `release` or `source`.
-. Maven `toolchains.xml` JDK.
 
-Each role prefers an exact version, then the closest higher version, then the highest available version satisfying its floor.
+Each role stops at the first exact match.
+If no candidate matches exactly, it uses the closest higher version.
 When the two roles select different versions, the newer JVM runs both the parser jar and its in-process compiler.
 
 JDK discovery checks:
 
-. `yca.structuralCodeGraph.jdkPath`, a full Java executable or JDK home.
-It is authoritative but still validated against the parser floor.
+. `yca.structuralCodeGraph.javac.jdkHome`, a full Java executable or JDK home.
+It is checked first and validated against the parser floor.
 . `JAVA_HOME`.
 . `PATH`.
-. Maven `toolchains.xml` JDKs, using declared versions without a version-discovery probe.
-. Common installation roots: `~/.sdkman/candidates/java`, `~/.jdks`, and platform-specific locations.
+. Common installation roots: `$SDKMAN_CANDIDATES_DIR/java` (or `$SDKMAN_DIR/candidates/java`), `~/.sdkman/candidates/java`, `~/.jdks`, and platform-specific locations.
+. Maven `toolchains.xml` JDK homes, using the detected runtime version rather than the declared toolchain version.
 
 Platform roots include `/usr/lib/jvm`, `/usr/java` and `/opt` on Linux, `/Library/Java/JavaVirtualMachines` on macOS, and `Program Files` on Windows.
 Windows executable lookup includes `java.cmd` and `java.exe`.
 
 Candidate validation confirms compiler availability and a sufficient class-file level.
 A JRE or too-old JDK is rejected.
-If none clears the parser floor, Java graph support is disabled with a warning pointing to `jdkPath` rather than failing each query.
-See xref:../configuration.adoc[Configuration] for `jdkPath` and `jdkFeature`.
+If none clears the parser floor, Java graph support is disabled with a warning pointing to `jdkHome` rather than failing each query.
+See xref:../configuration.adoc[Configuration] for `jdkHome` and `jdkFeature`.
 
 [[documentation-doc-tree]]
 [[_documentation_doc_tree]]

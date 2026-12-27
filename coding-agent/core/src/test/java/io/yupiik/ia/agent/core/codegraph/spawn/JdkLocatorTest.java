@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -193,6 +195,44 @@ class JdkLocatorTest {
     }
 
     // --- caches -----------------------------------------------------------------
+    @Test
+    void firstExactMatchSkipsLaterProbesAndDiscovery() throws Exception {
+        final var java21 = launcher(tempDir.resolve("jdk21"), 21);
+        final var java26 = launcher(tempDir.resolve("jdk26"), 26);
+        final var java25 = launcher(tempDir.resolve("jdk25"), 25);
+        final var later = launcher(tempDir.resolve("later25"), 25);
+        final var probes = new ArrayList<Path>();
+        final var locator = new JdkLocator(ParserClassSet::resourceStream, new JdkLocator.Settings(null, 21, tempDir)) {
+            @Override
+            protected String env(final String name) {
+                return switch (name) {
+                    case "JAVA_HOME" -> java21.getParent().getParent().toString();
+                    case "PATH" ->
+                        String.join(
+                                File.pathSeparator,
+                                java26.getParent().toString(),
+                                java25.getParent().toString(),
+                                later.getParent().toString());
+                    default -> null;
+                };
+            }
+
+            @Override
+            protected List<Path> commonRoots() {
+                throw new AssertionError("An exact match should skip later discovery sources");
+            }
+
+            @Override
+            protected Candidate probe(final Path java) {
+                probes.add(java);
+                return new Candidate(java, java21.equals(java) ? 65 : java26.equals(java) ? 70 : 69);
+            }
+        };
+        assertEquals(java25, locator.locate());
+        assertEquals(java21, locator.locateProjectJdk());
+        assertEquals(java25, locator.locateJarJdk());
+        assertEquals(List.of(java21, java26, java25), probes);
+    }
 
     @Test
     void resolvesTheCandidatePoolOnceAndCaches() throws Exception {
@@ -346,8 +386,69 @@ class JdkLocatorTest {
         };
         final var homes = locator.toolchainHomes();
         assertEquals(1, homes.size());
-        assertEquals(Path.of("/some/jdk21"), homes.get(0).path());
-        assertEquals(21 + 44, homes.get(0).classFileMajor());
+        assertEquals(Path.of("/some/jdk21"), homes.get(0));
+    }
+
+    @Test
+    void validatesMislabeledToolchainEvenWhenItIsAlsoJavaHome() throws Exception {
+        final var project = Files.createDirectory(tempDir.resolve("project"));
+        Files.writeString(project.resolve(".sdkmanrc"), "java=21.0.12-tem\n");
+        final var java21 = launcher(tempDir.resolve("21.0.12-tem"), 21);
+        final var roots = tempDir.resolve("jdks");
+        final var java26 = launcher(roots.resolve("26"), 26);
+        final var javaHome = java21.getParent().getParent();
+        final var mvn = Files.createDirectory(project.resolve(".mvn"));
+        Files.writeString(mvn.resolve("toolchains.xml"), """
+                <toolchains>
+                  <toolchain>
+                    <type>jdk</type>
+                    <provides><version>25</version></provides>
+                    <configuration><jdkHome>%s</jdkHome></configuration>
+                  </toolchain>
+                </toolchains>
+                """.formatted(javaHome));
+        final var locator =
+                new JdkLocator(ParserClassSet::resourceStream, new JdkLocator.Settings(null, null, project)) {
+                    @Override
+                    protected String env(final String name) {
+                        return "JAVA_HOME".equals(name) ? javaHome.toString() : null;
+                    }
+
+                    @Override
+                    protected List<Path> commonRoots() {
+                        return List.of(roots);
+                    }
+
+                    @Override
+                    protected Candidate probe(final Path java) {
+                        return new Candidate(java, java21.equals(java) ? 65 : 70);
+                    }
+                };
+        assertEquals(java21, locator.locateProjectJdk());
+        assertEquals(java26, locator.locate());
+    }
+
+    @Test
+    void discoversJavaUnderCustomSdkmanCandidates() throws Exception {
+        final var candidates = tempDir.resolve("custom-candidates");
+        final var java25 = launcher(candidates.resolve("java/25.0.4-tem"), 25);
+        final var locator = new JdkLocator(ParserClassSet::resourceStream, new JdkLocator.Settings(null, 21, tempDir)) {
+            @Override
+            protected String env(final String name) {
+                return "SDKMAN_CANDIDATES_DIR".equals(name) ? candidates.toString() : null;
+            }
+
+            @Override
+            protected boolean isWindows() {
+                return false;
+            }
+
+            @Override
+            protected Candidate probe(final Path java) {
+                return java25.equals(java) ? new Candidate(java, 69) : null;
+            }
+        };
+        assertEquals(java25, locator.locate());
     }
 
     // --- windows vs others -----------------------------------------------------------
