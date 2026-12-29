@@ -57,6 +57,7 @@ import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
+import io.yupiik.ia.agent.core.shell.slash.InspectCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
@@ -192,7 +193,7 @@ class WebSessionManagerPromptTest {
                 configuration,
                 runtimeFactory,
                 new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore, null, mapper),
+                new WebSlashCommands(skillRegistry(), null, sessionStore, null, mapper),
                 turnRunner,
                 sessionStore,
                 new SessionLifecycle(sessionStore),
@@ -629,6 +630,39 @@ class WebSessionManagerPromptTest {
                     List.of("changed-new", "entry-a"),
                     rpc.slashComplete("a", "/probe entry", 12).getFirst().items());
         }
+    }
+
+    @Test
+    void skillCommandsAndCompletionsFollowWebSessionsWithoutSendingPrompts() throws Exception {
+        for (final var id : List.of("skill-a", "skill-b")) {
+            final var root = completionSession(id);
+            final var skill = root.resolve(".yca/skills/web-" + id + "/SKILL.md");
+            Files.createDirectories(skill.getParent());
+            Files.writeString(skill, "---\ndescription: Web skill\n---\n\nReview instructions for " + id);
+        }
+
+        final var rpc = completionRpc(null, skillRegistry());
+        for (final var id : List.of("skill-a", "skill-b", "skill-a")) {
+            final var name = "web-" + id;
+            assertEquals(
+                    List.of(name),
+                    rpc.slashComplete(id, "/skill web-", 11).getFirst().items());
+            manager.submit(id, "/skill", null).join();
+            manager.submit(id, "/skill " + name, null).join();
+            final var transcript = manager.attach(id).transcript().markdown("", "");
+            assertTrue(transcript.contains("| " + name + " | Web skill |"), transcript);
+            assertTrue(transcript.contains("Review instructions for " + id), transcript);
+        }
+        assertNull(turnRunner.lastPrompt);
+    }
+
+    private SlashRegistry skillRegistry() {
+        return new SlashRegistry(List.of(new InspectCommands(
+                null,
+                null,
+                null,
+                new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                configuration)));
     }
 
     private Path completionSession(final String id) throws Exception {

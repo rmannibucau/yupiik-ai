@@ -901,6 +901,10 @@ public class SessionRuntimeFactory {
         builder.configureSessionContext(additionalDirectories, instructions);
     }
 
+    public List<String> skillNames(final Path workdir, final String sessionId) {
+        return skillLocator.skillNames(configuration, workdir, sessionId);
+    }
+
     /**
      * Resolves frontend input once: explicit cwd, eligible resumed metadata, then the configured default.
      * Relative frontend paths are normalized here, without resolving symlinks.

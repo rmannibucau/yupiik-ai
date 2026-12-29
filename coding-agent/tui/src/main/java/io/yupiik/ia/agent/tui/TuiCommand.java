@@ -577,6 +577,14 @@ public class TuiCommand implements Runnable {
             }
 
             @Override
+            public List<String> skills() {
+                final var current = active();
+                return current == null
+                        ? List.of()
+                        : sessionRuntimeFactory.skillNames(current.runtime().workdir(), current.sessionId);
+            }
+
+            @Override
             public List<String> subagents() {
                 final var state = active();
                 return subagentRegistry == null || state == null

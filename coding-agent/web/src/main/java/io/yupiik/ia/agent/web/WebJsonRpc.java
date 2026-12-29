@@ -122,8 +122,13 @@ public class WebJsonRpc {
         this.invocationWorkdir = sessionRuntimeFactory.resolveWorkdir(null, null);
     }
 
-    private CompletionEngine completionEngine(final Path workdir, final ChatSettings settings) {
+    private CompletionEngine completionEngine(final Path workdir, final ChatSettings settings, final String sessionId) {
         return new CompletionEngine(slashRegistry, new ArgCompletion.Env() {
+            @Override
+            public List<String> skills() {
+                return sessionRuntimeFactory.skillNames(workdir, sessionId);
+            }
+
             @Override
             public List<String> models() {
                 return modelsOf(chatClient, settings);
@@ -776,7 +781,7 @@ public class WebJsonRpc {
             throw new IllegalArgumentException("session id is required");
         }
         final var runtime = sessions.runtime(id);
-        final var engine = completionEngine(runtime.workdir(), runtime.chatSettings());
+        final var engine = completionEngine(runtime.workdir(), runtime.chatSettings(), id);
         final var prompt = text == null ? "" : text;
         final var suggestion = engine.suggest(prompt, Math.min(prompt.length(), Math.max(0, cursor)));
         return List.of(new CompletionSuggestion(

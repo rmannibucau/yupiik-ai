@@ -53,6 +53,10 @@ public interface ArgCompletion {
      * sources default to empty so minimal shells and tests stay cheap.
      */
     interface Env {
+        default List<String> skills() {
+            return List.of();
+        }
+
         default List<String> models() {
             return List.of();
         }

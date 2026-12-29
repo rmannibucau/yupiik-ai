@@ -341,7 +341,7 @@ public class SessionCommands implements SlashCommandSet {
         if (check.droppedChars() == 0) {
             return ShellOutcome.status("No system prompt text was dropped.");
         }
-        return ShellOutcome.transcript(fence(check.droppedText(), "text"));
+        return ShellOutcome.transcript(SlashRegistry.fence(check.droppedText(), "text"));
     }
 
     /**
@@ -443,7 +443,7 @@ public class SessionCommands implements SlashCommandSet {
                     .append(content.length())
                     .append(" chars\n\n");
             if (!content.isEmpty()) {
-                sb.append(fence(content, "text")).append("\n\n");
+                sb.append(SlashRegistry.fence(content, "text")).append("\n\n");
             }
             if (message.toolCalls() != null) {
                 for (final var call : message.toolCalls()) {
@@ -456,7 +456,7 @@ public class SessionCommands implements SlashCommandSet {
                             .append('\n');
                     final var arguments = call.function().arguments();
                     if (arguments != null && !arguments.isBlank()) {
-                        sb.append(fence(arguments, "json")).append("\n\n");
+                        sb.append(SlashRegistry.fence(arguments, "json")).append("\n\n");
                     }
                 }
             }
@@ -485,7 +485,7 @@ public class SessionCommands implements SlashCommandSet {
             sb.append("**parameters** (~")
                     .append(TokenEstimator.estimate(parameters))
                     .append(" tokens estimated)\n\n")
-                    .append(fence(parameters, "json"))
+                    .append(SlashRegistry.fence(parameters, "json"))
                     .append("\n\n");
         }
         return sb.toString();
@@ -519,24 +519,6 @@ public class SessionCommands implements SlashCommandSet {
             }
         }
         return String.valueOf(instance);
-    }
-
-    /**
-     * Fences arbitrary model-produced content: the fence grows past the longest backtick run so
-     * a message quoting markdown cannot break out of its block and truncate the dump.
-     */
-    private static String fence(final String content, final String language) {
-        var longest = 0;
-        var run = 0;
-        for (var i = 0; i < content.length(); i++) {
-            if (content.charAt(i) == '`') {
-                longest = Math.max(longest, ++run);
-            } else {
-                run = 0;
-            }
-        }
-        final var ticks = "`".repeat(Math.max(3, longest + 1));
-        return ticks + language + "\n" + content + "\n" + ticks;
     }
 
     /** Stdout when no path is given, a file otherwise - same contract for every mode. */

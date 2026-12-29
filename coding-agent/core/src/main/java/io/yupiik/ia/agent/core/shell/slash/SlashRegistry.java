@@ -138,6 +138,21 @@ public class SlashRegistry {
         return sb.toString();
     }
 
+    /** Fences literal text, including content containing Markdown code fences. */
+    static String fence(final String content, final String language) {
+        var longest = 0;
+        var run = 0;
+        for (var i = 0; i < content.length(); i++) {
+            if (content.charAt(i) == '`') {
+                longest = Math.max(longest, ++run);
+            } else {
+                run = 0;
+            }
+        }
+        final var ticks = "`".repeat(Math.max(3, longest + 1));
+        return ticks + language + "\n" + content + "\n" + ticks;
+    }
+
     /** Markdown table escaping for pipe-containing cells. */
     public static String cell(final String value) {
         return value == null ? "" : value.replace("|", "\\|").replace("\n", " ");
