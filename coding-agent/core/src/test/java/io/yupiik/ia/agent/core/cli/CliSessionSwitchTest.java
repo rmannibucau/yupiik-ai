@@ -76,6 +76,7 @@ import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
+import io.yupiik.ia.agent.core.shell.slash.SkillCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
 import io.yupiik.ia.agent.core.skills.FrontmatterParser;
@@ -466,6 +467,31 @@ class CliSessionSwitchTest {
         });
         f.run();
         assertTrue(awaited.get());
+    }
+
+    @Test
+    void skillCommandsFollowResumedProjectsWithoutSendingPrompts(final JsonMapper mapper) throws Exception {
+        final var f = new Fixture(home, mapper, configuration);
+        for (final var root : List.of(f.alpha, f.beta)) {
+            final var skill = root.resolve(".yca/skills/review/SKILL.md");
+            Files.createDirectories(skill.getParent());
+            Files.writeString(skill, "Review instructions for " + root.getFileName());
+        }
+
+        f.line("/skill");
+        f.interactions.add(() -> "c");
+        f.line("/skill review");
+        f.input.add(() -> {
+            assertTrue(f.output.toString().contains("Review instructions for alpha"));
+            return "/resume B";
+        });
+        f.line("/skill review");
+        f.line("/skill rev");
+        f.run();
+
+        assertTrue(f.output.toString().contains("Review instructions for beta"));
+        assertTrue(f.output.toString().contains("Skill not found: rev"));
+        assertTrue(f.requests.isEmpty());
     }
 
     @Test
@@ -1189,6 +1215,10 @@ class CliSessionSwitchTest {
                                 mapper,
                                 new SlashRegistry(List.of(
                                         new SessionCommands(store, service, mapper),
+                                        new SkillCommands(
+                                                new SkillLocator(
+                                                        List.of(new DefaultSkillLoader(new FrontmatterParser()))),
+                                                configuration),
                                         new ConfigCommands(service, chat, null, agents, null, null, null))),
                                 registry,
                                 coordinator,

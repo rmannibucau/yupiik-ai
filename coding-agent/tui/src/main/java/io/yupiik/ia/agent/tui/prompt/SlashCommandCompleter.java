@@ -124,6 +124,12 @@ public class SlashCommandCompleter implements Completer {
             }
 
             @Override
+            public String sessionId() {
+                final var current = session;
+                return current == null ? null : current.sessionId();
+            }
+
+            @Override
             public Path workdir() {
                 final var current = session;
                 final var runtime = current == null ? null : current.runtime();

@@ -127,12 +127,17 @@ public class WebJsonRpc {
         this.invocationWorkdir = sessionRuntimeFactory.resolveWorkdir(null, null);
     }
 
-    private CompletionEngine completionEngine(final SessionRuntime runtime) {
+    private CompletionEngine completionEngine(final SessionRuntime runtime, final String sessionId) {
         final var settings = runtime.chatSettings();
         return new CompletionEngine(
                 () -> slashRegistry.names().stream().filter(this::discoverable).toList(),
                 command -> discoverable("/" + command) ? slashRegistry.completionFor(command) : ArgCompletion.NONE,
                 new ArgCompletion.Env() {
+                    @Override
+                    public String sessionId() {
+                        return sessionId;
+                    }
+
                     @Override
                     public boolean acpSelected() {
                         return runtime.acpSelected();
@@ -870,7 +875,7 @@ public class WebJsonRpc {
             throw new IllegalArgumentException("session id is required");
         }
         final var runtime = sessions.runtime(id);
-        final var engine = completionEngine(runtime);
+        final var engine = completionEngine(runtime, id);
         final var prompt = text == null ? "" : text;
         final var suggestion = engine.suggest(prompt, Math.min(prompt.length(), Math.max(0, cursor)));
         return List.of(new CompletionSuggestion(

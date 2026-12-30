@@ -598,6 +598,12 @@ public class TuiCommand implements Runnable {
             }
 
             @Override
+            public String sessionId() {
+                final var current = active();
+                return current == null ? null : current.sessionId;
+            }
+
+            @Override
             public List<String> subagents() {
                 final var state = active();
                 return subagentRegistry == null || state == null

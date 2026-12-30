@@ -55,6 +55,10 @@ public interface ArgCompletion {
      * sources default to empty so minimal shells and tests stay cheap.
      */
     interface Env {
+        default String sessionId() {
+            return null;
+        }
+
         default Path workdir() {
             return null;
         }

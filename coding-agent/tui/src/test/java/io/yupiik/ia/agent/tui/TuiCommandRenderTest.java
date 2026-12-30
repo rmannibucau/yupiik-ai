@@ -95,7 +95,11 @@ import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.shell.slash.InspectCommands;
 import io.yupiik.ia.agent.core.shell.slash.MaintainCommands;
 import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
+import io.yupiik.ia.agent.core.shell.slash.SkillCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
+import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
+import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.style.ModelStyleService;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.tools.FileMutation;
@@ -106,6 +110,7 @@ import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.maven.knowledge.process.ProcessService;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -607,6 +612,8 @@ class TuiCommandRenderTest {
                 configCommands,
                 new BtwSlashCommands(btwAnswerer),
                 new InspectCommands(agentSessionService),
+                new SkillCommands(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration),
                 new MaintainCommands(agentSessionService, mcpManager, mavenKnowledgeService)));
         return new TuiCommand(
                 conf,
@@ -3708,6 +3715,33 @@ class TuiCommandRenderTest {
             awaitText("show the keyboard shortcuts");
 
             quit();
+        }
+
+        @Test
+        void skillCompletionAndDocumentUseTheActiveProject() throws Exception {
+            final var skill = testWorkdir.resolve(".yca/skills/tui-review/SKILL.md");
+            Files.createDirectories(skill.getParent());
+            Files.writeString(skill, "---\ndescription: Review fixture\n---\n\nRead the TUI skill instructions.");
+            try {
+                final var command = command(testRegistry(), stubAgentLoop());
+                uiThread = new Thread(command, "tui-skill-test");
+                uiThread.setDaemon(true);
+                uiThread.start();
+                awaitTui();
+                awaitText("yca coding agent");
+
+                for (final var c : "/skill tui".toCharArray()) {
+                    tuiRef.get().dispatch(KeyEvent.ofChar(c));
+                }
+                awaitText("> tui-review");
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("/skill tui-review");
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("Read the TUI skill instructions.");
+                quit();
+            } finally {
+                Files.deleteIfExists(skill);
+            }
         }
 
         @Test

@@ -55,6 +55,39 @@ class InspectCommandsTest {
     @TempDir
     private static Path testWorkdir;
 
+    @Nested
+    @FusionSupport(modules = DisabledSkillsModule.class)
+    class DisabledSkills {
+        @Test
+        void skillInspectionAndCompletionHonorTheDisabledSetting(@Fusion final CodingAgentConfiguration config) {
+            final var registry = new SlashRegistry(List.of(new SkillCommands(null, config)));
+            final var env = new ShellEnv(null, null, new ShellSession().sessionId("s1"), null);
+            for (final var input : List.of("/skill", "/skill review")) {
+                assertEquals(
+                        ShellOutcome.status("Skills are disabled."),
+                        registry.dispatch(input, env).toCompletableFuture().join());
+            }
+            final var completion = new CompletionEngine(registry, new ArgCompletion.Env() {
+                @Override
+                public Path workdir() {
+                    return testWorkdir;
+                }
+
+                @Override
+                public String sessionId() {
+                    return "s1";
+                }
+            });
+            assertTrue(completion.suggest("/skill ", 7).items().isEmpty());
+        }
+    }
+
+    public static class DisabledSkillsModule extends ConfigurationTestModule {
+        public DisabledSkillsModule() {
+            super(Map.of("yca.skills.enabled", "false"));
+        }
+    }
+
     @Test
     void executingToolsRendersEachRunningToolAndItsCommand() {
         final var transcript = new ConversationTranscript();

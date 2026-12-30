@@ -77,7 +77,7 @@ public final class AcpShell {
     }
 
     static boolean discoverable(final String command, final boolean acp) {
-        return acp ? !nativeControl(command) : !"skill".equalsIgnoreCase(command);
+        return !acp || !nativeControl(command);
     }
 
     static String category(final String command) {
@@ -372,7 +372,7 @@ public final class AcpShell {
         if (TERMINAL_CONTROL.matcher(text).find()
                 || !text.equals(runtime.redactForDisplay(text, session.sessionId()))) {
             return done(
-                    ShellOutcome.error("Instructions contain terminal controls or detected secrets; nothing staged"));
+                    ShellOutcome.error("Instructions contain terminal controls or detected secrets; nothing included"));
         }
         final var fence = "`"
                 .repeat(Math.max(
@@ -388,17 +388,19 @@ public final class AcpShell {
                         + "\n\nNo model, tool restrictions or subagent rights are transferred.\n\n"
                         + fence + "text\n" + text + "\n" + fence);
         return env.io()
-                .pick("Stage these instructions for " + providerLabel(runtime) + "?", List.of("Cancel", INCLUDE))
+                .pick(
+                        "Include these instructions in your next prompt to " + providerLabel(runtime) + "?",
+                        List.of("Cancel", INCLUDE))
                 .thenApply(choice -> {
                     if (choice.filter(INCLUDE::equals).isEmpty()) {
                         return ShellOutcome.status("Instruction inclusion cancelled");
                     }
                     if (session.busy() || session.runtime() != runtime || runtime.acpDelegate() != delegate) {
-                        return ShellOutcome.error("Provider or turn changed; instructions not staged");
+                        return ShellOutcome.error("Provider or turn changed; instructions not included");
                     }
                     delegate.instructions(text);
                     return ShellOutcome.status(
-                            "Instructions only: staged for the next ordinary prompt to " + providerLabel(runtime));
+                            "Instructions will be included in the next ordinary prompt to " + providerLabel(runtime));
                 });
     }
 
