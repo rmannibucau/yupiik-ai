@@ -69,6 +69,7 @@ class RestrictedServicesGatewayTest {
 
     private static Path keyStore;
     private static SSLContext trusted;
+    private static SSLContext sniProbe;
     private static final String ROUTE = "/context/12345678-1234-1234-1234-123456789abc";
     private static final String INFER = "/inference/12345678-1234-1234-1234-123456789abc/chat/completions";
     private static final String CONTROL = "c".repeat(43);
@@ -119,6 +120,9 @@ class RestrictedServicesGatewayTest {
         trust.init(store);
         trusted = SSLContext.getInstance("TLS");
         trusted.init(null, trust.getTrustManagers(), null);
+        // A reused localhost port can make JSSE offer a cached session's SNI instead of other.invalid.
+        sniProbe = SSLContext.getInstance("TLS");
+        sniProbe.init(null, trust.getTrustManagers(), null);
     }
 
     @Test
@@ -234,7 +238,7 @@ class RestrictedServicesGatewayTest {
                     IOException.class,
                     () -> send(untrusted, gateway, INFER, "Bearer " + PROVIDER, "application/json", "{}"));
             assertThrows(SSLHandshakeException.class, () -> {
-                try (final var socket = socket(gateway, "other.invalid")) {
+                try (final var socket = socket(sniProbe, gateway, "other.invalid")) {
                     socket.startHandshake();
                 }
             });
@@ -677,11 +681,12 @@ class RestrictedServicesGatewayTest {
                 response);
     }
 
-    private static SSLSocket socket(final RestrictedServicesGateway gateway, final String sni) throws IOException {
+    private static SSLSocket socket(final SSLContext context, final RestrictedServicesGateway gateway, final String sni)
+            throws IOException {
         final var plain = new Socket();
         plain.connect(new InetSocketAddress("127.0.0.1", gateway.port()), 3000);
         final var socket =
-                (SSLSocket) trusted.getSocketFactory().createSocket(plain, "localhost", gateway.port(), true);
+                (SSLSocket) context.getSocketFactory().createSocket(plain, "localhost", gateway.port(), true);
         socket.setSoTimeout(3000);
         final var parameters = socket.getSSLParameters();
         parameters.setEndpointIdentificationAlgorithm("HTTPS");
@@ -691,7 +696,7 @@ class RestrictedServicesGatewayTest {
     }
 
     private static String raw(final RestrictedServicesGateway gateway, final String request) throws IOException {
-        try (final var socket = socket(gateway, "localhost")) {
+        try (final var socket = socket(trusted, gateway, "localhost")) {
             socket.startHandshake();
             socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
             socket.getOutputStream().flush();
