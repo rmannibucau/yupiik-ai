@@ -53,6 +53,8 @@ import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -92,6 +94,31 @@ class SubagentRoutePrivacyTest {
     class SecureDefaultFollowsLiveSessionProviderAndCatalogIncludesItsConfiguredModelsScenario {
         @TempDir
         static Path directory;
+
+        @Test
+        void listsAndAdmitsTheSessionProfileWithoutExposingItsPrompt(
+                @TempDir final Path root, @Fusion final CodingAgentConfiguration configuration) throws IOException {
+            final var f = new Fixture(configuration);
+            final var ctx =
+                    f.context(f.permissions, new ChatSettings("private", "shared", null, null), () -> false, root);
+            final var path =
+                    Files.createDirectories(root.resolve(".yca/agents")).resolve("review.md");
+            Files.writeString(
+                    path, "---\nname: local-review\ndescription: Check changes\ntools: []\n---\nPrivate instructions");
+            final var options = f.catalog(ctx).output();
+            assertTrue(options.contains("local-review"), options);
+            assertTrue(options.contains("Check changes"), options);
+            assertFalse(options.contains("Private instructions"), options);
+            final var args = Map.<String, Object>of("agent", "local-review");
+            assertFalse(f.spawn(args, f.context("private", "shared")).success());
+            final var result = f.spawn(args, ctx);
+            assertTrue(result.success(), result.output());
+            Files.delete(path);
+            final var admitted = f.started.getFirst().spec().admittedProfile();
+            assertEquals("Private instructions", new AgentProvider(configuration).resolvePrompt(admitted));
+            assertEquals(List.of(), admitted.tools());
+            assertFalse(f.spawn(args, ctx).success());
+        }
 
         @Test
         void secureDefaultFollowsLiveSessionProviderAndCatalogIncludesItsConfiguredModels(
@@ -1302,8 +1329,9 @@ class SubagentRoutePrivacyTest {
                                     state.id(), SubagentRegistry.SubagentResult.success("done", "", List.of()));
                         }
                     };
-            spawn = new SpawnSubagentTool(registry, runner, null, null, config, manager);
-            catalog = new ListSubagentOptionsTool(new AgentProvider(config), manager, config, mapper);
+            final var profiles = new AgentProvider(config, new FrontmatterParser(), null, mapper);
+            spawn = new SpawnSubagentTool(registry, runner, null, null, config, manager, null, profiles);
+            catalog = new ListSubagentOptionsTool(profiles, manager, config, mapper);
         }
 
         private ToolContext context(final String provider, final String model) {
@@ -1321,6 +1349,14 @@ class SubagentRoutePrivacyTest {
 
         private ToolContext context(
                 final PermissionService permissions, final ChatSettings settings, final BooleanSupplier cancelled) {
+            return context(permissions, settings, cancelled, testWorkdir);
+        }
+
+        private ToolContext context(
+                final PermissionService permissions,
+                final ChatSettings settings,
+                final BooleanSupplier cancelled,
+                final Path root) {
             return new ToolContext(
                     "parent",
                     null,
@@ -1334,8 +1370,8 @@ class SubagentRoutePrivacyTest {
                     cancelled,
                     settings,
                     null,
-                    testWorkdir,
-                    new DisabledSandbox(testWorkdir));
+                    root,
+                    new DisabledSandbox(root));
         }
 
         private ToolResult spawn(final Map<String, Object> options, final ToolContext context) {
@@ -1865,7 +1901,9 @@ class SubagentRoutePrivacyTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private ProviderConfiguration withProviderPolicy(

@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.shell;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.acp.AcpDelegate;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
@@ -92,9 +93,8 @@ public class TurnRunner {
      * A turn to run: {@code prompt == null} means a resume (re-runs the agent
      * loop on the persisted history without sending any message).
      *
-     * @param queuedPrompt when non-null the running loop polls this source between iterations and
-     *                     absorbs each returned prompt into the current turn instead of starting a
-     *                     new one; the shell owns the queue backing it.
+     * @param queuedPrompt a shell-owned queue. Native turns poll between loop iterations;
+     *                     ACP submits each queued prompt as a distinct turn on the admitted route.
      */
     public record TurnRequest(
             AgentLoop loop,
@@ -152,41 +152,77 @@ public class TurnRunner {
     }
 
     /**
-     * Runs the turn after the maven-index gate. Returns {@code false} without
-     * executing anything when the user declined to send while indexing is
-     * still in flight; the caller owns the wording of that notice.
+     * Runs the admitted turn. Returns {@code false} when the native index gate declined the send
+     * or the selected ACP delegate reported an unsuccessful turn.
      */
     public CompletionStage<Boolean> submit(final TurnRequest request) {
         final var runtime = request.env().session().runtime();
-        final var root = runtime.workdir();
-        final var run = mavenKnowledgeService.currentIndex(root);
-        if (run == null || !run.inFlight()) {
-            return execute(request);
+        final SessionRuntime.TurnAdmission admission;
+        try {
+            admission = runtime.admitTurn();
+        } catch (final IllegalStateException rejected) {
+            return CompletableFuture.failedStage(rejected);
         }
-        final var env = request.env();
-        return env.io()
-                .confirm("maven knowledge index still running (" + run.doneCount() + "/" + run.total()
-                        + ") - send the prompt anyway?")
-                .thenCompose(sendAnyway -> Boolean.TRUE.equals(sendAnyway)
-                        ? execute(request)
-                        : CompletableFuture.completedStage(Boolean.FALSE));
+        try {
+            final var delegate = admission.delegate();
+            if (delegate != null && request.prompt() == null) {
+                final var message = "Local resume is not available for ACP; send a new prompt instead.";
+                request.env().frontend().notice(AgentEvent.Notice.Level.WARN, message);
+                admission.close();
+                return CompletableFuture.failedStage(new IllegalStateException(message));
+            }
+            final var run = delegate == null ? mavenKnowledgeService.currentIndex(runtime.workdir()) : null;
+            final var result = run == null || !run.inFlight()
+                    ? execute(request, runtime, delegate)
+                    : request.env()
+                            .io()
+                            .confirm("maven knowledge index still running (" + run.doneCount() + "/" + run.total()
+                                    + ") - send the prompt anyway?")
+                            .thenCompose(sendAnyway -> Boolean.TRUE.equals(sendAnyway)
+                                    ? execute(request, runtime, null)
+                                    : CompletableFuture.completedStage(Boolean.FALSE));
+            // Completion of the underlying turn releases the route even if a shell cancels its own waiter.
+            final var completion = new CompletableFuture<Boolean>();
+            result.whenComplete((ran, failure) -> {
+                admission.close();
+                if (failure == null) {
+                    completion.complete(ran);
+                } else {
+                    completion.completeExceptionally(failure);
+                }
+            });
+            return completion;
+        } catch (final RuntimeException | Error failure) {
+            admission.close();
+            throw failure;
+        }
     }
 
-    private CompletionStage<Boolean> execute(final TurnRequest request) {
+    private CompletionStage<Boolean> execute(
+            final TurnRequest request, final SessionRuntime runtime, final AcpDelegate delegate) {
+        if (runtime.isClosed()) {
+            return CompletableFuture.failedStage(new IllegalStateException("Session is closed"));
+        }
         final var env = request.env();
         final var loop = request.loop();
         // a turn always carries a real probe (a shell with no interrupt flag passes
         // Cancellations.NEVER): asserted here, at the boundary between the shell and the loop
         final var cancelled = Objects.requireNonNull(request.cancelled(), "cancelled");
-        final var history = request.history().get();
+        final var history = delegate == null ? request.history().get() : null;
         env.frontend().beginTurn();
         env.session().busy(true);
         final var done = new CompletableFuture<Boolean>();
-        executor.execute(() -> {
-            final var cancellation = new TurnCancellation(cancelled, request.sessionId());
+        final Runnable task = () -> {
+            final var cancellation = new TurnCancellation(
+                    () -> runtime.isClosed() || cancelled.getAsBoolean(), request.sessionId(), delegate == null);
             Throwable failure = null;
+            var ran = true;
             try {
-                runTurnOrLogin(request, loop, history, cancellation, env);
+                if (delegate == null) {
+                    runTurnOrLogin(request, loop, history, cancellation, env);
+                } else {
+                    ran = runDelegatedTurns(request, delegate, cancellation);
+                }
             } catch (final Throwable t) {
                 failure = t;
             } finally {
@@ -194,14 +230,14 @@ public class TurnRunner {
                 // an interrupt also stops the sub-agents this session spawned: their probe is
                 // latched here, while the flag still reads true - a child polling after the next
                 // turn reset it would otherwise never see the cancel
-                if (subagentRegistry != null && cancellation.getAsBoolean()) {
+                if (delegate == null && subagentRegistry != null && cancellation.getAsBoolean()) {
                     subagentRegistry.cancelByParentSession(request.sessionId());
                 }
                 // a mode switch queued while the turn was running is applied now, before the next turn
                 // can start: the current turn kept its own mode and permissions throughout
                 final var pending = env.session().pendingMode();
                 env.session().pendingMode(null);
-                if (pending != null && !pending.isBlank() && agentSessionService != null) {
+                if (delegate == null && pending != null && !pending.isBlank() && agentSessionService != null) {
                     try {
                         final var result = agentSessionService.setMode(
                                 pending,
@@ -213,33 +249,104 @@ public class TurnRunner {
                     }
                 }
                 env.session().busy(false);
-                env.frontend().endTurn();
+                try {
+                    env.frontend().endTurn();
+                } catch (final RuntimeException | Error endFailure) {
+                    if (failure == null) {
+                        failure = endFailure;
+                    } else if (failure != endFailure) {
+                        failure.addSuppressed(endFailure);
+                    }
+                }
                 // completing last so awaiters observe the turn fully finished
                 if (failure == null) {
-                    done.complete(Boolean.TRUE);
+                    done.complete(ran);
                 } else {
                     done.completeExceptionally(failure);
                 }
             }
-        });
+        };
+        try {
+            executor.execute(task);
+        } catch (final RuntimeException | Error rejected) {
+            env.session().busy(false);
+            try {
+                env.frontend().endTurn();
+            } catch (final RuntimeException | Error cleanup) {
+                if (rejected != cleanup) {
+                    rejected.addSuppressed(cleanup);
+                }
+            }
+            throw rejected;
+        }
         return done;
+    }
+
+    private boolean runDelegatedTurns(
+            final TurnRequest request, final AcpDelegate delegate, final BooleanSupplier cancellation) {
+        final var env = request.env();
+        final var queue = request.queuedPrompt();
+        var next = new TurnRequest(
+                request.loop(),
+                env,
+                request.sessionId(),
+                request.agentName(),
+                request.prompt(),
+                request.history(),
+                cancellation,
+                null,
+                request.turnId());
+        var success = true;
+        RuntimeException failure = null;
+        while (true) {
+            try {
+                success &= delegate.run(next, cancellation);
+            } catch (final RuntimeException e) {
+                // Never retry a failed send. Each queued prompt was separately requested by the user.
+                if (failure == null) {
+                    failure = e;
+                } else if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+            }
+            final var prompt = queue == null || cancellation.getAsBoolean() ? null : queue.get();
+            if (prompt == null) {
+                break;
+            }
+            env.frontend().endTurn();
+            env.frontend().beginTurn();
+            next = new TurnRequest(
+                    request.loop(),
+                    env,
+                    request.sessionId(),
+                    request.agentName(),
+                    prompt,
+                    request.history(),
+                    cancellation);
+        }
+        if (failure != null) {
+            throw failure;
+        }
+        return success;
     }
 
     /** A scoped watcher wakes blocking tools as well as code which polls the turn probe. */
     private final class TurnCancellation implements BooleanSupplier, AutoCloseable {
         private final BooleanSupplier source;
+        private final Thread worker = Thread.currentThread();
+        private final boolean nativeTurn;
         private final AtomicBoolean latched = new AtomicBoolean();
         private final CountDownLatch finished = new CountDownLatch(1);
         private final Thread watcher;
 
-        private TurnCancellation(final BooleanSupplier source, final String sessionId) {
+        private TurnCancellation(final BooleanSupplier source, final String sessionId, final boolean nativeTurn) {
             this.source = source;
-            final var worker = Thread.currentThread();
+            this.nativeTurn = nativeTurn;
             watcher = Thread.ofVirtual().name("turn-cancellation").start(() -> {
                 try {
                     while (!finished.await(50, TimeUnit.MILLISECONDS)) {
                         if (getAsBoolean()) {
-                            if (subagentRegistry != null) {
+                            if (nativeTurn && subagentRegistry != null) {
                                 subagentRegistry.cancelByParentSession(sessionId);
                             }
                             worker.interrupt();
@@ -254,7 +361,7 @@ public class TurnRunner {
 
         @Override
         public boolean getAsBoolean() {
-            if (source.getAsBoolean()) {
+            if (source.getAsBoolean() || !nativeTurn && worker.isInterrupted()) {
                 latched.set(true);
             }
             return latched.get();

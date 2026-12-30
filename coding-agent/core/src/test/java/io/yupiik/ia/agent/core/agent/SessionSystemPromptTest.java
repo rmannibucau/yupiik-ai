@@ -510,7 +510,9 @@ class SessionSystemPromptTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withStorageHomeHome(
@@ -552,6 +554,8 @@ class SessionSystemPromptTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 }

@@ -6,11 +6,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebEvent } from '../api/useSessionStream';
 import { SubagentActivityBuffer, type ActivityAgent } from '../api/subagentActivity';
 
-const state = vi.hoisted(() => ({ activityAgents: undefined as ActivityAgent[] | undefined, events: [] as WebEvent[], busy: false, bootstrapped: true, queued: [] as string[], todos: [] as { content: string; status: string }[], metadata: {} as { permissionMode?: string; sandboxEnabled?: boolean } }));
+const state = vi.hoisted(() => ({ activityAgents: undefined as ActivityAgent[] | undefined, events: [] as WebEvent[], busy: false, bootstrapped: true, queued: [] as string[], todos: [] as { content: string; status: string }[], metadata: {} as { permissionMode?: string; sandboxEnabled?: boolean; acp?: boolean; provider?: string; acpProviderIds?: string[] } }));
 const rpc = vi.hoisted(() => vi.fn(async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
   if (method === 'session.input') { return { disposition: 'accepted' }; }
   if (method === 'session.todos') { return state.todos; }
-  if (method === 'session.metadata') { return { mode: 'plan', ...state.metadata, mcpServers: [{ name: 'Remote MCP', state: 'ENABLED', transport: 'http', url: 'https://mcp.example.test/api' }] }; }
+  if (method === 'session.metadata') {
+    return { mode: 'plan', ...state.metadata, mcpServers: state.metadata.acp
+      ? [{ name: 'Delegated MCP', state: 'DELEGATED', transport: 'http' }]
+      : [{ name: 'Remote MCP', state: 'ENABLED', transport: 'http', url: 'https://mcp.example.test/api' }] };
+  }
   if (method === 'session.queuedList') { return { prompts: state.queued }; }
   if (method === 'session.queuedCount') { return { count: state.queued.length }; }
   if (method === 'slash.complete') { return [{ label: 'Commands', replaceStart: 0, replaceEnd: String(params.text).length, items: ['/help', '/model'] }]; }
@@ -56,6 +60,140 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('mounted external-store chat integration', () => {
+  it('shows only the active route quota and restores ACP quota on reconnect', async () => {
+    state.metadata = { acp: false, provider: 'native', acpProviderIds: ['peer', 'other'] };
+    const usage = (usedPercent: number, acpProvider?: string) => event('usage-updated', '', {
+      acpProvider,
+      quota: { enabled: true, supported: true, windows: [{ label: 'weekly', usedPercent }] },
+    });
+    const route = (provider?: string) => event('acp-controls', '', { acp: !!provider, provider: provider ?? 'native' });
+    const check = async (shown?: number) => {
+      render();
+      await settle();
+      for (const percent of [71, 37]) {
+        if (percent === shown) {
+          expect(host.textContent).toContain(`${percent}%`);
+        } else {
+          expect(host.textContent).not.toContain(`${percent}%`);
+        }
+      }
+    };
+    state.events = [usage(71)];
+    await check(71);
+    state.events = [...state.events, route('peer'), usage(37, 'peer')];
+    await check(37);
+    state.events = [...state.events, route('other'), usage(37, 'peer'), usage(71)];
+    await check();
+    state.events = [...state.events, route('peer')];
+    await check();
+    state.events = [usage(37, 'peer'), route('peer')]; // snapshot precedes the live route state
+    await check(37);
+    state.events = [...state.events, event('usage-updated', '', { acpProvider: 'peer', quota: null })];
+    await check();
+    state.events = [...state.events, route(), usage(71)];
+    await check(71);
+  });
+
+  it('reopens an ACP conversation without submitting another prompt or showing native controls', async () => {
+    state.metadata = { acp: true, provider: 'peer', acpProviderIds: ['peer'] };
+    state.events = [event('user', 'Read probe'), event('text-delta', 'Probe contents', { speakerLabel: 'peer [ACP]' }),
+      event('usage-updated', 'parked-model', { promptTokens: 700 }),
+      event('usage-updated', '', {
+        acpProvider: 'peer', promptTokens: 42, contextInputTokens: 842, completionTokens: 21,
+        estimatedContextTokens: 300, contextPercent: 3,
+      })];
+    render();
+    await settle();
+    expect(host.textContent).toContain('peer [ACP]');
+    expect(host.textContent).toContain('Probe contents');
+    expect(host.textContent).not.toContain('▪ plan');
+    expect(host.textContent).not.toContain('Remote MCP');
+    act(() => host.querySelector<HTMLButtonElement>('[title="Expand servers"]')!.click());
+    const servers = host.querySelector('[data-slot="mcp-server-panel"]')!;
+    const server = servers.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+    expect(server.textContent).toContain('Delegated MCP');
+    expect(servers.querySelector('[data-slot="mcp-status-icon"]')?.getAttribute('class')).not.toContain('--yca-success');
+    expect(host.textContent).not.toContain('parked-model');
+    expect(host.textContent).toContain('in 842 · out 21');
+    expect(host.textContent).toContain('Context: 300 (3%)');
+    expect(rpc.mock.calls.some(([method]) => method === 'session.input' || method === 'session.submit')).toBe(false);
+  });
+
+  it('renders the peer route with the server colors and keeps the configured speaker label', async () => {
+    state.metadata = { acp: true, provider: 'peer', acpProviderIds: ['peer'] };
+    const controls = (model: string, modelDark?: string) => event('acp-controls', '', {
+      acp: true, provider: 'peer', model, options: [],
+      routeStyle: { providerDark: '#abc123', providerLight: '#125025', modelDark, modelLight: '#243950' },
+    });
+    state.events = [controls('First model', '#abcdef'), event('text-delta', 'Answer', { speakerLabel: 'Configured ACP assistant' })];
+    render();
+    await settle();
+    const route = (text: string) => [...host.querySelectorAll<HTMLElement>('span.yca-route-label')]
+      .find((entry) => entry.textContent === text);
+    expect(route('peer [ACP]')?.style.getPropertyValue('--yca-route-light')).toBe('#125025');
+    expect(route('First model')?.style.getPropertyValue('--yca-route-dark')).toBe('#abcdef');
+    expect(host.querySelector('.yca-turn-assistant .yca-speaker-label')?.textContent).toBe('Configured ACP assistant');
+
+    state.events = [...state.events, controls('Second model', '#fedcba')];
+    render();
+    await settle();
+    expect(route('First model')).toBeUndefined();
+    expect(route('Second model')?.style.getPropertyValue('--yca-route-dark')).toBe('#fedcba');
+    expect(host.querySelector('.yca-turn-assistant .yca-speaker-label')?.textContent).toBe('Configured ACP assistant');
+
+    state.events = [...state.events, controls('')];
+    render();
+    await settle();
+    expect(route('Second model')).toBeUndefined();
+  });
+
+  it('uses only advertised ACP choices and follows peer updates, including a reconnect with no options', async () => {
+    state.metadata = { acp: true, provider: 'peer', acpProviderIds: ['peer'] };
+    const options = [
+      { id: 'm', category: 'mode', name: 'Peer mode', value: 'review', choices: [{ id: 'review', name: 'Review' }, { id: 'write', name: 'Write' }] },
+      { id: 'engine', category: 'model', name: 'Peer engine', value: 'first', choices: [{ id: 'first', name: 'First' }, { id: 'second', name: 'Second' }] },
+      { id: 'effort', category: 'thought_level', name: 'Effort', value: 'low', choices: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+    ];
+    const controls = (current: typeof options) => event('acp-controls', '', { acp: true, provider: 'peer', options: current });
+    const select = (name: string) => {
+      const label = [...host.querySelectorAll('label')].find((entry) => entry.textContent === name);
+      return label?.control as HTMLSelectElement | undefined;
+    };
+    state.events = [controls(options)];
+    render(); await settle();
+    expect(select('Peer mode')?.value).toBe('review');
+    expect(select('Peer engine')?.value).toBe('first');
+    expect(select('Effort')?.value).toBe('low');
+    rpc.mockRejectedValueOnce(new Error('ACP rejected the choice'));
+    await act(async () => {
+      const effort = select('Effort')!;
+      effort.value = 'high';
+      effort.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(rpc).toHaveBeenCalledWith('acp.option.set', { id: 'test', provider: 'peer', option: 'effort', value: 'high' });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('ACP rejected the choice');
+    expect(select('Effort')?.value).toBe('low');
+    expect(select('Effort')?.disabled).toBe(false);
+
+    state.events = [...state.events, controls(options.map((option) => option.id === 'effort' ? { ...option, value: 'high' } : option))];
+    render(); await settle();
+    expect(select('Effort')?.value).toBe('high');
+    state.events = [...state.events, controls([])];
+    render(); await settle();
+    expect(select('Effort')).toBeUndefined();
+    expect(select('Permissions')).toBeUndefined();
+    expect(rpc.mock.calls.some(([method]) => method === 'model.set' || method === 'mode.set')).toBe(false);
+  });
+
+  it('keeps ACP agent feedback and startup errors visible after the turn goes idle', async () => {
+    state.events = [event('user', 'Help with this project'), event('status', 'working', { busy: true }),
+      event('notice', 'The ACP agent refused the request.', { acpProvider: 'peer', level: 'WARN' }),
+      event('error', 'Could not start ACP peer'), event('status', 'ready', { busy: false })];
+    render(); await settle();
+    expect(host.textContent).toContain('The ACP agent refused the request.');
+    expect(host.textContent).toContain('Could not start ACP peer');
+    expect(host.querySelector('button[title="Stop"]')).toBeNull();
+  });
   it('renders executing tools with ordinal first and distinct subagent sources only in the modal', async () => {
     render(); await settle(); type('/executing-tools');
     await act(async () => button('Send').click());

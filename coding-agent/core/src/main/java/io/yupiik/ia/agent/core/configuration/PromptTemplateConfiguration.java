@@ -30,13 +30,17 @@ import java.util.Map;
 public record PromptTemplateConfiguration(
         @Property(
                 defaultValue =
-                        "\"[{{#if (eq mode \\\"plan\\\")}}{{lookup colors \\\"accent\\\"}}{{else}}{{lookup colors \\\"success\\\"}}{{/if}}{{{mode}}}{{lookup colors \\\"reset\\\"}}@{{lookup colors \\\"model\\\"}}{{{modelName}}}{{lookup colors \\\"reset\\\"}}]{{#if permission}} ({{#if (eq permission \\\"auto\\\")}}{{lookup colors \\\"warning\\\"}}{{else}}{{lookup colors \\\"status\\\"}}{{/if}}{{{permission}}}{{lookup colors \\\"reset\\\"}}){{/if}}{{#if agent}} [{{{agent}}}]{{/if}} {{#if (lte model.contextPercentage 30)}}{{lookup colors \\\"dim\\\"}}{{else if (lte model.contextPercentage 70)}}{{lookup colors \\\"warning\\\"}}{{else}}{{lookup colors \\\"error\\\"}}{{/if}}{{{model.contextPercentage}}}%{{lookup colors \\\"reset\\\"}}> \"",
+                        "\"[{{#if mode}}{{#if (eq mode \\\"plan\\\")}}{{lookup colors \\\"accent\\\"}}{{else}}{{lookup colors \\\"success\\\"}}{{/if}}{{{mode}}}{{lookup colors \\\"reset\\\"}}{{/if}}"
+                                + "{{#if modelName}}{{#if mode}}@{{/if}}{{lookup colors \\\"model\\\"}}{{{modelName}}}{{lookup colors \\\"reset\\\"}}{{else if providerName}}{{#if mode}}@{{/if}}{{lookup colors \\\"provider\\\"}}{{{providerName}}}{{lookup colors \\\"reset\\\"}}{{/if}}]{{#if acp}} [ACP]{{/if}}"
+                                + "{{#if permission}} ({{#if (eq permission \\\"auto\\\")}}{{lookup colors \\\"warning\\\"}}{{else}}{{lookup colors \\\"status\\\"}}{{/if}}{{{permission}}}{{lookup colors \\\"reset\\\"}}){{/if}}{{#if agent}} [{{{agent}}}]{{/if}} "
+                                + "{{#if model.contextWindow}}{{#if (lte model.contextPercentage 30)}}{{lookup colors \\\"dim\\\"}}{{else if (lte model.contextPercentage 70)}}{{lookup colors \\\"warning\\\"}}{{else}}{{lookup colors \\\"error\\\"}}{{/if}}{{{model.contextPercentage}}}%{{lookup colors \\\"reset\\\"}}{{/if}}> \"",
                 documentation =
                         "Handlebars template for the interactive CLI input prompt. Available fields include `mode`, `modelName`, "
                                 + "`model` (`name`, `contextPercentage`, `contextTokens`, `contextWindow`), `permission`, `agent`, `prune`, "
-                                + "`compact`, `color`, `colors`, `configuration`, and `providerName` (the active provider ID, when available). "
-                                + "To add an optional provider label, use `{{#if providerName}}{{lookup colors \"provider\"}}{{{providerName}}}"
-                                + "{{lookup colors \"reset\"}}{{/if}}`. Use double quotes in helper arguments, `{{#if agent}}` to "
+                                + "`compact`, `color`, `colors`, `configuration`, `providerName` (the active provider ID), and the boolean `acp`. "
+                                + "The default uses `[mode@model]`, with the provider ID in place of a missing model and an `[ACP]` badge for ACP. "
+                                + "On ACP routes, mode, model, `reasoning`, and usage come only from the peer and may be absent. "
+                                + "Use double quotes in helper arguments, `{{#if agent}}` to "
                                 + "omit an empty segment, `{{systemProperty \"user.name\" \"You\"}}` for JVM properties, and `{{formatDate}}` for "
                                 + "local time (or pass a Java time pattern). Use `{{lookup colors \"reset\"}}` after a colored segment so typed "
                                 + "input is unstyled. The built-in template ends with a space.")

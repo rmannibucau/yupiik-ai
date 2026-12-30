@@ -74,7 +74,8 @@ class WebReplayTest {
         public LabelsModule() {
             super(Map.of(
                     "yca.labels.logsTemplate", "{{#if timestampKnown}}[{{formatDate \"yyyy\"}}]{{/if}}",
-                    "yca.labels.assistantTemplate", "{{> logsTemplate}} {{model.name}}"));
+                    "yca.labels.assistantTemplate",
+                            "{{> logsTemplate}} {{#if provider}}{{provider}}::{{/if}}{{model.name}}"));
         }
     }
 
@@ -97,6 +98,22 @@ class WebReplayTest {
                 Map.of("startedAt", at, "feedbackStart", true, "speakerLabel", "[2000] test-model"),
                 events.getFirst().data());
         assertEquals(Map.of("speakerLabel", "Assistant"), events.getLast().data());
+    }
+
+    @Test
+    void acpReplayRendersTheTemplateFromTheStoredIdentity(@Fusion final CodingAgentConfiguration configuration) {
+        final var labels =
+                new SpeakerLabels(List.of(new FormatDatePromptHelper(Clock.systemUTC())), configuration, null);
+        final var answer = new Message(
+                "assistant",
+                "answer",
+                null,
+                null,
+                null,
+                Map.of("yca", Map.of("provider", "peer"), "acpTurn", Map.of("origin", "acp")));
+        assertEquals(
+                "peer::",
+                WebReplay.replay("s", List.of(answer), labels).getFirst().data().get("speakerLabel"));
     }
 
     @Test

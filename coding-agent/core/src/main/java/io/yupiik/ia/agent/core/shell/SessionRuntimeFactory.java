@@ -737,7 +737,9 @@ public class SessionRuntimeFactory {
                     sessionId,
                     workdir,
                     sandbox,
-                    secretRedactor);
+                    secretRedactor,
+                    chatClient,
+                    emitter);
         } catch (final RuntimeException | Error failure) {
             try {
                 sandbox.close();
@@ -899,10 +901,6 @@ public class SessionRuntimeFactory {
                 workdir);
         builder.attach(settings);
         builder.configureSessionContext(additionalDirectories, instructions);
-    }
-
-    public List<String> skillNames(final Path workdir, final String sessionId) {
-        return skillLocator.skillNames(configuration, workdir, sessionId);
     }
 
     /**

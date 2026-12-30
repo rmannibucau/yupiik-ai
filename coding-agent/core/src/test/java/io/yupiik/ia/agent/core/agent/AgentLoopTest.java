@@ -2852,18 +2852,27 @@ class AgentLoopTest {
          */
         @Test
         void midStreamCancelEmitsTurnCancelledAndReturnsPartialContent() {
-            final var replies = new ArrayDeque<>(List.of(new ScriptedReply("partial thought", "stop", false)));
-            final var requests = new ArrayList<List<Message>>();
-            // the probe starts false so the first iteration runs, then flips once the model is asked
-            final var cancelled = new boolean[] {false};
-            final var result = loop(chatClient(replies, requests), null, baseline)
-                    .run("do it", null, "s1", null, () -> {
-                        cancelled[0] = !requests.isEmpty() && !cancelled[0];
-                        return cancelled[0];
-                    });
+            final var partial = "partial thought";
+            final var requests = new AtomicInteger();
+            final var cancelled = new AtomicBoolean();
+            final var client = new ChatClient() {
+                @Override
+                public Message stream(
+                        final ChatCompletionRequest request,
+                        final Consumer<PauseEvent> pauseListener,
+                        final Consumer<LlmStreamEvent> onDelta,
+                        final BooleanSupplier probe) {
+                    requests.incrementAndGet();
+                    onDelta.accept(new TextDelta(partial));
+                    cancelled.set(true);
+                    // The stream pump returns accumulated text without a normal End on cancellation.
+                    return Message.assistant(partial, null);
+                }
+            };
+            final var result = loop(client, null, baseline).run("do it", null, "s1", null, cancelled::get);
 
-            assertEquals("partial thought", result, "the partial streamed content must still be returned");
-            assertEquals(1, requests.size(), "a cancel must not spawn a retry/continuation request");
+            assertEquals(partial, result, "the partial streamed content must still be returned");
+            assertEquals(1, requests.get(), "a cancel must not spawn a retry/continuation request");
             final var cancellations = events.stream()
                     .filter(AgentEvent.TurnCancelled.class::isInstance)
                     .toList();
@@ -9351,6 +9360,7 @@ class AgentLoopTest {
         void cancelToolAbortsOnlyTheRunningCallAndTheTurnContinues() throws Exception {
             final var config = baseline;
             final var started = new CountDownLatch(1);
+            final var runningContext = new AtomicReference<ToolContext>();
             final var executions = new AtomicInteger();
             final var seenCancelled = new AtomicBoolean();
             final var registry = new ToolRegistry(null) {
@@ -9385,8 +9395,11 @@ class AgentLoopTest {
                         @Override
                         public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
                             executions.incrementAndGet();
+                            runningContext.set(context);
                             started.countDown();
-                            while (!context.isCallCancelled() && !context.isCancelled()) {
+                            while (!context.isCallCancelled()
+                                    && !context.isCancelled()
+                                    && !Thread.currentThread().isInterrupted()) {
                                 LockSupport.parkNanos(1_000_000);
                             }
                             seenCancelled.set(context.isCallCancelled());
@@ -9462,15 +9475,21 @@ class AgentLoopTest {
                     throw new RuntimeException(t);
                 }
             });
-            assertTrue(started.await(5, TimeUnit.SECONDS), "the tool must start");
-            assertTrue(loop.isToolRunning(1), "the running tool must be registered under ordinal 1");
-            loop.cancelTool(1); // the TUI Esc path
-            future.join(10_000);
-            assertFalse(future.isAlive(), "the turn must complete after the per-tool cancel");
-            assertEquals(1, executions.get(), "the tool must run exactly once");
-            assertTrue(seenCancelled.get(), "the abort must come from the per-call probe, not the turn");
-            assertTrue(chatCalls.get() >= 2, "the turn must keep going (round 2 sees the cancelled result)");
-            assertFalse(loop.isToolRunning(1), "the finished call must be unregistered");
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS), "the tool must start");
+                final var ordinal = runningContext.get().ordinal();
+                assertTrue(ordinal > 0, "the running tool must have a valid card ordinal");
+                assertTrue(loop.isToolRunning(ordinal), "the running tool must be registered under its ordinal");
+                loop.cancelTool(ordinal); // the TUI Esc path
+                future.join(10_000);
+                assertFalse(future.isAlive(), "the turn must complete after the per-tool cancel");
+                assertEquals(1, executions.get(), "the tool must run exactly once");
+                assertTrue(seenCancelled.get(), "the abort must come from the per-call probe, not the turn");
+                assertTrue(chatCalls.get() >= 2, "the turn must keep going (round 2 sees the cancelled result)");
+                assertFalse(loop.isToolRunning(ordinal), "the finished call must be unregistered");
+            } finally {
+                future.interrupt();
+            }
         }
         /**
          * A turn always carries a real cancellation probe: a caller with no interrupt flag passes
@@ -10813,7 +10832,9 @@ class AgentLoopTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withProjectDir(
@@ -10855,7 +10876,9 @@ class AgentLoopTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withWorkingDir(
@@ -10897,7 +10920,9 @@ class AgentLoopTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static PruningConfiguration withIngestionOutputCapChars(
@@ -10964,7 +10989,9 @@ class AgentLoopTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static PruningConfiguration withNudgeMinTokens(

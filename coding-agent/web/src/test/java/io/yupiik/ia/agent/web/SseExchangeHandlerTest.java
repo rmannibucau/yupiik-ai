@@ -25,6 +25,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.ToolCall;
+import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -247,6 +248,68 @@ class SseExchangeHandlerTest {
                             Object.class, nulls.toString(Map.of("events", history.subList(3, 5), "total", 5))),
                     snapshotData(mapper, frames));
         }
+    }
+
+    @Test
+    void reconnectSeedsLatestAcpCallsWithoutConsumingThePersistedWindow(final JsonMapper mapper) throws Exception {
+        broker = new SseBroker(mapper);
+        final var frontend = new WebShellFrontend("acp", broker, new ConversationTranscript(mapper), mapper);
+        frontend.acpProvider(() -> "peer");
+        final var history = List.of(
+                new WebEventDto("user", "acp", null, null, "previous", Map.of()),
+                new WebEventDto("user", "acp", null, null, "latest", Map.of()));
+        server = new JreHttpServer(
+                new JreHttpServerConfiguration(null, 0, true),
+                List.of(new SseExchangeHandler(broker, _ -> history, 1, (id, subscription, seed) -> {
+                    if ("acp".equals(id)) {
+                        frontend.subscribe(subscription, seed);
+                    } else {
+                        seed.accept(List.of());
+                        broker.subscribe(id, subscription);
+                    }
+                })));
+        server.start();
+        final var path = url(server, "/api/stream?session=acp");
+        final var firstTab = stream(path);
+        assertFalse(((Map<?, ?>) snapshotData(mapper, firstTab)).containsKey("acpToolEvents"));
+
+        for (long ordinal = 1; ordinal <= 130; ordinal++) {
+            frontend.onEvent(new AgentEvent.ToolStarted("Inspect", "{}", ordinal, "acp", null, null, eventWorkdir));
+        }
+        // A late finish of an evicted call must not displace or reinsert anything.
+        frontend.onEvent(
+                new AgentEvent.ToolFinished("Inspect", "old", true, false, 1, "acp", null, null, eventWorkdir));
+        frontend.onEvent(new AgentEvent.ToolFinished(
+                "Inspect", "third output", false, false, 3, "acp", null, null, eventWorkdir));
+        final var reconnect = stream(path);
+        final var snapshot = (Map<?, ?>) snapshotData(mapper, reconnect);
+        assertEquals(2, ((Number) snapshot.get("total")).intValue());
+        assertEquals(1, ((List<?>) snapshot.get("events")).size());
+        final var tools = (List<?>) snapshot.get("acpToolEvents");
+        final var starts = tools.stream()
+                .map(Map.class::cast)
+                .filter(event -> "tool-started".equals(event.get("type")))
+                .map(event -> (Map<?, ?>) event.get("data"))
+                .toList();
+        assertEquals(128, starts.size());
+        assertEquals(129, tools.size());
+        assertEquals(3L, ((Number) starts.getFirst().get("ordinal")).longValue());
+        assertEquals(130L, ((Number) starts.getLast().get("ordinal")).longValue());
+        assertEquals("peer", starts.getFirst().get("acpProvider"));
+        final var finish = (Map<?, ?>) ((Map<?, ?>) tools.get(1)).get("data");
+        assertEquals("third output", finish.get("output"));
+        assertEquals(false, finish.get("success"));
+
+        frontend.onEvent(new AgentEvent.ToolFinished(
+                "Inspect", "reconnect-live-finish", true, false, 130, "acp", null, null, eventWorkdir));
+        await(
+                () -> framesPeek(reconnect).stream().anyMatch(line -> line.contains("reconnect-live-finish")),
+                3,
+                TimeUnit.SECONDS);
+        final var otherTab = stream(url(server, "/api/stream?session=other"));
+        assertFalse(((Map<?, ?>) snapshotData(mapper, otherTab)).containsKey("acpToolEvents"));
+        frontend.clear();
+        assertFalse(((Map<?, ?>) snapshotData(mapper, stream(path))).containsKey("acpToolEvents"));
     }
 
     private Object snapshotData(final JsonMapper mapper, final Queue<String> frames) throws Exception {

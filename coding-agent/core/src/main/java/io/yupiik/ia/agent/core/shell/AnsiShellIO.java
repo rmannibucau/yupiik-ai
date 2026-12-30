@@ -198,6 +198,27 @@ public class AnsiShellIO implements ShellIO {
     }
 
     @Override
+    public CompletionStage<Optional<String>> pickForAcp(final String title, final List<String> options) {
+        final var choice = new CompletableFuture<Optional<String>>();
+        final var reader = Thread.ofVirtual().name("yca-cli-acp-picker").unstarted(() -> {
+            try {
+                if (!choice.isDone()) {
+                    choice.complete(pick(title, options).toCompletableFuture().join());
+                }
+            } catch (final RuntimeException failure) {
+                choice.completeExceptionally(failure);
+            }
+        });
+        choice.whenComplete((answer, failure) -> {
+            if (choice.isCancelled()) {
+                reader.interrupt();
+            }
+        });
+        reader.start();
+        return choice;
+    }
+
+    @Override
     public CompletionStage<Optional<String>> pick(final String title, final List<String> options) {
         if (options == null || options.isEmpty()) {
             return CompletableFuture.completedStage(Optional.empty());

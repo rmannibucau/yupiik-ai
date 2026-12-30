@@ -38,6 +38,9 @@ public sealed interface AgentEvent {
     /** Display metadata only: never part of the conversation or model context. */
     record TitleChanged(String title, String sessionId, Path workdir) implements AgentEvent {}
 
+    /** Invalidate the ACP controls display; observers read the current route's snapshot from its runtime. */
+    record AcpControlsChanged(String sessionId, Path workdir) implements AgentEvent {}
+
     /** Ephemeral frontend-only detail. Never use in model messages, history, hooks, or logs. */
     record ToolDiagnostic(
             String name,

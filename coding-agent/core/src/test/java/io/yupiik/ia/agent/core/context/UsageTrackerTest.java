@@ -1231,7 +1231,9 @@ class UsageTrackerTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     public static class ConfiguredWindowWinsModule extends ConfigurationTestModule {

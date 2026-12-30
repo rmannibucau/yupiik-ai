@@ -174,7 +174,8 @@ class WebSessionManagerFeedbackGateTest {
                             final BooleanSupplier closed) {
                         alerts.add(session + ":approval:" + tool + ":" + source);
                     }
-                });
+                },
+                null);
     }
 
     @AfterEach
@@ -291,6 +292,34 @@ class WebSessionManagerFeedbackGateTest {
     }
 
     @Test
+    void childFeedbackReachesOnlyItsActiveParentWithTheLifecycleSessionId() {
+        final var session = manager.attach("s1");
+        final var frontend = session.env().frontend();
+        final var workdir = session.runtime().workdir();
+        final var live = new ArrayList<WebEventDto>();
+        manager.subscribe("s1", bytes -> live.add(agentFrame(bytes)));
+        frontend.onEvent(new AgentEvent.SubagentStarted("task", "s1", "child", "Worker", workdir));
+        final var child = "s1-subagent-child";
+        final var text = new AgentEvent.TextDelta("progress", child, "child", "Worker", workdir);
+        manager.onChildEvent(new AgentEvent.TextDelta("other", "s2-subagent-child", "child", "Worker", workdir));
+        manager.onChildEvent(text);
+        manager.onChildEvent(new AgentEvent.ToolStarted("bash", "{}", 1, child, "child", "Worker", workdir));
+        manager.onChildEvent(
+                new AgentEvent.ToolFinished("bash", "result", true, false, 1, child, "child", "Worker", workdir));
+        frontend.onEvent(new AgentEvent.SubagentCompleted("done", true, "s1", "child", "Worker", workdir));
+        manager.onChildEvent(text);
+        assertEquals(
+                List.of("subagent-started", "text-delta", "tool-started", "tool-finished", "subagent-completed"),
+                live.stream().map(WebEventDto::type).toList());
+        for (final var event : live) {
+            assertEquals("s1", event.sessionId());
+            assertEquals("child", event.subagentId());
+        }
+        assertEquals("progress", live.get(1).message());
+        assertEquals("result", live.get(3).data().get("output"));
+    }
+
+    @Test
     void pauseFramesReplayOnlyCurrentRootAndChildWaitsWithOriginalTimestamps() {
         final var session = manager.attach("s1");
         final var frontend = session.env().frontend();
@@ -323,7 +352,7 @@ class WebSessionManagerFeedbackGateTest {
                 "child",
                 "private name",
                 workdir);
-        manager.onChildWaitEvent(queued);
+        manager.onChildEvent(queued);
         final var child = live.getLast();
         assertEquals("child", child.subagentId());
         assertEquals("ADMISSION", child.data().get("kind"));
@@ -336,7 +365,7 @@ class WebSessionManagerFeedbackGateTest {
         assertEquals(List.of(child), reconnect("s1"));
         frontend.onEvent(
                 new AgentEvent.SubagentCompleted("private result", true, "s1", "child", "private name", workdir));
-        manager.onChildWaitEvent(queued); // late child progress cannot restore a completed wait
+        manager.onChildEvent(queued); // late child progress cannot restore a completed wait
         assertTrue(reconnect("s1").isEmpty());
         assertTrue(manager.activity().isEmpty());
 

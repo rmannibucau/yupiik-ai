@@ -1538,7 +1538,9 @@ public class MavenRepositoryKnowledgeServiceTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     public static final class StubLlm implements KnowledgeLlm {

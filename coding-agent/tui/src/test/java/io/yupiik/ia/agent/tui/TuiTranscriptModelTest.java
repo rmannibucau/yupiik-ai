@@ -566,6 +566,33 @@ class TuiTranscriptModelTest {
     }
 
     @Test
+    void acpCallsWithTheSameTitleKeepTheirOrdinalsWhenTheyFinishOutOfOrder() {
+        model.onEvent(new AgentEvent.ToolStarted("Inspect", "{}", 41, "s1", null, null, eventWorkdir));
+        model.onEvent(new AgentEvent.ToolStarted("Inspect", "{}", 42, "s1", null, null, eventWorkdir));
+        assertEquals(
+                List.of(42L, 41L),
+                model.runningToolsSnapshot().stream()
+                        .map(ConversationTranscript.RunningToolInfo::ordinal)
+                        .toList());
+
+        model.onEvent(new AgentEvent.ToolFinished(
+                "Inspect", "second output", true, false, 42, "s1", null, null, eventWorkdir));
+        assertEquals(41L, model.runningToolsSnapshot().getFirst().ordinal());
+        final var running = model.markdown("", "");
+        assertTrue(running.contains("*streaming `Inspect`* (#42,"), running);
+        assertTrue(running.contains("second output"), running);
+
+        model.onEvent(new AgentEvent.ToolFinished(
+                "Inspect", "first call failed", false, false, 41, "s1", null, null, eventWorkdir));
+        model.onEvent(new AgentEvent.TurnDone("Done", "s1", eventWorkdir));
+        assertTrue(model.runningToolsSnapshot().isEmpty());
+        final var completed = model.markdown("", "");
+        assertTrue(completed.contains("tool `Inspect` failed: first call failed (#41,"), completed);
+        assertTrue(completed.contains("*streaming `Inspect`* (#42,"), completed);
+        assertEquals(42L, model.toolCallCount());
+    }
+
+    @Test
     void markdownShowsRunningToolAndStreamedOutput() {
         model.onEvent(new AgentEvent.ToolStarted("bash", "{\"command\":\"ls\"}", "s1", eventWorkdir));
         model.onEvent(new AgentEvent.ToolStream("bash", "out.txt", "s1", eventWorkdir));

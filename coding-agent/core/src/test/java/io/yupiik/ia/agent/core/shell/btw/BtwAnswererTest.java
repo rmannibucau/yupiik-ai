@@ -1016,7 +1016,9 @@ class BtwAnswererTest {
                 configured.hooks(),
                 configured.notifications(),
                 configured.secrets(),
-                null);
+                null,
+                configured.vault(),
+                configured.acp());
     }
 
     private SystemPromptBuilder rootBuilder(final Path root) {
@@ -1396,7 +1398,9 @@ class BtwAnswererTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static class ToolsEnabledFeedbackUsesOwningServiceScenarioModule extends ConfigurationTestModule {

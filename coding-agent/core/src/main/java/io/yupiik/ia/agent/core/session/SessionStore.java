@@ -26,6 +26,55 @@ import java.util.List;
  * or in-memory (ephemeral, for subagents).
  */
 public interface SessionStore {
+    /** Local transcript metadata; never contains a remote session identifier. */
+    String ACP_TURN_KEY = "acpTurn";
+
+    String INCOMPLETE_REPLY_KEY = "incompleteReply";
+
+    /** ACP metadata and the canonical history, read under the same store lock. */
+    default AcpSnapshot acpSnapshot(final String id, final String clientId) {
+        return new AcpSnapshot(load(id), null, false);
+    }
+
+    /** Compare the reviewed snapshot and durably reserve a send before the peer can receive it. */
+    default boolean beginAcpSend(
+            final String id, final String clientId, final AcpSnapshot expected, final AcpCheckpoint pending) {
+        return false;
+    }
+
+    /** Commit transcript entries once and publish the next checkpoint, conditional on the pending reservation. */
+    default boolean finishAcpSend(
+            final String id,
+            final String clientId,
+            final AcpSnapshot expected,
+            final AcpCheckpoint pending,
+            final List<SessionEntry> entries,
+            final AcpCheckpoint next) {
+        return false;
+    }
+
+    /** Reset without deleting any external history. Store-backed forks never copy ACP metadata. */
+    default void clearAcpBindings(final String id) {}
+
+    /** Refresh a preloaded native history if a delegated turn was committed since it was read. */
+    default List<Message> refreshAcpHistory(final String id, final List<Message> history) {
+        return history;
+    }
+
+    /** Checkpoint fields are local-only. A non-null pending token always prohibits remote reuse. */
+    record AcpCheckpoint(
+            String remoteSessionId,
+            String cursor,
+            String lineage,
+            String cwd,
+            String profileIdentity,
+            String pendingToken) {}
+
+    record AcpSnapshot(List<Message> history, AcpCheckpoint checkpoint, boolean corrupt) {
+        public AcpSnapshot {
+            history = List.copyOf(history);
+        }
+    }
 
     /** Out-of-band preset, never included by load/tail/count/summary or history replacement. */
     default SessionMetadata metadata(final String id) {

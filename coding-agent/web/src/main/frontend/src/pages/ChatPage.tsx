@@ -9,7 +9,7 @@ import type { DiffMode } from '../assistant/tools/DiffViewer';
 import { VisibilityMenu, type Visibility } from '../components/VisibilityMenu';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { LocalFilePreviewProvider } from '../components/LocalFilePreviewProvider';
-import { SessionMetadata } from '../components/SessionMetadata';
+import { SessionMetadata, routeLabelStyle, type AcpOption, type RouteStyle } from '../components/SessionMetadata';
 import { UserMessageNavigation } from '../components/UserMessageNavigation';
 import { call } from '../api/rpc';
 import { SessionRequests, useInteractiveRequests, type RequestState } from '../assistant/actions';
@@ -60,6 +60,10 @@ type SidebarInfo = {
   mcpServers?: McpServerInfo[];
   modelCandidates?: string[];
   providerCandidates?: string[];
+  acp?: boolean;
+  acpProviderIds?: string[];
+  acpOptions?: AcpOption[];
+  routeStyle?: RouteStyle;
 };
 
 // the raw backend payload of session.metadata (SidebarInfo minus the derived todos/project)
@@ -75,6 +79,10 @@ type SidebarMeta = {
   mcpServers?: McpServerInfo[];
   modelCandidates?: string[];
   providerCandidates?: string[];
+  acp?: boolean;
+  acpProviderIds?: string[];
+  acpOptions?: AcpOption[];
+  routeStyle?: RouteStyle;
 };
 
 export function ChatPage({
@@ -151,7 +159,24 @@ export function ChatPage({
     if (typeof localStorage !== 'undefined' && promptHeight > 0) localStorage.setItem('yca-prompt-height', String(promptHeight));
   }, [promptHeight]);
   const promptVDrag = useRef<{ startY: number; startHeight: number } | null>(null);
-  const [sidebar, setSidebar] = useState<SidebarInfo>({ todos: [], mode: 'plan' });
+  const [sidebarMetadata, setSidebar] = useState<SidebarInfo>({ todos: [], mode: 'plan' });
+  const [controlPending, setControlPending] = useState(false);
+  const controlPendingRef = useRef(false);
+  const [metadataError, setMetadataError] = useState<string | null>(null);
+  const acpState = events.findLast((event) => event.type === 'acp-controls' && event.sessionId === sessionId)?.data;
+  const acpActive = typeof acpState?.acp === 'boolean' ? acpState.acp : sidebarMetadata.acp;
+  const liveProvider = typeof acpState?.provider === 'string' ? acpState.provider : undefined;
+  const liveDirectory = typeof acpState?.cwd === 'string' ? acpState.cwd : undefined;
+  const liveModel = typeof acpState?.model === 'string' ? acpState.model : undefined;
+  const sidebar = {
+    ...sidebarMetadata,
+    acp: acpActive,
+    provider: (acpActive ? liveProvider : undefined) ?? sidebarMetadata.provider,
+    model: acpActive && acpState ? liveModel : sidebarMetadata.model,
+    routeStyle: acpActive && acpState ? acpState.routeStyle as RouteStyle | undefined : sidebarMetadata.routeStyle,
+    project: liveDirectory ?? sidebarMetadata.project,
+    acpOptions: Array.isArray(acpState?.options) ? acpState.options as AcpOption[] : sidebarMetadata.acpOptions,
+  };
   // number of prompts currently queued behind the running turn (see the queue strip in the bottom bar)
   const [queuedCount, setQueuedCount] = useState(0);
   // the queued prompts themselves (oldest first), so each can be inspected and removed with confirmation
@@ -308,7 +333,8 @@ export function ChatPage({
   useEffect(() => {
     return () => window.clearTimeout(loadEarlierTimer.current);
   }, []);
-  const completion = useSlashCompletion(prompt, cursor, sessionId);
+  const completion = useSlashCompletion(prompt, cursor, sessionId,
+    JSON.stringify([sidebar.acp, sidebar.provider, sidebar.project, sidebar.acpOptions, acpState?.commands]));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const completionRef = useRef(completion);
   completionRef.current = completion;
@@ -410,8 +436,10 @@ export function ChatPage({
   // -> new onModeChange -> new loadSidebar -> the [loadSidebar] effect refires -> infinite
   // refetch/re-render loop ("page keeps refreshing even when nothing happens").
   const modeChangeRef = useRef(onModeChange);
+  const sidebarRequest = useRef(0);
   modeChangeRef.current = onModeChange;
   const loadSidebar = useCallback(() => {
+    const request = ++sidebarRequest.current;
     if (!sessionId) {
       setSidebar({ todos: [], mode: 'plan' });
       return;
@@ -421,8 +449,10 @@ export function ChatPage({
       call<{ branch: string }>('session.gitBranch', { id: sessionId }).catch(() => ({ branch: '' })),
       call<TodoItem[]>('session.todos', { id: sessionId }).catch(() => []),
       call<{ mode: string }>('mode.get', { id: sessionId }).catch(() => ({ mode: 'plan' })),
-      call<SidebarMeta>('session.metadata', { id: sessionId }).catch((): SidebarMeta => ({ mode: 'plan' })),
+      call<SidebarMeta>('session.metadata', { id: sessionId }),
     ]).then(([proj, branch, todos, mode, meta]) => {
+      if (request !== sidebarRequest.current) { return; }
+      setMetadataError(null);
       // the backend reports AgentMode enum names as "BUILD"/"PLAN" (uppercase): normalize before
       // comparing, otherwise the badge/sidebar would always render "plan" and /mode would appear dead.
       const isBuild = (mode.mode === 'build' || meta.mode === 'build') ||
@@ -446,17 +476,24 @@ export function ChatPage({
         model: meta.model,
         flavor: meta.flavor,
         provider: meta.provider,
+        acp: meta.acp,
+        acpProviderIds: meta.acpProviderIds,
+        acpOptions: meta.acpOptions,
+        routeStyle: meta.routeStyle,
         mcpServers: meta.mcpServers,
         modelCandidates: meta.modelCandidates,
         providerCandidates: meta.providerCandidates,
       });
-      if (modeChangeRef.current && sessionId) modeChangeRef.current(sessionId, m);
+      if (!meta.acp) { modeChangeRef.current?.(sessionId, m); }
+    }).catch((error) => {
+      if (request === sidebarRequest.current) { setMetadataError(`Unable to load session controls: ${String(error)}`); }
     });
   }, [sessionId]);
 
   useEffect(() => {
     loadSidebar();
-  }, [loadSidebar]);
+    return () => { ++sidebarRequest.current; };
+  }, [loadSidebar, liveProvider, liveDirectory, acpState?.acp]);
 
   // when a picker/ask modal is answered, the underlying slash command has applied new state
   // (e.g. /model, /provider, /permissions) after the initial loadSidebar in send() already ran -
@@ -753,11 +790,12 @@ export function ChatPage({
   // /mode slash command so it runs through the exact same backend path as typing it,
   // then the sidebar/tab are re-synced from the authoritative result.
   const cycleMode = async () => {
-    if (!sessionId || initializing) return;
+    if (!sessionId || initializing || sidebar.acp) {
+      return;
+    }
     const next = sidebar.mode === 'build' ? 'plan' : 'build';
     await call('session.slash', { id: sessionId, text: `/mode ${next}` }).catch(() => undefined);
     loadSidebar();
-    onModeChange?.(sessionId, next as 'plan' | 'build');
   };
 
   // Issue #4: change the model via the /model slash command so pickers/validations/state
@@ -769,16 +807,39 @@ export function ChatPage({
   };
 
   const setSessionProvider = async (provider: string) => {
-    if (!sessionId || !provider) return;
-    await call('session.slash', { id: sessionId, text: `/provider ${provider}` }).catch(() => undefined);
-    loadSidebar(); // provider switch resets the model selection + candidates
+    if (!sessionId || !provider) { return; }
+    await changeControl(() => call('provider.set', { id: sessionId, provider }));
+  };
+
+  const changeControl = async (action: () => Promise<unknown>) => {
+    if (controlPendingRef.current) { return; }
+    controlPendingRef.current = true;
+    setControlPending(true);
+    setSendError(null);
+    try {
+      await action();
+    } catch (error) {
+      setSendError(String(error));
+    } finally {
+      controlPendingRef.current = false;
+      setControlPending(false);
+      loadSidebar();
+    }
+  };
+
+  const setAcpOption = async (option: string, value: string) => {
+    if (!sessionId || !sidebar.acp || !sidebar.provider) { return; }
+    await changeControl(() => call('acp.option.set', { id: sessionId, provider: sidebar.provider, option, value }));
   };
 
   const setProject = async (dir: string) => {
     if (!sessionId || !dir.trim()) return;
-    await call('session.setProject', { id: sessionId, dir });
-    // refresh the sidebar (new working dir + branch), which reflects the rebuilt runtime
-    loadSidebar();
+    await changeControl(async () => {
+      const result = await call<{ ok: boolean; error?: string }>('session.setProject', { id: sessionId, dir });
+      if (!result.ok) {
+        throw new Error(result.error ?? 'Unable to change working directory');
+      }
+    });
   };
 
   // Issue #6: switch the session's permission level via the /permissions slash command.
@@ -938,7 +999,8 @@ export function ChatPage({
         >
           {connected ? (reconnecting ? '⟳ reconnecting' : '● connected') : '○ disconnected'}
         </span>
-        <span
+        {sidebar.acp ? <span className="yca-route-label" style={routeLabelStyle(sidebar.routeStyle, 'provider')}
+          title={`Managed by ${sidebar.provider} (ACP)`}>{sidebar.provider} [ACP]</span> : <span
           className="cursor-pointer rounded px-1.5 font-bold"
           style={{
             color: sidebar.mode === 'build' ? 'var(--yca-build)' : 'var(--yca-plan)',
@@ -948,8 +1010,9 @@ export function ChatPage({
           onClick={() => cycleMode()}
         >
           {sidebar.mode === 'build' ? '◆ build' : '▪ plan'}
-        </span>
-        {status.model && <span className="truncate">{status.model}</span>}
+        </span>}
+        {(sidebar.acp ? sidebar.model : sidebar.model || status.model) && <span className="yca-route-label truncate"
+          style={routeLabelStyle(sidebar.routeStyle, 'model')}>{sidebar.acp ? sidebar.model : sidebar.model || status.model}</span>}
         {/* Follow mode: trails the output to the tail when ON. Any scroll up disables it; the
             toggle (and the floating ↓ latest button) re-enables it. */}
         <button
@@ -987,7 +1050,7 @@ export function ChatPage({
           void call('session.slash', { id: sessionId, text: `/thinking ${value === 'hidden' ? 'hide' : 'show'}` }).catch(() => undefined);
         }} />
         <div className="mx-1 h-3 w-px" style={{ background: 'var(--yca-border)' }} />
-        <TurnMetrics status={status} settings={metrics} />
+        {!sidebar.acp && <TurnMetrics status={status} settings={metrics} />}
         <button
           onClick={() => setSidebarOpen((o) => !o)}
           className="ml-auto rounded px-2 py-0.5 hover:bg-white/5"
@@ -1095,6 +1158,7 @@ export function ChatPage({
               style={{ borderColor: 'var(--yca-border)', background: 'var(--yca-panel)' }}
             >
               <Sidebar
+                providerLocked={busy || controlPending || initializing || !connected || reconnecting || pendingCount > 0}
                 sidebar={sidebar}
                 status={status}
                 sessionId={sessionId}
@@ -1106,6 +1170,7 @@ export function ChatPage({
                 onSetProject={setProject}
                 onSetModel={setSessionModel}
                 onSetProvider={setSessionProvider}
+                onSetAcpOption={setAcpOption}
                 onSetPermissions={setSessionPermissions}
               />
             </div>
@@ -1148,7 +1213,7 @@ export function ChatPage({
       <ComposerPrimitive.TriggerPopoverRoot>
       <ComposerPrimitive.Root onSubmit={(event) => { event.preventDefault(); void send(); }} className="border-t p-3" style={{ borderColor: 'var(--yca-border)' }}>
         <ComposerDraft text={prompt} />
-        {sendError && <div role="alert" className="mb-2 text-sm" style={{ color: 'var(--yca-error)' }}>{sendError}</div>}
+        {(sendError || metadataError) && <div role="alert" className="mb-2 text-sm" style={{ color: 'var(--yca-error)' }}>{sendError || metadataError}</div>}
         <div className="relative">
           <SlashPopover text={prompt} cursor={cursor} suggestion={completion} visible={showCompletion}
             inputRef={textareaRef} onAccept={(text, position) => {
@@ -1490,6 +1555,7 @@ function StatusBar({
  * approaching the compaction/prune threshold and red near the limit, mirroring the TUI.
  */
 function Sidebar({
+  providerLocked,
   sidebar,
   status,
   sessionId,
@@ -1501,12 +1567,14 @@ function Sidebar({
   onSetProject,
   onSetModel,
   onSetProvider,
+  onSetAcpOption,
   onSetPermissions,
 }: {
   sidebar: SidebarInfo;
   status: SessionStatus;
   sessionId: string;
   todosCollapsed: boolean;
+  providerLocked: boolean;
   todoSummary: string | null;
   onToggleTodos: () => void;
   serversCollapsed: boolean;
@@ -1514,10 +1582,13 @@ function Sidebar({
   onSetProject: (dir: string) => void;
   onSetModel: (model: string) => void;
   onSetProvider: (provider: string) => void;
+  onSetAcpOption: (option: string, value: string) => void;
   onSetPermissions: (mode: string) => void;
 }) {
   const [expandedServerId, setExpandedServerId] = useState<string>();
   const inputTokens = status.contextInputTokens ?? status.promptTokens;
+  const peerUsage = sidebar.acp && status.acpUsage?.provider === sidebar.provider ? status.acpUsage : undefined;
+  const quota = sidebar.acp ? peerUsage?.quota : status.quota;
   const currentTodo = sidebar.todos.find(todo => todo.status === 'in_progress') ?? sidebar.todos.find(todo => todo.status === 'pending');
   const doneTodos = sidebar.todos.filter(todo => todo.status === 'completed').length;
   const collapsedTodoText = currentTodo ? currentTodo.content : todoSummary ?? (doneTodos > 0 ? 'All done' : 'No active tasks');
@@ -1530,6 +1601,11 @@ function Sidebar({
         model={sidebar.model}
         flavor={sidebar.flavor}
         provider={sidebar.provider}
+        acp={sidebar.acp}
+        acpProviderIds={sidebar.acpProviderIds}
+        acpOptions={sidebar.acpOptions}
+        routeStyle={sidebar.routeStyle}
+        providerLocked={providerLocked}
         permissionMode={sidebar.permissionMode}
         sandboxEnabled={sidebar.sandboxEnabled}
         modelCandidates={sidebar.modelCandidates}
@@ -1537,8 +1613,19 @@ function Sidebar({
         onSetProject={onSetProject}
         onSetModel={onSetModel}
         onSetProvider={onSetProvider}
+        onSetAcpOption={onSetAcpOption}
         onSetPermissions={onSetPermissions}
       />
+      {peerUsage && (peerUsage.input > 0 || peerUsage.output > 0 || peerUsage.context > 0) && (
+        <div className="space-y-1 text-sm">
+          <div className="text-xs font-bold uppercase" style={{ color: 'var(--yca-muted)' }}>ACP usage</div>
+          {(peerUsage.input > 0 || peerUsage.output > 0) && (
+            <div className="font-mono">in {formatTokens(peerUsage.input)} · out {formatTokens(peerUsage.output)}</div>
+          )}
+          {peerUsage.context > 0 && <div>Context: {formatTokens(peerUsage.context)} ({Math.round(peerUsage.percent)}%)</div>}
+        </div>
+      )}
+      {!sidebar.acp && <>
       {/* tokens in/out + context size/% (previously only on the status bar) */}
       <div>
         <div className="mb-1 text-xs font-bold uppercase" style={{ color: 'var(--yca-muted)' }}>Context</div>
@@ -1575,12 +1662,13 @@ function Sidebar({
           )}
         </div>
       </div>
-      {/* account usage / quota (only when the current provider exposes usage; hidden otherwise) */}
-      {status.quota?.supported && (
+      </>}
+      {/* Account quota belongs to the selected route, not the parked native model. */}
+      {quota?.supported && quota.windows.length > 0 && (
         <div>
           <div className="mb-1 text-xs font-bold uppercase" style={{ color: 'var(--yca-muted)' }}>Usage</div>
           <div className="space-y-0.5 text-sm" style={{ color: 'var(--yca-text)' }}>
-          {status.quota.windows.slice(0, 2).map((window) => {
+          {quota.windows.slice(0, 2).map((window) => {
             const label = quotaWindowLabel(window.windowSeconds, window.label);
             const resetLabel = window.resetAtEpochSeconds != null && window.resetAtEpochSeconds > 0
               ? `Resets ${formatQuotaReset(window.resetAtEpochSeconds)}` : '';

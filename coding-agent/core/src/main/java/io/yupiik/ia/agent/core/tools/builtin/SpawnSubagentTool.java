@@ -19,6 +19,7 @@ import static io.yupiik.ia.agent.core.tools.ToolArgs.arg;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentModelResolver;
+import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.AgentRunSpec;
 import io.yupiik.ia.agent.core.agent.EffectiveAgentModel;
 import io.yupiik.ia.agent.core.agent.SubagentBudget;
@@ -53,6 +54,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
     private final CodingAgentConfiguration configuration;
     private final ProviderManager providerManager;
     private final AgentModelResolver agentModelResolver;
+    private final AgentProvider agentProvider;
     private final SubagentMaxTurns maxTurnsPolicy;
 
     public SpawnSubagentTool(
@@ -62,7 +64,8 @@ public class SpawnSubagentTool implements EmbeddedTool {
             final SnapshotStore snapshotStore,
             final CodingAgentConfiguration configuration,
             final ProviderManager providerManager,
-            final AgentModelResolver agentModelResolver) {
+            final AgentModelResolver agentModelResolver,
+            final AgentProvider agentProvider) {
         this.subagentRegistry = subagentRegistry;
         this.subagentRunner = subagentRunner;
         this.sessionStore = sessionStore;
@@ -70,7 +73,27 @@ public class SpawnSubagentTool implements EmbeddedTool {
         this.configuration = configuration;
         this.providerManager = providerManager;
         this.agentModelResolver = agentModelResolver;
+        this.agentProvider = agentProvider;
         this.maxTurnsPolicy = null;
+    }
+
+    public SpawnSubagentTool(
+            final SubagentRegistry subagentRegistry,
+            final SubagentRunner subagentRunner,
+            final SessionStore sessionStore,
+            final SnapshotStore snapshotStore,
+            final CodingAgentConfiguration configuration,
+            final ProviderManager providerManager,
+            final AgentModelResolver agentModelResolver) {
+        this(
+                subagentRegistry,
+                subagentRunner,
+                sessionStore,
+                snapshotStore,
+                configuration,
+                providerManager,
+                agentModelResolver,
+                configuration == null ? null : new AgentProvider(configuration));
     }
 
     public SpawnSubagentTool(
@@ -100,6 +123,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
         this.configuration = null;
         this.providerManager = null;
         this.agentModelResolver = null;
+        this.agentProvider = null;
         this.maxTurnsPolicy = null;
     }
 
@@ -111,6 +135,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
         this.configuration = source.configuration;
         this.providerManager = source.providerManager;
         this.agentModelResolver = source.agentModelResolver;
+        this.agentProvider = source.agentProvider;
         this.maxTurnsPolicy = policy;
     }
 
@@ -230,13 +255,8 @@ public class SpawnSubagentTool implements EmbeddedTool {
             return ToolResult.error("variant must be a string or null");
         }
         final var profileName = profile == null || profile.isBlank() ? null : profile.strip();
-        final var selectedProfile = profileName == null || configuration.agents() == null
-                ? null
-                : configuration.agents().stream()
-                        .filter(a -> profileName.equals(
-                                a.name() == null ? null : a.name().strip()))
-                        .findFirst()
-                        .orElse(null);
+        final var selectedProfile =
+                profileName == null ? null : agentProvider.byName(profileName, context.projectDir());
         if (profileName != null && selectedProfile == null) {
             return ToolResult.error("Unknown agent profile: " + profileName);
         }
@@ -304,7 +324,8 @@ public class SpawnSubagentTool implements EmbeddedTool {
                         effective.resolved().provider().id(),
                         context.subagentBudget(),
                         effective,
-                        scope),
+                        scope,
+                        selectedProfile),
                 effective.settings().providerId(),
                 parentProviderId,
                 context.subagentId(),

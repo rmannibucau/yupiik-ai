@@ -86,7 +86,19 @@ public final class CompletionEngine {
             tokenStart--;
         }
         final var prefixInner = text.substring(tokenStart, cursor);
-        if (cursor == text.length() && prefixInner.startsWith("@")) {
+        final var leading = text.length() - text.stripLeading().length();
+        if (text.startsWith("//", leading)) {
+            if (tokenStart != leading) {
+                return Suggestion.none();
+            }
+            var end = cursor;
+            while (end < text.length() && !Character.isWhitespace(text.charAt(end))) {
+                end++;
+            }
+            final var result = complete(prefixInner, leading, env.remoteCommands(), "remote commands");
+            return result.empty() ? result : new Suggestion(result.items(), leading, end, result.label());
+        }
+        if (!env.acpSelected() && cursor == text.length() && prefixInner.startsWith("@")) {
             // free-text @agent prefix: strip '@' for matching ("@coder" -> "coder")
             final var name = prefixInner.substring(1);
             final var items =
@@ -96,8 +108,11 @@ public final class CompletionEngine {
         final var beforeRaw = text.substring(0, tokenStart);
         // no text before the current token means we are still typing the command itself
         if (beforeRaw.isBlank()) {
-            if (text.startsWith("/")) {
-                return complete(text.substring(0, cursor), 0, names.get(), "commands");
+            if (text.startsWith("/", leading) && cursor >= leading) {
+                final var candidates = names.get().stream()
+                        .filter(name -> AcpShell.discoverable(name.substring(1), env.acpSelected()))
+                        .toList();
+                return complete(text.substring(leading, cursor), leading, candidates, "commands");
             }
             return Suggestion.none();
         }
@@ -106,6 +121,9 @@ public final class CompletionEngine {
             return Suggestion.none();
         }
         final var command = firstToken.substring(1);
+        if (!AcpShell.discoverable(command, env.acpSelected())) {
+            return Suggestion.none();
+        }
         // the arguments typed before the current token: the text before the
         // token minus the leading command name, so positional completions
         // (e.g. /metrics session on|off) branch on the typed arguments only.

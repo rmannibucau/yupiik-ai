@@ -41,6 +41,7 @@ import io.yupiik.fusion.framework.api.container.configuration.ConfigurationRegis
 import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.AskUserAnswersFormatter;
@@ -48,6 +49,7 @@ import io.yupiik.ia.agent.core.cli.FormatDatePromptHelper;
 import io.yupiik.ia.agent.core.cli.RunCommand;
 import io.yupiik.ia.agent.core.llm.InBandToolCallExtractor;
 import io.yupiik.ia.agent.core.llm.MarkupToolCallScanner;
+import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.question.Question;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
@@ -1481,6 +1483,356 @@ class TuiCommandHeadlessTest {
             uiThread.join(TIMEOUT_MS);
             assertFalse(uiThread.isAlive());
             assertEquals(List.of("/mode build", "/executing-tools", btw), Files.readAllLines(home.resolve("history")));
+        }
+    }
+
+    @Test
+    void acpProviderSelectionKeepsLocalControlsAndUnknownRemoteCommandsFromSending(@TempDir final Path home)
+            throws Exception {
+        final var requestsBefore = llm.requests().size();
+        try (final var acpContainer = bootContainer(Map.of(
+                        "yca.storageHome", home.toString(),
+                        "yca.acp.clients.length", "1",
+                        "yca.acp.clients.0.id", "test-peer",
+                        "yca.acp.clients.0.argv", "/bin/false"));
+                final var acpDeps = acpContainer.lookup(TuiDeps.class)) {
+            final var command = newUiCommand(
+                    acpContainer,
+                    acpDeps.instance(),
+                    new TuiCommand.TuiConf("", "", KeyBindingPreset.STANDARD, true, "dark"));
+            uiThread = new Thread(command::run, "tui-acp-selection");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            try {
+                awaitTui();
+                awaitText("yca coding agent");
+                tuiRef.get().dispatch(new PasteEvent("/provider test-peer"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("provider: test-peer [ACP] - same conversation");
+                tuiRef.get().dispatch(new PasteEvent("/variant"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                // The sidebar already says "Managed by ..." before the asynchronous /variant completes.
+                awaitText("ⓘ Managed by test-peer (ACP)");
+                tuiRef.get().dispatch(new PasteEvent("//not-advertised"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("Remote command not advertised");
+                assertEquals(requestsBefore, llm.requests().size());
+                for (int i = 0; i < "//not-advertised".length(); i++) {
+                    tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.BACKSPACE));
+                }
+                tuiRef.get().dispatch(new PasteEvent("/provider default"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("test-model");
+            } finally {
+                stop();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"initialize, ACP peer disconnected", "session/new, ACP peer rejected the request (JSON-RPC 1001)"})
+    void acpStartupFailureShowsErrorAndReleasesInput(
+            final String failingMethod, final String diagnostic, @TempDir final Path home) throws Exception {
+        final var peer = Files.writeString(home.resolve("scripted-peer"), """
+                #!/bin/sh
+                while IFS= read -r request; do
+                  case "$request" in
+                    *'"initialize"'*)
+                      [ '%s' != initialize ] || exit 1
+                      printf '%%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+                      ;;
+                    *'"session/new"'*)
+                      printf '%%s\\n' '{"jsonrpc":"2.0","id":2,"error":{"code":1001,"message":"private peer detail"}}'
+                      ;;
+                  esac
+                done
+                """.formatted(failingMethod));
+        assertTrue(peer.toFile().setExecutable(true));
+        final var requestsBefore = llm.requests().size();
+        try (final var acpContainer = bootContainer(Map.of(
+                "yca.storageHome",
+                home.toString(),
+                "yca.acp.clients.length",
+                "1",
+                "yca.acp.clients.0.id",
+                "failing-peer",
+                "yca.acp.clients.0.argv",
+                peer.toString()))) {
+            final var command = newUiCommand(acpContainer, lookupDeps(acpContainer));
+            uiThread = new Thread(command, "tui-acp-startup-failure");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            try {
+                awaitTui();
+                awaitText("test-model");
+                tuiRef.get().dispatch(new PasteEvent("/provider failing-peer"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("failing-peer [ACP]");
+                tuiRef.get().dispatch(new PasteEvent("prompt to failing peer"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText(diagnostic);
+                awaitText("ready");
+                assertFalse(backend.text().contains("working"));
+                tuiRef.get().dispatch(KeyEvent.ofChar('e', KeyModifiers.ALT));
+                awaitText("error details");
+                awaitText(diagnostic);
+                assertFalse(backend.text().contains("private peer detail"));
+                assertFalse(backend.text().contains("authentication required"));
+                assertEquals(requestsBefore, llm.requests().size());
+
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+                tuiRef.get().dispatch(new PasteEvent("/provider default"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("test-model");
+                tuiRef.get().dispatch(new PasteEvent("prompt after ACP failure"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("hello from mock");
+            } finally {
+                stop();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acpPickersUseOnlyAdvertisedChoicesAndShowPeerUpdates(final boolean customLabel, @TempDir final Path home)
+            throws Exception {
+        final var peer = home.resolve("controls-peer.sh");
+        try (final var script = getClass().getResourceAsStream("controls-peer.sh")) {
+            Files.copy(script, peer);
+        }
+        final var trace = home.resolve("mode-changes");
+        final var requests = home.resolve("setup-and-prompts");
+        final var configuration = new LinkedHashMap<>(Map.of(
+                "yca.storageHome",
+                home.toString(),
+                "yca.acp.clients.length",
+                "1",
+                "yca.acp.clients.0.id",
+                "controls-peer",
+                "yca.acp.clients.0.argv",
+                "/bin/sh," + peer + "," + trace + "," + requests));
+        if (customLabel) {
+            configuration.put(
+                    "yca.labels.assistantTemplate",
+                    "Assistant route {{acp}} {{#if acp}}peer{{else}}native{{/if}}"
+                            + "|{{provider}}|{{mode}}|{{model.name}}|{{variant}}|{{agent}}");
+        }
+        try (final var acpContainer = bootContainer(configuration);
+                final var acpDeps = acpContainer.lookup(TuiDeps.class)) {
+            final var command = newUiCommand(acpContainer, acpDeps.instance());
+            uiThread = new Thread(command, "tui-acp-controls");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            try {
+                awaitTui();
+                awaitText("test-model");
+                final var tui = tuiRef.get();
+                final var shiftTab = KeyEvent.ofKey(KeyCode.TAB, KeyModifiers.SHIFT);
+                final var enter = KeyEvent.ofKey(KeyCode.ENTER);
+                tui.dispatch(new PasteEvent("/provider controls-peer"));
+                tui.dispatch(enter);
+                awaitText("controls-peer [ACP]");
+                awaitText("model Peer Atlas"); // The async preview refreshes the sidebar without a prompt.
+                tui.dispatch(shiftTab);
+                awaitText("No selectable ACP mode");
+
+                tui.dispatch(new PasteEvent("/model"));
+                tui.dispatch(enter);
+                awaitText("Keep current model");
+                awaitText("Peer Nova (nova)");
+                tui.dispatch(KeyEvent.ofKey(KeyCode.DOWN));
+                tui.dispatch(enter);
+                awaitText("Keep current variant");
+                tui.dispatch(enter);
+                awaitText("ACP model: Peer Nova");
+                awaitText("model Peer Nova");
+                assertEquals(List.of("session/options"), Files.readAllLines(requests));
+                assertTrue(Files.readAllLines(trace).isEmpty(), "Preview choices must be staged, not sent");
+
+                tui.dispatch(new PasteEvent("Open controls session"));
+                tui.dispatch(enter);
+                awaitText("Controls fixture response");
+                assertEquals(List.of("session/options", "session/new", "session/prompt"), Files.readAllLines(requests));
+                awaitText("mode Review Only");
+                awaitText("model Peer Nova");
+                awaitText("ready");
+                awaitText(
+                        customLabel
+                                ? "Assistant route true peer|controls-peer|Review Only|Peer Nova|Quick|"
+                                : "controls-peer::Peer Nova [ACP]");
+                final var styles = acpDeps.instance().modelStyleService();
+                final var rows = backend.text().split("\n", -1);
+                for (final var styled : Map.of(
+                                "controls-peer [ACP]", styles.implicitProviderColor("controls-peer", true),
+                                "Peer Nova",
+                                        styles.implicitModelStyle("controls-peer", "Peer Nova", true, true)
+                                                .hex())
+                        .entrySet()) {
+                    final var expected = Color.hex(styled.getValue());
+                    assertTrue(
+                            IntStream.range(0, rows.length).anyMatch(y -> {
+                                final var x = rows[y].lastIndexOf(styled.getKey());
+                                return x != -1
+                                        && backend.fg(x, y)
+                                                .filter(expected::equals)
+                                                .isPresent();
+                            }),
+                            () -> "No matching foreground for " + styled.getKey());
+                }
+
+                tui.dispatch(new PasteEvent("/mode"));
+                tui.dispatch(enter);
+                awaitText("ACP options");
+
+                tui.dispatch(shiftTab);
+                awaitText("Keep current mode");
+                tui.dispatch(enter);
+                awaitTextGone("Keep current mode");
+                assertTrue(Files.readAllLines(trace).isEmpty(), "Default confirmation must not change the mode");
+
+                tui.dispatch(shiftTab);
+                awaitText("Apply Edits (apply)");
+                tui.dispatch(KeyEvent.ofKey(KeyCode.DOWN));
+                tui.dispatch(enter);
+                awaitText("mode Apply Edits");
+                awaitText("model Peer Atlas");
+
+                tui.dispatch(shiftTab);
+                awaitText("Review Only (review)");
+                tui.dispatch(KeyEvent.ofKey(KeyCode.DOWN));
+                tui.dispatch(enter);
+                awaitText("ACP mode change failed");
+                awaitText("mode Apply Edits");
+                assertEquals(List.of("apply", "review"), Files.readAllLines(trace));
+                assertFalse(backend.text().contains("private control error"));
+
+                tui.dispatch(new PasteEvent("/model"));
+                tui.dispatch(enter);
+                awaitText("Keep current model");
+                awaitText("Peer Nova (nova)");
+                tui.dispatch(KeyEvent.ofKey(KeyCode.DOWN));
+                tui.dispatch(enter);
+                awaitText("Keep current variant");
+                tui.dispatch(enter);
+                awaitText("model Peer Nova");
+                assertEquals(List.of("apply", "review", "nova"), Files.readAllLines(trace));
+
+                tui.dispatch(new PasteEvent("/variant deep"));
+                tui.dispatch(enter);
+                awaitText("variant Deliberate");
+                assertEquals(List.of("apply", "review", "nova", "deep"), Files.readAllLines(trace));
+
+                tui.dispatch(new PasteEvent("Check the updated variant"));
+                tui.dispatch(enter);
+                awaitText(
+                        customLabel
+                                ? "Assistant route true peer|controls-peer|Apply Edits|Peer Nova|Deliberate|"
+                                : "controls-peer::Peer Nova [ACP]");
+                awaitText("37%");
+                tui.dispatch(new PasteEvent("/usage"));
+                tui.dispatch(enter);
+                awaitText("Fixture account quota");
+                awaitText("Weekly allowance");
+            } finally {
+                stop();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {67, HeadlessBackend.WIDTH})
+    void acpUsageStaysSeparateFromNativeMetrics(final int width, @TempDir final Path home) throws Exception {
+        backend = new HeadlessBackend(width, HeadlessBackend.HEIGHT);
+        final var narrow = width == 67;
+        try (final var acpContainer = bootContainer(Map.of(
+                        "yca.storageHome", home.toString(),
+                        "yca.acp.clients.length", "1",
+                        "yca.acp.clients.0.id", "peer",
+                        "yca.acp.clients.0.argv", "/bin/false"));
+                final var shells = acpContainer.lookup(ShellRegistry.class)) {
+            final var command = newUiCommand(acpContainer, lookupDeps(acpContainer));
+            uiThread = new Thread(command, "tui-acp-usage");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            try {
+                awaitTui();
+                awaitText("test-model");
+                final var registry = shells.instance();
+                final var id = registry.sessions().iterator().next();
+                final var runtime = registry.active(id).session().runtime();
+                runtime.usage().record(new Usage(10, 5, 15));
+                registry.onEvent(new AgentEvent.TurnMetrics(3, 120, 400, 500, 2, 1500, id, runtime.workdir()));
+                if (!narrow) {
+                    awaitText("session: 1 LLM calls");
+                    awaitText("3 LLM");
+                }
+
+                tuiRef.get().dispatch(new PasteEvent("/provider peer"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("peer [ACP]");
+                awaitTextGone("LLM calls");
+                awaitTextGone("3 LLM");
+
+                registry.onEvent(new AgentEvent.UsageUpdated(
+                        new Usage(24, 10, 14_482, 14_448, 0, 0, 0, 14_472),
+                        90,
+                        90,
+                        0,
+                        -1,
+                        null,
+                        id,
+                        null,
+                        null,
+                        new AgentEvent.UsageUpdated.Quota(
+                                true, true, "peer plan", 37, 604800, 1, "weekly", null, false),
+                        runtime.workdir()));
+                final var cached = narrow ? "cached 14448" : "cached     14448";
+                if (narrow) {
+                    awaitText("ctx 90%  in 14k out 10 " + cached);
+                } else {
+                    awaitText("tokens in  14k");
+                    awaitText("tokens out 10");
+                    awaitText("context    90 (90%)");
+                    awaitText(cached);
+                    awaitText("37%");
+                }
+                assertFalse(backend.text().contains(cached + " ("));
+                assertFalse(backend.text().contains("will compact"));
+
+                // A late quota update from the parked native provider must not replace ACP usage.
+                registry.onEvent(new AgentEvent.UsageUpdated(
+                        new Usage(999, 99, 1098),
+                        500,
+                        50,
+                        500,
+                        1,
+                        "test-model",
+                        id,
+                        null,
+                        null,
+                        AgentEvent.UsageUpdated.Quota.NONE,
+                        runtime.workdir()));
+                if (!narrow) {
+                    tuiRef.get().dispatch(new PasteEvent("/metrics"));
+                    tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                    awaitText("ACP call counts are not reported");
+                    assertTrue(backend.text().contains(cached));
+                    assertTrue(backend.text().contains("37%"));
+                    assertFalse(backend.text().contains("LLM calls"));
+                }
+
+                tuiRef.get().dispatch(new PasteEvent("/provider default"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitText("test-model");
+                if (!narrow) {
+                    awaitText("session: 1 LLM calls");
+                }
+                awaitTextGone(cached);
+                awaitTextGone("37%");
+            } finally {
+                stop();
+            }
         }
     }
 

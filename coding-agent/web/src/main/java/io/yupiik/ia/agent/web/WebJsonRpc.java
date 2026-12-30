@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.framework.build.api.jsonrpc.JsonRpc;
 import io.yupiik.fusion.framework.build.api.jsonrpc.JsonRpcParam;
+import io.yupiik.ia.agent.core.acp.AcpControls;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.codegraph.GraphModel;
@@ -30,9 +31,11 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.links.LocalFileLink;
 import io.yupiik.ia.agent.core.shell.links.LocalFilePreview;
+import io.yupiik.ia.agent.core.shell.slash.AcpShell;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
 import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
@@ -48,9 +51,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * JSON-RPC surface of the web UI: thin delegation to the shared core services,
@@ -122,58 +127,91 @@ public class WebJsonRpc {
         this.invocationWorkdir = sessionRuntimeFactory.resolveWorkdir(null, null);
     }
 
-    private CompletionEngine completionEngine(final Path workdir, final ChatSettings settings, final String sessionId) {
-        return new CompletionEngine(slashRegistry, new ArgCompletion.Env() {
-            @Override
-            public List<String> skills() {
-                return sessionRuntimeFactory.skillNames(workdir, sessionId);
-            }
+    private CompletionEngine completionEngine(final SessionRuntime runtime, final String sessionId) {
+        final var settings = runtime.chatSettings();
+        return new CompletionEngine(
+                () -> slashRegistry.names().stream().filter(this::discoverable).toList(),
+                command -> discoverable("/" + command) ? slashRegistry.completionFor(command) : ArgCompletion.NONE,
+                new ArgCompletion.Env() {
+                    @Override
+                    public ArgCompletion.SkillScope skillScope() {
+                        return new ArgCompletion.SkillScope(runtime.workdir(), sessionId);
+                    }
 
-            @Override
-            public List<String> models() {
-                return modelsOf(chatClient, settings);
-            }
+                    @Override
+                    public boolean acpSelected() {
+                        return runtime.acpSelected();
+                    }
 
-            @Override
-            public List<String> providers() {
-                return CompletionSources.providersOf(providerManager);
-            }
+                    @Override
+                    public AcpControls acpControls() {
+                        return exposedAcp(runtime) ? runtime.acpControls() : AcpControls.empty();
+                    }
 
-            @Override
-            public List<String> agents() {
-                return CompletionSources.agentsOf(agentProvider);
-            }
+                    @Override
+                    public List<String> remoteCommands() {
+                        return exposedAcp(runtime) ? AcpShell.remoteCommands(runtime) : List.of();
+                    }
 
-            @Override
-            public List<String> sessions() {
-                return CompletionSources.sessionsOf(sessionStore);
-            }
+                    @Override
+                    public List<String> models() {
+                        return modelsOf(chatClient, settings);
+                    }
 
-            @Override
-            public List<String> tools() {
-                return CompletionSources.toolsOf(mcpManager);
-            }
+                    @Override
+                    public List<String> providers() {
+                        return interactiveProviderIds();
+                    }
 
-            @Override
-            public List<String> servers() {
-                return CompletionSources.serversOf(mcpManager);
-            }
+                    @Override
+                    public Path workdir() {
+                        return runtime.workdir();
+                    }
 
-            @Override
-            public List<String> variants(final String model) {
-                return variantsOf(chatClient, model == null || model.isBlank() ? settings : settings.withModel(model));
-            }
+                    @Override
+                    public List<String> agents() {
+                        return CompletionSources.agentsOf(agentProvider, runtime.workdir());
+                    }
 
-            @Override
-            public List<String> variants() {
-                return variantsOf(chatClient, settings);
-            }
+                    @Override
+                    public List<String> sessions() {
+                        return CompletionSources.sessionsOf(sessionStore);
+                    }
 
-            @Override
-            public List<String> paths(final String token) {
-                return CompletionEngine.pathCandidates(token, workdir);
-            }
-        });
+                    @Override
+                    public List<String> tools() {
+                        return CompletionSources.toolsOf(mcpManager);
+                    }
+
+                    @Override
+                    public List<String> servers() {
+                        return CompletionSources.serversOf(mcpManager);
+                    }
+
+                    @Override
+                    public List<String> variants(final String model) {
+                        return variantsOf(
+                                chatClient, model == null || model.isBlank() ? settings : settings.withModel(model));
+                    }
+
+                    @Override
+                    public List<String> variants() {
+                        return variantsOf(chatClient, settings);
+                    }
+
+                    @Override
+                    public List<String> paths(final String token) {
+                        return CompletionEngine.pathCandidates(token, runtime.workdir());
+                    }
+                });
+    }
+
+    private boolean discoverable(final String name) {
+        return !"/acp".equalsIgnoreCase(name) || !sessions.acpProviderIds().isEmpty();
+    }
+
+    private boolean exposedAcp(final SessionRuntime runtime) {
+        return runtime.acpSelected() && sessions.acpProviderIds().contains(runtime.effectiveProviderId());
     }
 
     @JsonRpc(
@@ -461,7 +499,11 @@ public class WebJsonRpc {
 
     @JsonRpc(value = "mode.get", documentation = "Returns the agent mode of a session.")
     public Map<String, String> mode(@JsonRpcParam(required = true, documentation = "Session id.") final String id) {
-        return Map.of("mode", lowerEnum(sessions.runtime(id).permissions().mode()));
+        final var runtime = sessions.runtime(id);
+        final var mode = runtime.acpSelected()
+                ? AcpShell.controlLabel(runtime, runtime.acpControls(), "mode")
+                : lowerEnum(runtime.permissions().mode());
+        return mode == null ? Map.of() : Map.of("mode", mode);
     }
 
     @JsonRpc(
@@ -492,13 +534,13 @@ public class WebJsonRpc {
     public ModeChangeDto setMode(
             @JsonRpcParam(required = true, documentation = "Session id.") final String id,
             @JsonRpcParam(required = true, documentation = "build or plan.") final String mode) {
-        final var changed = agentSessionService.setMode(mode, id, sessions.runtime(id));
+        final var changed = agentSessionService.setMode(mode, id, nativeRuntime(id));
         return new ModeChangeDto(changed.message(), changed.seedMessage(), changed.seedError());
     }
 
     @JsonRpc(value = "permissions.get", documentation = "Returns the permission state of a session.")
     public PermissionsDto permissions(@JsonRpcParam(required = true, documentation = "Session id.") final String id) {
-        final var info = agentSessionService.permissionsInfo(sessions.runtime(id));
+        final var info = agentSessionService.permissionsInfo(nativeRuntime(id));
         return new PermissionsDto(lowerEnum(info.agentMode()), lowerEnum(info.permissionMode()), info.sessionGrants());
     }
 
@@ -509,7 +551,7 @@ public class WebJsonRpc {
             @JsonRpcParam(required = true, documentation = "Session id.") final String id,
             @JsonRpcParam(required = true, documentation = "ask, auto_edit, yolo or full_yolo (not recommended).")
                     final String mode) {
-        final var resolved = agentSessionService.setPermissions(mode, sessions.runtime(id));
+        final var resolved = agentSessionService.setPermissions(mode, nativeRuntime(id));
         return Map.of("permissionMode", lowerEnum(resolved));
     }
 
@@ -545,10 +587,9 @@ public class WebJsonRpc {
         } catch (final IllegalArgumentException e) {
             return Map.of("ok", false, "error", e.getMessage());
         }
-        // persist the new marker (replaceProject handles the case where one already exists) ...
-        sessionStore.replaceProject(id, normalized.toString());
-        // ... then tear down and reattach so the next turn resolves tools/system prompt against the new root.
-        sessions.replace(id);
+        if (!sessions.changeProject(id, normalized, agentSessionService)) {
+            return Map.of("ok", false, "error", "Cannot change directories while a turn or interaction is pending");
+        }
         return Map.of("ok", true, "project", normalized.toString());
     }
 
@@ -570,30 +611,61 @@ public class WebJsonRpc {
             @JsonRpcParam(required = true, documentation = "Session id.") final String id) {
         final var runtime = sessions.runtime(id);
         final var chatSettings = runtime.chatSettings();
+        final var delegated = runtime.acpSelected();
+        final var delegate = exposedAcp(runtime) ? runtime.acpDelegate() : null;
         final var dir = runtime.workdir().toString();
         final var info = agentSessionService.permissionsInfo(runtime);
+        final var model = delegated
+                ? AcpShell.controlLabel(runtime, runtime.acpControls(), "model")
+                : chatClient == null ? "" : safe(() -> chatClient.model(chatSettings));
         return new SessionMetadataDto(
                 id,
-                chatClient == null ? "" : safe(() -> chatClient.model(chatSettings)),
-                chatClient == null
+                Objects.toString(model, ""),
+                delegated || chatClient == null
                         ? ""
                         : safe(() -> chatClient.flavor(chatSettings).name()),
-                chatClient == null ? "" : safe(() -> chatClient.providerId(chatSettings)),
+                safe(runtime::effectiveProviderId),
                 dir,
                 gitBranchOf(dir),
-                lowerEnum(info.agentMode()),
-                lowerEnum(info.permissionMode()),
-                runtime.sandbox().enabled(),
-                mcpStatus(),
-                modelsOf(chatClient, chatSettings),
-                CompletionSources.providersOf(providerManager));
+                delegated ? "" : lowerEnum(info.agentMode()),
+                delegated ? "" : lowerEnum(info.permissionMode()),
+                !delegated && runtime.sandbox().enabled(),
+                delegated
+                        ? delegate == null
+                                ? List.of()
+                                : delegate.mcpTargets().stream()
+                                        .map(server -> new McpDto(
+                                                runtime.redactForDisplay(server.name(), id),
+                                                "DELEGATED",
+                                                server.transport(),
+                                                null))
+                                        .toList()
+                        : mcpStatus(),
+                delegated ? List.of() : modelsOf(chatClient, chatSettings),
+                interactiveProviderIds(),
+                delegated,
+                sessions.acpProviderIds(),
+                sessions.acpOptions(runtime),
+                sessions.routeStyle(runtime, model));
+    }
+
+    @JsonRpc(value = "acp.option.set", documentation = "Changes an advertised option of the selected ACP provider.")
+    public Map<String, Boolean> setAcpOption(
+            @JsonRpcParam(required = true, documentation = "Session id.") final String id,
+            @JsonRpcParam(required = true, documentation = "The ACP provider displaying this option.")
+                    final String provider,
+            @JsonRpcParam(required = true, documentation = "Advertised option id.") final String option,
+            @JsonRpcParam(required = true, documentation = "Advertised choice id.") final String value) {
+        sessions.setAcpOption(id, provider, option, value);
+        return Map.of("updated", true);
     }
 
     @JsonRpc(value = "model.list", documentation = "Lists the models available from the current provider.")
     public List<String> modelList(@JsonRpcParam(required = true, documentation = "Session id.") final String id) {
         // model candidates must follow the session's effective provider (which may be a per-session
         // override), matching how session.metadata builds the picker - not the process-default provider.
-        return modelsOf(chatClient, sessions.runtime(id).chatSettings());
+        final var runtime = sessions.runtime(id);
+        return runtime.acpSelected() ? List.of() : modelsOf(chatClient, runtime.chatSettings());
     }
 
     @JsonRpc(value = "model.set", documentation = "Changes the model of a session; returns the effective model name.")
@@ -601,7 +673,7 @@ public class WebJsonRpc {
             @JsonRpcParam(required = true, documentation = "Session id.") final String id,
             @JsonRpcParam(required = true, documentation = "Model name (an optional leading $ is stripped).")
                     final String model) {
-        final var runtime = sessions.runtime(id);
+        final var runtime = nativeRuntime(id);
         final var updated = agentSessionService.setModel(model, runtime.chatSettings());
         runtime.updateChatSettings(updated);
         final var effective =
@@ -611,7 +683,11 @@ public class WebJsonRpc {
 
     @JsonRpc(value = "provider.list", documentation = "Lists the configured provider names.")
     public List<String> providerList(@JsonRpcParam(required = true, documentation = "Session id.") final String id) {
-        return CompletionSources.providersOf(providerManager);
+        return interactiveProviderIds();
+    }
+
+    private List<String> interactiveProviderIds() {
+        return sessions.allowedProviderIds(CompletionSources.providersOf(agentSessionService, providerManager));
     }
 
     @JsonRpc(
@@ -622,10 +698,15 @@ public class WebJsonRpc {
             @JsonRpcParam(required = true, documentation = "Session id.") final String id,
             @JsonRpcParam(required = true, documentation = "Provider name (blank or \"default\" resets to default).")
                     final String provider) {
+        return Map.of("provider", sessions.selectProvider(id, provider, agentSessionService));
+    }
+
+    private SessionRuntime nativeRuntime(final String id) {
         final var runtime = sessions.runtime(id);
-        final var updated = agentSessionService.setProvider(provider, runtime.chatSettings());
-        runtime.updateChatSettings(updated);
-        return Map.of("provider", updated == null || updated.providerId() == null ? "" : updated.providerId());
+        if (runtime.acpSelected()) {
+            throw new IllegalStateException(WebSessionManager.managedBy(runtime));
+        }
+        return runtime;
     }
 
     @JsonRpc(
@@ -759,14 +840,27 @@ public class WebJsonRpc {
     @JsonRpc(
             value = "slash.list",
             documentation = "Lists the slash command catalog with name, usage, group and description.")
-    public List<SlashCommandCatalog> slashList() {
-        return slashRegistry.specs().stream()
+    public List<SlashCommandCatalog> slashList(
+            @JsonRpcParam(documentation = "Optional attached session id.") final String id) {
+        final var runtime = id == null || id.isBlank() ? null : sessions.runtime(id);
+        final var specs = runtime == null ? slashRegistry.specs() : slashRegistry.specs(runtime);
+        final var local = specs.stream()
+                .filter(spec -> discoverable(spec.name()))
                 .map(spec -> new SlashCommandCatalog(
                         spec.name(),
                         spec.command(),
                         spec.usage(),
                         spec.group().name().toLowerCase(Locale.ROOT),
                         spec.description()))
+                .toList();
+        if (runtime == null || !exposedAcp(runtime)) {
+            return local;
+        }
+        return Stream.concat(
+                        local.stream(),
+                        AcpShell.remoteCommands(runtime).stream()
+                                .map(name -> new SlashCommandCatalog(
+                                        name, name.substring(2), null, "acp", "ACP peer command")))
                 .toList();
     }
 
@@ -781,7 +875,7 @@ public class WebJsonRpc {
             throw new IllegalArgumentException("session id is required");
         }
         final var runtime = sessions.runtime(id);
-        final var engine = completionEngine(runtime.workdir(), runtime.chatSettings(), id);
+        final var engine = completionEngine(runtime, id);
         final var prompt = text == null ? "" : text;
         final var suggestion = engine.suggest(prompt, Math.min(prompt.length(), Math.max(0, cursor)));
         return List.of(new CompletionSuggestion(
@@ -991,5 +1085,9 @@ public class WebJsonRpc {
             boolean sandboxEnabled,
             List<McpDto> mcpServers,
             List<String> modelCandidates,
-            List<String> providerCandidates) {}
+            List<String> providerCandidates,
+            boolean acp,
+            List<String> acpProviderIds,
+            List<Map<String, Object>> acpOptions,
+            Map<String, Object> routeStyle) {}
 }

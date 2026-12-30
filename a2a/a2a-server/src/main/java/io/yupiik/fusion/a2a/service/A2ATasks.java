@@ -175,7 +175,7 @@ public class A2ATasks {
      *
      * @param id the task to forget.
      */
-    void forget(final String id) {
+    protected void forget(final String id) {
         if (id != null) {
             tasks.remove(id);
         }

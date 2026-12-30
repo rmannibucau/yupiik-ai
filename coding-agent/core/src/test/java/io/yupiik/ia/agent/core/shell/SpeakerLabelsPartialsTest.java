@@ -67,6 +67,20 @@ class SpeakerLabelsPartialsTest {
             new SpeakerLabels.Ctx("model", "provider", "agent", "plan", "s1", null);
 
     @Test
+    void assistantTemplateReceivesBooleanRouteAndOnlyTheCurrentSettings() {
+        final var labels = labels(new LabelsConfiguration(
+                "", "{{acp}}|{{providerName}}|{{mode}}|{{model.name}}|{{variant}}|{{agent}}", ""));
+        final var nativeRoute = new SpeakerLabels.Ctx("model", "native", "agent", "plan", "s1", null, false, "fast");
+        final var peer = new SpeakerLabels.Ctx("Peer model", "peer", null, "Review", "s1", null, true, "Deep");
+        final var unboundPeer = new SpeakerLabels.Ctx(null, "peer", null, null, "s1", null, true, null);
+
+        assertEquals("false|native|plan|model|fast|agent", labels.assistantLabel(nativeRoute));
+        assertEquals("true|peer||||", labels.assistantLabel(unboundPeer));
+        assertEquals("true|peer|Review|Peer model|Deep|", labels.assistantLabel(peer.at(null)));
+        assertEquals("false|native|plan|model|fast|agent", labels.assistantLabel(nativeRoute));
+    }
+
+    @Test
     void defaultsShareTheLogsPrefix() {
         final var labels = labels(new LabelsConfiguration(
                 baseline.labels().userTemplate(), baseline.labels().assistantTemplate(), "[shared]"));
@@ -187,7 +201,9 @@ class SpeakerLabelsPartialsTest {
                         baseline.hooks(),
                         baseline.notifications(),
                         baseline.secrets(),
-                        null),
+                        null,
+                        baseline.vault(),
+                        baseline.acp()),
                 null);
     }
 }

@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.agent;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent.CompactionPass;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
+import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ContextLimit;
@@ -256,6 +257,10 @@ public class AgentLoop {
     volatile boolean persistDirty;
     /** Effective agent of the current turn (set at {@code doRun} start), used for identity capture. */
     volatile String currentAgentName;
+    /** A child keeps its admitted profile; a foreground turn resolves one snapshot at turn start. */
+    volatile AgentConfiguration admittedProfile;
+
+    private volatile Set<String> currentProfileTools;
     /**
      * Per-session model selection (model/variant/sampling). Explicitly passed to every
      * {@link ChatClient} call made by this loop's turns so concurrent tabs never share
@@ -498,6 +503,11 @@ public class AgentLoop {
     /** Borrowed session sandbox. Descendants share approvals and revocations conservatively. */
     public Sandbox sandbox() {
         return sandbox;
+    }
+
+    /** Shared notification boundary for turns routed outside the native loop. */
+    public NotificationService notificationService() {
+        return notificationService;
     }
 
     public AgentLoop(
@@ -1197,8 +1207,25 @@ public class AgentLoop {
         return wireTools().stream().map(tool -> tool.function().name()).collect(Collectors.toUnmodifiableSet());
     }
 
+    AgentConfiguration selectAgent(final String name) {
+        final AgentConfiguration agent;
+        if (admittedProfile != null) {
+            agent = admittedProfile;
+        } else if (name == null || name.isBlank() || agentProvider == null) {
+            agent = null;
+        } else {
+            agent = agentProvider.byName(name, sessionWorkdir);
+            if (agent == null) {
+                throw new IllegalArgumentException("Unknown agent profile: " + name);
+            }
+        }
+        currentAgentName = name;
+        currentProfileTools = AgentProvider.toolCeiling(agent);
+        return agent;
+    }
+
     Set<String> effectiveAllowedTools() {
-        final var profileTools = agentProvider == null ? null : agentProvider.allowedTools(currentAgentName);
+        final var profileTools = currentProfileTools;
         final var runTools = allowedTools;
         if (profileTools == null) {
             return runTools;

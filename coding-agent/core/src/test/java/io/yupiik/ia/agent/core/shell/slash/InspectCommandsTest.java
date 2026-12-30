@@ -60,7 +60,7 @@ class InspectCommandsTest {
     class DisabledSkills {
         @Test
         void skillInspectionAndCompletionHonorTheDisabledSetting(@Fusion final CodingAgentConfiguration config) {
-            final var registry = new SlashRegistry(List.of(new InspectCommands(null, null, null, null, config)));
+            final var registry = new SlashRegistry(List.of(new SkillCommands(null, config)));
             final var env = new ShellEnv(null, null, new ShellSession().sessionId("s1"), null);
             for (final var input : List.of("/skill", "/skill review")) {
                 assertEquals(
@@ -69,8 +69,8 @@ class InspectCommandsTest {
             }
             final var completion = new CompletionEngine(registry, new ArgCompletion.Env() {
                 @Override
-                public List<String> skills() {
-                    throw new AssertionError("Disabled skill completion queried the catalog");
+                public ArgCompletion.SkillScope skillScope() {
+                    return new ArgCompletion.SkillScope(testWorkdir, "s1");
                 }
             });
             assertTrue(completion.suggest("/skill ", 7).items().isEmpty());

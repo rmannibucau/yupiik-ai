@@ -16,7 +16,7 @@ export const NO_SUGGESTION: SlashSuggestion = { items: [], replaceStart: 0, repl
  * guard drops out-of-order (stale) responses; the result is keyed on the
  * session id so switching tabs can never apply another tab's completions.
  */
-export function useSlashCompletion(text: string, cursor: number, sessionId: string | undefined): SlashSuggestion {
+export function useSlashCompletion(text: string, cursor: number, sessionId: string | undefined, catalogKey = ''): SlashSuggestion {
   const [suggestion, setSuggestion] = useState<SlashSuggestion>(NO_SUGGESTION);
   const sequenceRef = useRef(0);
   const sessionRef = useRef(sessionId);
@@ -25,12 +25,11 @@ export function useSlashCompletion(text: string, cursor: number, sessionId: stri
   }, [sessionId]);
 
   useEffect(() => {
-    // only complete when the caret token starts with '/' (or an @agent prefix),
-    // mirroring the shared CompletionEngine's prompt grammar
+    // The backend owns the grammar, including whether @agent is enabled for this provider.
     const seq = ++sequenceRef.current;
     setSuggestion(NO_SUGGESTION);
     // Invalidate even when leaving slash mode; an already in-flight RPC must not reopen it.
-    if (!sessionId || !text.trim().startsWith('/')) {
+    if (!sessionId || !(text.trimStart().startsWith('/') || (cursor === text.length && /(?:^|\s)@\S*$/.test(text)))) {
       setSuggestion(NO_SUGGESTION);
       return;
     }
@@ -54,7 +53,7 @@ export function useSlashCompletion(text: string, cursor: number, sessionId: stri
       clearTimeout(handle);
       sequenceRef.current++;
     };
-  }, [text, cursor, sessionId]);
+  }, [text, cursor, sessionId, catalogKey]);
 
   return suggestion;
 }

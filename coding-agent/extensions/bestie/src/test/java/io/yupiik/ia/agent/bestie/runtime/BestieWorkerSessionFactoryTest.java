@@ -275,7 +275,9 @@ class BestieWorkerSessionFactoryTest {
                 c.hooks(),
                 c.notifications(),
                 c.secrets(),
-                c.view());
+                c.view(),
+                c.vault(),
+                c.acp());
     }
 
     @AfterEach

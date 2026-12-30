@@ -100,6 +100,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2367,6 +2368,7 @@ class BestieCoordinatorTest {
                     h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
             final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
             final var housekeeping = new AtomicInteger();
+            final var maintenanceCompleted = new Semaphore(0);
             final var learning = new AtomicInteger();
             try (final var controller = new BestieController(
                     h.coordinator,
@@ -2377,9 +2379,12 @@ class BestieCoordinatorTest {
                         return new BestieController.LearningObservation("not-configured", 0, 0);
                     },
                     housekeeping::incrementAndGet)) {
+                controller.startServing(maintenanceCompleted::release);
                 final var held = h.coordinator.runNow("cli", "held", "audit", "task-v1", Map.of());
                 assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), true, false));
                 h.workers.onExit().get(15, TimeUnit.SECONDS);
+                h.clock.freeze();
+                assertTrue(maintenanceCompleted.tryAcquire(15, TimeUnit.SECONDS), "Initial maintenance did not finish");
                 controller.daemonTick(h.clock.instant(), false, false);
                 assertEquals(
                         RunStatus.RECONCILIATION_REQUIRED,
@@ -2390,6 +2395,9 @@ class BestieCoordinatorTest {
                 final var firstCheck = h.clock.instant();
                 final var firstWake = controller.daemonTick(firstCheck, true, false);
                 assertTrue(firstWake.isAfter(firstCheck) && firstWake.isBefore(expiry));
+                // Consume maintenance triggered by the enqueue before testing change-free wakes.
+                assertTrue(maintenanceCompleted.tryAcquire(15, TimeUnit.SECONDS), "Enqueue maintenance did not finish");
+                controller.daemonTick(h.clock.instant(), false, false);
                 final var before = h.journal.snapshot();
                 final var maintenanceCalls = housekeeping.get();
                 final var learningCalls = learning.get();

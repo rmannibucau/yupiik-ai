@@ -95,6 +95,7 @@ import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.shell.slash.InspectCommands;
 import io.yupiik.ia.agent.core.shell.slash.MaintainCommands;
 import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
+import io.yupiik.ia.agent.core.shell.slash.SkillCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.skills.DefaultSkillLoader;
 import io.yupiik.ia.agent.core.skills.FrontmatterParser;
@@ -604,14 +605,15 @@ class TuiCommandRenderTest {
                 null);
         final var mavenKnowledgeService = new MavenRepositoryKnowledgeService(
                 configuration, null, Executors.newVirtualThreadPerTaskExecutor(), null);
-        final var skillLocator = new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser())));
         // Classification must see the real catalogs, including commands intercepted by TUI modals.
         final var slashRegistry = new SlashRegistry(List.of(
                 tuiSlashCommands,
                 new SessionCommands(sessionStore, agentSessionService),
                 configCommands,
                 new BtwSlashCommands(btwAnswerer),
-                new InspectCommands(agentSessionService, null, null, skillLocator, configuration),
+                new InspectCommands(agentSessionService),
+                new SkillCommands(
+                        new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))), configuration),
                 new MaintainCommands(agentSessionService, mcpManager, mavenKnowledgeService)));
         return new TuiCommand(
                 conf,
@@ -619,11 +621,6 @@ class TuiCommandRenderTest {
                 configuration,
                 shellRegistry,
                 new SessionRuntimeFactory() {
-                    @Override
-                    public List<String> skillNames(final Path workdir, final String sessionId) {
-                        return skillLocator.skillNames(configuration, workdir, sessionId);
-                    }
-
                     @Override
                     public Path resolveWorkdir(final Path explicitWorkdir, final String resumedSessionId) {
                         return explicitWorkdir == null ? testWorkdir : explicitWorkdir;

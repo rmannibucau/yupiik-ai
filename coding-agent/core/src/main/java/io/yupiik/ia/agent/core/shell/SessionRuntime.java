@@ -15,6 +15,8 @@
  */
 package io.yupiik.ia.agent.core.shell;
 
+import io.yupiik.ia.agent.core.acp.AcpControls;
+import io.yupiik.ia.agent.core.acp.AcpDelegate;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.SubagentBudget;
@@ -22,6 +24,7 @@ import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.context.ContextCompression;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
@@ -33,10 +36,17 @@ import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Everything a single session (one TUI tab, the CLI session, a sub-agent) owns:
@@ -50,6 +60,8 @@ import java.util.function.BooleanSupplier;
  * shared on purpose: they own the single LLM concurrency/rate-limit budget.</p>
  */
 public final class SessionRuntime {
+    private static final Logger LOGGER = Logger.getLogger(SessionRuntime.class.getName());
+
     private final AgentLoop loop;
     private final Path workdir;
     private final PermissionService permissions;
@@ -64,6 +76,13 @@ public final class SessionRuntime {
     private final MemoryProductionPolicy memoryProductionPolicy;
     private final String memoryProductionKey;
     private final SecretRedactor secretRedactor;
+    private final ChatClient chatClient;
+    private final EventSender events;
+    private final Lock routingLock = new ReentrantLock();
+    private final Map<String, AcpDelegate> acpDelegates = new HashMap<>();
+    private volatile String acpProviderId;
+    private boolean selectingProvider;
+    private boolean turnAdmitted;
 
     public SessionRuntime(
             final AgentLoop loop,
@@ -134,6 +153,40 @@ public final class SessionRuntime {
             final Path workdir,
             final Sandbox sandbox,
             final SecretRedactor secretRedactor) {
+        this(
+                loop,
+                permissions,
+                feedback,
+                usage,
+                todos,
+                status,
+                contextManager,
+                systemPromptBuilder,
+                memoryProductionPolicy,
+                memoryProductionKey,
+                workdir,
+                sandbox,
+                secretRedactor,
+                null,
+                null);
+    }
+
+    SessionRuntime(
+            final AgentLoop loop,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final UsageTracker usage,
+            final TodoStore todos,
+            final StatusReporter status,
+            final ContextManager contextManager,
+            final SystemPromptBuilder systemPromptBuilder,
+            final MemoryProductionPolicy memoryProductionPolicy,
+            final String memoryProductionKey,
+            final Path workdir,
+            final Sandbox sandbox,
+            final SecretRedactor secretRedactor,
+            final ChatClient chatClient,
+            final EventSender events) {
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.loop = loop;
@@ -149,6 +202,8 @@ public final class SessionRuntime {
         this.memoryProductionPolicy = memoryProductionPolicy;
         this.memoryProductionKey = memoryProductionKey;
         this.secretRedactor = secretRedactor;
+        this.chatClient = chatClient;
+        this.events = events;
     }
 
     private final Sandbox sandbox;
@@ -160,6 +215,11 @@ public final class SessionRuntime {
 
     public Path workdir() {
         return workdir;
+    }
+
+    /** The stable local session ID used for session-scoped events. */
+    public String sessionId() {
+        return memoryProductionKey;
     }
 
     /** Redacts display-only file content before it crosses the terminal boundary. */
@@ -203,7 +263,11 @@ public final class SessionRuntime {
 
     /** The session's own cached quota snapshot; does not trigger a provider refresh. */
     public AgentEvent.UsageUpdated.Quota quotaSnapshot() {
-        return loop.cachedQuotaSnapshot();
+        final var delegate = acpDelegate();
+        if (delegate != null) {
+            return Objects.requireNonNullElse(delegate.quota(), AgentEvent.UsageUpdated.Quota.NONE);
+        }
+        return isClosed() || acpSelected() ? AgentEvent.UsageUpdated.Quota.NONE : loop.cachedQuotaSnapshot();
     }
 
     /** The session's usage accounting (context anchor, token counters). */
@@ -239,6 +303,226 @@ public final class SessionRuntime {
     /** The session's per-tab provider/model selection (owned by the agent loop). */
     public ChatSettings chatSettings() {
         return loop.chatSettings();
+    }
+
+    /** The next turn's destination, independent of the parked native model selection. */
+    public String effectiveProviderId() {
+        final var selected = acpProviderId;
+        if (selected != null) {
+            return selected;
+        }
+        final var settings = chatSettings();
+        return chatClient == null
+                ? (settings == null || settings.providerId() == null ? "default" : settings.providerId())
+                : chatClient.providerId(settings);
+    }
+
+    public boolean acpSelected() {
+        return acpProviderId != null;
+    }
+
+    /** The active delegate, if any. Inactive delegates are kept alive by this runtime. */
+    public AcpDelegate acpDelegate() {
+        routingLock.lock();
+        try {
+            return acpDelegates.get(acpProviderId);
+        } finally {
+            routingLock.unlock();
+        }
+    }
+
+    /** Selected peer's live controls or advisory preview. Reading a snapshot does not start a peer. */
+    public AcpControls acpControls() {
+        routingLock.lock();
+        try {
+            final var delegate = acpDelegates.get(acpProviderId);
+            return isClosed() || delegate == null ? AcpControls.empty() : delegate.controls();
+        } finally {
+            routingLock.unlock();
+        }
+    }
+
+    public void setAcpOption(final String id, final String value) {
+        setAcpOption(acpDelegate(), id, value);
+    }
+
+    /** Reject an explicit choice made against a route which is no longer selected. */
+    public void setAcpOption(final AcpDelegate expected, final String id, final String value) {
+        routingLock.lock();
+        try {
+            if (!canSelectProvider()) {
+                throw new IllegalStateException(isClosed() ? "Session is closed" : "Session is busy");
+            }
+            if (expected == null || acpDelegates.get(acpProviderId) != expected) {
+                throw new IllegalStateException("The ACP provider is not selected or has changed.");
+            }
+            // Reserve the route, but do not hold this lock while awaiting a peer response.
+            selectingProvider = true;
+        } finally {
+            routingLock.unlock();
+        }
+        try {
+            expected.setOption(id, value);
+        } finally {
+            routingLock.lock();
+            try {
+                selectingProvider = false;
+            } finally {
+                routingLock.unlock();
+            }
+        }
+    }
+
+    /** Invalidates the selected route's controls snapshot after a preview or live update. */
+    public void acpControlsChanged(final AcpDelegate source) {
+        if (source != null && acpDelegate() == source) {
+            publishAcpControlsChanged();
+        }
+    }
+
+    private void publishAcpControlsChanged() {
+        try {
+            publish(new AgentEvent.AcpControlsChanged(sessionId(), workdir()));
+        } catch (final RuntimeException failure) {
+            LOGGER.warning("Failed to refresh the ACP controls display");
+        }
+    }
+
+    /** Publishes a session-scoped delegate event through the same bus as native events. */
+    public void publish(final AgentEvent event) {
+        if (!isClosed() && events != null) {
+            events.emit(event);
+        }
+    }
+
+    /** The factory only constructs a local delegate; it must not acquire a process or do I/O. */
+    public boolean selectAcpProvider(
+            final String id, final Supplier<AcpDelegate> factory, final BooleanSupplier cancelled) {
+        final AcpDelegate selected;
+        routingLock.lock();
+        try {
+            if (!canSelectProvider() || cancelled.getAsBoolean()) {
+                return false;
+            }
+            selected = acpDelegates.computeIfAbsent(id, ignored -> Objects.requireNonNull(factory.get()));
+            if (id.equals(acpProviderId)) {
+                return true;
+            }
+            final var previous = acpDelegates.get(acpProviderId);
+            if (previous != null) {
+                previous.clearOptionsPreview();
+            }
+            acpProviderId = id;
+            selectingProvider = true;
+        } finally {
+            routingLock.unlock();
+        }
+        try {
+            publishAcpControlsChanged();
+            refreshUsage();
+            return true;
+        } catch (final RuntimeException failure) {
+            // The route is already committed and an observer cannot veto it after the fact.
+            LOGGER.log(Level.WARNING, "Failed to refresh the ACP usage display");
+            return true;
+        } finally {
+            routingLock.lock();
+            try {
+                if (!isClosed()) {
+                    selected.startOptionsPreview();
+                }
+            } finally {
+                selectingProvider = false;
+                routingLock.unlock();
+            }
+        }
+    }
+
+    /** Reserve the route across native model-switch hooks without holding the routing lock. */
+    public boolean selectNativeProvider(final BooleanSupplier update, final BooleanSupplier cancelled) {
+        routingLock.lock();
+        try {
+            if (!canSelectProvider() || cancelled.getAsBoolean()) {
+                return false;
+            }
+            selectingProvider = true;
+        } finally {
+            routingLock.unlock();
+        }
+        try {
+            if (!update.getAsBoolean()) {
+                return false;
+            }
+            final boolean wasAcp;
+            routingLock.lock();
+            try {
+                if (isClosed()) {
+                    return false;
+                }
+                wasAcp = acpProviderId != null;
+                if (wasAcp) {
+                    acpDelegates.get(acpProviderId).clearOptionsPreview();
+                }
+                acpProviderId = null;
+            } finally {
+                routingLock.unlock();
+            }
+            if (wasAcp) {
+                publishAcpControlsChanged();
+            }
+            return true;
+        } finally {
+            routingLock.lock();
+            try {
+                selectingProvider = false;
+            } finally {
+                routingLock.unlock();
+            }
+        }
+    }
+
+    private boolean canSelectProvider() {
+        return !isClosed() && !selectingProvider && !turnAdmitted;
+    }
+
+    /** Holds the target stable from submit through any queue drain, including frontend callbacks. */
+    TurnAdmission admitTurn() {
+        routingLock.lock();
+        try {
+            if (!canSelectProvider()) {
+                throw new IllegalStateException(isClosed() ? "Session is closed" : "Session is busy");
+            }
+            turnAdmitted = true;
+            return new TurnAdmission(acpDelegates.get(acpProviderId));
+        } finally {
+            routingLock.unlock();
+        }
+    }
+
+    final class TurnAdmission implements AutoCloseable {
+        private final AcpDelegate delegate;
+        private boolean released;
+
+        private TurnAdmission(final AcpDelegate delegate) {
+            this.delegate = delegate;
+        }
+
+        AcpDelegate delegate() {
+            return delegate;
+        }
+
+        @Override
+        public void close() {
+            routingLock.lock();
+            try {
+                if (!released) {
+                    released = true;
+                    turnAdmitted = false;
+                }
+            } finally {
+                routingLock.unlock();
+            }
+        }
     }
 
     /**
@@ -293,10 +577,14 @@ public final class SessionRuntime {
                 + " / " + chatClient.model(ChatSettings.EMPTY) + ".";
     }
 
-    /** Attaches the current provider's quota and pushes a UsageUpdated so the TUI/web gauges reflect it
-     * even before any turn ran (a fresh tab or an explicit /provider on an already-active provider). */
+    /** Pushes the active route's usage to the TUI/web, even before its first turn. */
     public void refreshUsage() {
-        loop.refreshUsage();
+        final var delegate = acpDelegate();
+        if (delegate != null) {
+            delegate.refreshUsage();
+        } else if (!acpSelected()) {
+            loop.refreshUsage();
+        }
     }
 
     /** Whether this runtime has begun closing, including while its teardown is still in progress. */
@@ -314,6 +602,7 @@ public final class SessionRuntime {
             if (sandbox.taskPolicy() != null) {
                 sandbox.revoke();
             }
+            closeAcpDelegates();
             permissions.subagentRoutes().close();
             loop.close();
         } finally {
@@ -327,6 +616,25 @@ public final class SessionRuntime {
                 if (memoryProductionPolicy != null && memoryProductionKey != null && !memoryProductionKey.isBlank()) {
                     memoryProductionPolicy.clear(memoryProductionKey);
                 }
+            }
+        }
+    }
+
+    private void closeAcpDelegates() {
+        final List<AcpDelegate> parked;
+        routingLock.lock();
+        try {
+            parked = List.copyOf(acpDelegates.values());
+            acpDelegates.clear();
+            acpProviderId = null;
+        } finally {
+            routingLock.unlock();
+        }
+        for (final var delegate : parked) {
+            try {
+                delegate.close();
+            } catch (final Exception failure) {
+                LOGGER.warning("Failed to close an ACP session binding");
             }
         }
     }

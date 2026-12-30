@@ -1670,7 +1670,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withStorageHomeWorkingDir(
@@ -1712,7 +1714,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withWorkingDirProjectDir(
@@ -1754,7 +1758,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withStorageHomeWorkingDirProjectDir(
@@ -1799,7 +1805,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static ManageContextToolConfiguration withEnabled(
@@ -1864,7 +1872,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CompressConfiguration withEnabled(final CompressConfiguration baseline, final boolean enabled) {
@@ -1926,7 +1936,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static ProviderConfiguration withOutputTokens(
@@ -2013,7 +2025,9 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withHome(final CodingAgentConfiguration baseline, final String home) {
@@ -2054,6 +2068,8 @@ class SystemPromptBuilderTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 }

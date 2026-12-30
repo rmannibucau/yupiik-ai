@@ -15,6 +15,7 @@
 package io.yupiik.ia.agent.core.skills;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import java.io.IOException;
@@ -23,11 +24,12 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class FrontmatterParserTest {
-    private final FrontmatterParser parser = new FrontmatterParser();
+    private final FrontmatterParser parser = new FrontmatterParser$FusionSubclass(FrontmatterParser::new);
 
     @Test
     void readsOnlyTopLevelMetadataAndPreservesBody() {
@@ -174,6 +176,43 @@ class FrontmatterParserTest {
                 List.of(new SkillLocator.SkillDescriptor("directory-name", "First instruction.")),
                 loader.catalog(null, root));
         assertEquals(raw, loader.load(null, root, "directory-name", null));
+    }
+
+    @Test
+    void readsStructuredFrontmatterAndPreservesBody() {
+        final var body = "\r\n# Instructions\r\n  Body.  \n---\r\n";
+        assertEquals(
+                new FrontmatterParser.Document(
+                        Map.of(
+                                "name",
+                                "reviewer",
+                                "tools",
+                                List.of("read", "grep"),
+                                "model",
+                                Map.of("provider", "local", "name", "default")),
+                        body),
+                parser.parseDocument("\uFEFF---\r\nname: reviewer\r\ntools:\r\n- read\r\n- 'grep'\r\n"
+                        + "model:\r\n  provider: local\r\n  name: default\r\n...\r\n" + body));
+    }
+
+    @Test
+    void rejectsMissingMalformedAndOversizedDocumentHeaders() {
+        assertNull(parser.parseDocument("# Markdown\n---\nname: late\n---"));
+        assertNull(parser.parseDocument("---\nname: unclosed\n--- "));
+        assertNull(parser.parseDocument("---\n- not a mapping\n---"));
+        assertNull(parser.parseDocument("---\nname: valid\nnot a mapping entry\n---"));
+        assertNull(parser.parseDocument("---\ntools: [unclosed\n---"));
+        assertNull(parser.parseDocument("---\n#" + "x".repeat(256 * 1024) + "\n---"));
+        assertNull(parser.parseDocument("---\n" + "#\n".repeat(4097) + "---"));
+        final var body = "x".repeat(256 * 1024);
+        assertEquals(new FrontmatterParser.Document(Map.of(), body), parser.parseDocument("---\n---\n" + body));
+    }
+
+    @Test
+    void rejectsStructuredHeaderThatWouldLoseToolsWithoutChangingSkillFallbacks() {
+        final var raw = "---\nname: reviewer\ndescription: Done. # comment\n  tools: []\n---\nBody";
+        assertNull(parser.parseDocument(raw));
+        assertEquals(new FrontmatterParser.ParsedSkill("reviewer", "Done.", "Body"), parse(raw));
     }
 
     private FrontmatterParser.Metadata discoverBefore(final String prefix, final String tail) throws IOException {

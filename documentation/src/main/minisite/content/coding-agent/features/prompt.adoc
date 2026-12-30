@@ -11,7 +11,9 @@ See xref:../configuration.adoc[Configuration] for the setting and color options.
 
 == Customize the default prompt
 
-The built-in template is:
+The built-in prompt uses the same layout for native and ACP providers.
+It uses the provider ID when no model is known, omits missing mode and context fields, and adds ` [ACP]` for an external agent.
+For example, the following template reproduces the native layout when the mode, model and context are known:
 
 [source,handlebars]
 ----
@@ -37,6 +39,14 @@ renders empty.
 The optional agent badge only appears when a custom agent is active and the
 permission segment only when a permission mode is set.
 The template uses dim color through `30%`, warning through `70%`, and error above `70%`.
+
+For a custom prompt, `acp` is a boolean, `providerName` is the provider ID, and `mode`, `modelName` and `reasoning` reflect the selected agent's reported choices.
+Check `model.contextWindow` rather than `model.contextPercentage` to distinguish missing context from a reported zero percent.
+
+[source,handlebars]
+----
+[{{#if mode}}{{{mode}}}@{{/if}}{{#if modelName}}{{{modelName}}}{{else}}{{{providerName}}}{{/if}}]{{#if acp}} [ACP]{{/if}}>
+----
 
 == Placeholders
 

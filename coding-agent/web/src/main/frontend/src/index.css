@@ -246,6 +246,12 @@ body {
   padding: 0.2rem 0.3rem;
   font-size: inherit;
 }
+.yca-route-label.yca-route-label {
+  color: var(--yca-route-dark, inherit);
+}
+:root[data-theme='light'] .yca-route-label {
+  color: var(--yca-route-light, inherit);
+}
 .yca-metadata-edit > .yca-metadata-control {
   flex: 1 1 0%;
 }

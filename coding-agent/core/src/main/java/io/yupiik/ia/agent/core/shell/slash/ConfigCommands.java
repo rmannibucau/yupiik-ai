@@ -16,6 +16,8 @@
 package io.yupiik.ia.agent.core.shell.slash;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.acp.AcpDelegate;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
@@ -29,7 +31,6 @@ import io.yupiik.ia.agent.core.configuration.SecretRedactionMode;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatRoutes;
-import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.CodexLoginService;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
@@ -40,6 +41,7 @@ import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -109,8 +111,14 @@ public class ConfigCommands implements SlashCommandSet {
     public List<SlashCommand> commands() {
         return List.of(
                 SlashCommand.of(
-                        new SlashCommandSpec("/mode", "plan|build", "switch the agent working mode", SlashGroup.CONFIG),
-                        List.of("build", "plan"),
+                        new SlashCommandSpec(
+                                "/mode",
+                                "[mode]",
+                                "switch the agent mode or show the ACP peer's modes",
+                                SlashGroup.CONFIG),
+                        (arg, token, env) -> env.acpSelected()
+                                ? AcpShell.completeControl("mode", arg, token, env)
+                                : ArgCompletion.fuzzyResult("option", List.of("build", "plan"), token),
                         SlashAction.sync(this::mode)),
                 SlashCommand.of(
                         new SlashCommandSpec(
@@ -118,9 +126,12 @@ public class ConfigCommands implements SlashCommandSet {
                                 "[name] [variant] [temperature] [topK] [topP] | [temp=..] [top_k=..] [top_p=..]"
                                         + " [refresh=true|false]",
                                 "show or switch the model, optionally a named variant and in-memory sampling overrides;"
-                                        + " refresh=true refreshes the provider model catalog",
+                                        + " refresh=true refreshes the native provider model catalog",
                                 SlashGroup.CONFIG),
                         (arg, token, env) -> {
+                            if (env.acpSelected()) {
+                                return AcpShell.completeControl("model", arg, token, env);
+                            }
                             if (token != null && token.toLowerCase(Locale.ROOT).startsWith("refresh=")) {
                                 return ArgCompletion.fuzzyResult(
                                         "option", List.of("refresh=true", "refresh=false"), token);
@@ -144,9 +155,11 @@ public class ConfigCommands implements SlashCommandSet {
                         new SlashCommandSpec(
                                 "/variant",
                                 "[name]",
-                                "show the current model's variants or switch the variant",
+                                "show or switch the model variant (reasoning level for ACP)",
                                 SlashGroup.CONFIG),
-                        (arg, token, env) -> ArgCompletion.fuzzyResult("variant", env.variants(), token),
+                        (arg, token, env) -> env.acpSelected()
+                                ? AcpShell.completeControl("variant", arg, token, env)
+                                : ArgCompletion.fuzzyResult("variant", env.variants(), token),
                         this::variant),
                 SlashCommand.of(
                         new SlashCommandSpec("/provider", "[id]", "show or switch the provider", SlashGroup.CONFIG),
@@ -154,8 +167,12 @@ public class ConfigCommands implements SlashCommandSet {
                         this::provider),
                 SlashCommand.of(
                         new SlashCommandSpec(
-                                "/agent", "[name]", "show or set the active custom agent", SlashGroup.CONFIG),
-                        ArgCompletion.from("agent", ArgCompletion.Env::agents),
+                                "/agent",
+                                "[name]",
+                                "select a custom agent or review its instructions for ACP",
+                                SlashGroup.CONFIG),
+                        ArgCompletion.wholeArgument(
+                                "agent", env -> env.acpSelected() ? acpAgentNames(env.workdir()) : env.agents()),
                         this::agent),
                 SlashCommand.of(
                         new SlashCommandSpec(
@@ -553,44 +570,36 @@ public class ConfigCommands implements SlashCommandSet {
     }
 
     private CompletionStage<ShellOutcome> provider(final String arg, final ShellEnv env) {
-        final var settings = env.session().chatSettings();
-        if (!arg.isBlank()) {
-            final var updated = agentSessionService.setProvider(arg, settings);
-            env.session().runtime().updateChatSettings(updated, env.io().settingsUpdateCancellation());
-            // an explicit /provider on an already-active provider is a no-op for updateChatSettings
-            // (no provider change, hence no quota push): force the live attach + push so the TUI/web
-            // gauge still shows usage immediately, also before the first turn
-            if (sameProvider(settings, updated)) {
-                env.session().runtime().refreshUsage();
-            }
-            final var effective = updated.providerId() == null
-                    ? (agentSessionService.lastProviderId() == null ? arg : agentSessionService.lastProviderId())
-                    : updated.providerId();
-            return CompletableFuture.completedStage(autoLoginCodex(effective, env));
+        if (env.session().busy()) {
+            return CompletableFuture.completedStage(
+                    ShellOutcome.error("Cannot switch providers while a turn is pending"));
         }
-        final var ids = providerManager.providers().stream().map(p -> p.id()).toList();
-        return env.io().pick("provider", ids).thenApply(selected -> {
-            if (selected.isEmpty()) {
-                return ShellOutcome.status("provider picker cancelled");
-            }
-            final var updated = agentSessionService.setProvider(selected.get(), settings);
-            env.session().runtime().updateChatSettings(updated, env.io().settingsUpdateCancellation());
-            if (sameProvider(settings, updated)) {
-                env.session().runtime().refreshUsage();
-            }
-            final var effective = updated.providerId() == null ? selected.get() : updated.providerId();
-            return autoLoginCodex(effective, env);
-        });
+        if (!arg.isBlank()) {
+            return CompletableFuture.completedStage(selectProvider(arg, env));
+        }
+        final var ids = CompletionSources.providersOf(agentSessionService, providerManager);
+        return env.io()
+                .pick(
+                        "provider (current: "
+                                + AcpShell.providerLabel(env.session().runtime()) + ")",
+                        ids)
+                .thenApply(selected -> selected.filter(ids::contains)
+                        .map(id -> selectProvider(id, env))
+                        .orElseGet(() -> ShellOutcome.status("provider picker cancelled")));
     }
 
-    /** True when the effective provider id is identical between two selections (blank = process default). */
-    private static boolean sameProvider(final ChatSettings before, final ChatSettings after) {
-        return normalizeProvider(before == null ? null : before.providerId())
-                .equals(normalizeProvider(after == null ? null : after.providerId()));
-    }
-
-    private static String normalizeProvider(final String id) {
-        return id == null || id.isBlank() ? "" : id.strip().toLowerCase(Locale.ROOT);
+    private ShellOutcome selectProvider(final String id, final ShellEnv env) {
+        final var runtime = env.session().runtime();
+        if (env.session().busy()
+                || !agentSessionService.selectProvider(runtime, id, env.io().settingsUpdateCancellation())) {
+            return ShellOutcome.error("Provider not selected: " + id + " (unavailable, busy or cancelled)");
+        }
+        if (runtime.acpSelected()) {
+            return ShellOutcome.status("provider: " + AcpShell.providerLabel(runtime) + " - same conversation; "
+                    + "this agent runs as you and controls its tools. Review prior context before sharing.");
+        }
+        runtime.refreshUsage();
+        return autoLoginCodex(runtime.effectiveProviderId(), env);
     }
 
     /**
@@ -600,7 +609,7 @@ public class ConfigCommands implements SlashCommandSet {
      * provider auto-authenticates instead of failing the model fetch.
      */
     private ShellOutcome autoLoginCodex(final String effectiveProvider, final ShellEnv env) {
-        final var provider = providerManager.provider(effectiveProvider);
+        final var provider = providerManager == null ? null : providerManager.provider(effectiveProvider);
         final boolean codex = provider != null
                 && (provider.api() == ApiFlavor.CODEX
                         || ChatRoutes.detectFlavor(provider.baseUrl()) == ApiFlavor.CODEX);
@@ -625,10 +634,34 @@ public class ConfigCommands implements SlashCommandSet {
     }
 
     private CompletionStage<ShellOutcome> agent(final String arg, final ShellEnv env) {
+        final var runtime = env.session().runtime();
+        agentProvider
+                .warnings(runtime.workdir())
+                .forEach((name, warnings) -> warnings.forEach(warning ->
+                        env.frontend().notice(AgentEvent.Notice.Level.WARN, "Agent " + name + ": " + warning)));
+        if (AcpShell.selected(runtime)) {
+            if (env.session().busy()) {
+                return AcpShell.done(ShellOutcome.error("Cannot stage instructions while a turn is pending"));
+            }
+            final var delegate = runtime.acpDelegate();
+            delegate.instructions(null);
+            if (!arg.isBlank()) {
+                return previewAgent(arg, env, delegate);
+            }
+            final var names = acpAgentNames(runtime.workdir());
+            if (names.isEmpty()) {
+                return AcpShell.done(ShellOutcome.status("No unrestricted local agents available for ACP"));
+            }
+            return env.io()
+                    .pick("Local agent (instructions only)", names)
+                    .thenCompose(choice -> choice.filter(names::contains)
+                            .map(name -> previewAgent(name, env, delegate))
+                            .orElseGet(() -> AcpShell.done(ShellOutcome.status("Agent picker cancelled"))));
+        }
         if (!arg.isBlank()) {
             return CompletableFuture.completedStage(setAgent(arg, env));
         }
-        final var names = agentProvider.agents().stream()
+        final var names = agentProvider.agents(runtime.workdir()).stream()
                 .map(AgentConfiguration::name)
                 .sorted()
                 .toList();
@@ -639,8 +672,27 @@ public class ConfigCommands implements SlashCommandSet {
                         : setAgent(selected.get(), env));
     }
 
+    private List<String> acpAgentNames(final Path root) {
+        return agentProvider.agents(root).stream()
+                .filter(agent -> agent.tools() == null)
+                .map(AgentConfiguration::name)
+                .filter(AcpShell::safeId)
+                .sorted()
+                .toList();
+    }
+
+    private CompletionStage<ShellOutcome> previewAgent(
+            final String name, final ShellEnv env, final AcpDelegate delegate) {
+        final var agent = agentProvider.byName(name, env.session().runtime().workdir());
+        if (agent == null || agent.tools() != null) {
+            return AcpShell.done(ShellOutcome.error("Unknown or restricted agent: " + name));
+        }
+        return AcpShell.preview(env, delegate, "local agent " + name, agentProvider.resolvePrompt(agent));
+    }
+
     private ShellOutcome setAgent(final String arg, final ShellEnv env) {
-        final var name = agentSessionService.setAgent(arg);
+        final var name =
+                agentSessionService.setAgent(arg, env.session().runtime().workdir());
         if (name == null) {
             return ShellOutcome.error("unknown agent: " + arg);
         }

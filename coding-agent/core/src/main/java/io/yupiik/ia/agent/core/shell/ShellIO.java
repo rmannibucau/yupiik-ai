@@ -99,6 +99,11 @@ public interface ShellIO {
      */
     CompletionStage<Optional<String>> pick(String title, List<String> options);
 
+    /** ACP owns notifications and lifetime for this interaction; the frontend only presents it. */
+    default CompletionStage<Optional<String>> pickForAcp(final String title, final List<String> options) {
+        return pick(title, options);
+    }
+
     /**
      * Selects one option among {@code options} with an explicit page size.
      * <p>

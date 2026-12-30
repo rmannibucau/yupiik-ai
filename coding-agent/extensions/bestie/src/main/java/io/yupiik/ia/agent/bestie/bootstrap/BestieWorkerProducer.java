@@ -279,8 +279,9 @@ public class BestieWorkerProducer {
             final SubagentRunner runner,
             final SessionStore store,
             final SnapshotStore snapshots,
-            final AgentProvider agents,
             final AgentModelResolver models) {
+        // Keep discovery and spawn admission on the same owner-configured catalog.
+        final var agents = new AgentProvider(configuration);
         require(qualifications.size() <= 1, "ambiguous worker route qualification");
         return new BestieWorkerComposition(
                 sessions,
@@ -294,7 +295,7 @@ public class BestieWorkerProducer {
                             // into trusted child control, and never add tools missing from discovery.
                             if (childControlIdentity(tool, SpawnSubagentTool.class)) {
                                 return (EmbeddedTool) new SpawnSubagentTool(
-                                        subagents, runner, store, snapshots, configuration, providers, models);
+                                        subagents, runner, store, snapshots, configuration, providers, models, agents);
                             }
                             if (childControlIdentity(tool, CheckSubagentsTool.class)) {
                                 return new CheckSubagentsTool(subagents, mapper);

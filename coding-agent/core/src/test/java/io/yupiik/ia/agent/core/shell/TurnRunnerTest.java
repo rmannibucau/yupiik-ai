@@ -25,12 +25,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.acp.ScriptedAcpPeer;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.event.EventSender;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.CodexLoginService;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -40,12 +42,17 @@ import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
+import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
 import io.yupiik.llm.client.codex.model.CodexTokenStore;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -61,7 +68,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-@FusionSupport(modules = ConfigurationTestModule.class)
+@FusionSupport(modules = TurnRunnerTest.AcpModule.class)
 class TurnRunnerTest {
     @Fusion
     private CodingAgentConfiguration configuration;
@@ -69,7 +76,180 @@ class TurnRunnerTest {
     @TempDir
     private static Path testWorkdir;
 
+    @TempDir
+    private static Path acpFixture;
+
     private static final ExecutorService EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
+
+    public static class AcpModule extends ConfigurationTestModule {
+        public AcpModule() {
+            super(Map.of(
+                    "yca.storageHome",
+                    acpFixture.resolve("storage").toString(),
+                    "yca.acp.clients.length",
+                    "2",
+                    "yca.acp.clients.0.id",
+                    "peer",
+                    "yca.acp.clients.0.argv",
+                    String.join(",", peerCommand(acpTrace(), "normal")),
+                    "yca.acp.clients.1.id",
+                    "auth-peer",
+                    "yca.acp.clients.1.argv",
+                    String.join(",", peerCommand(authTrace(), "auth-required"))));
+        }
+    }
+
+    private static List<String> peerCommand(final Path trace, final String scenario) {
+        return List.of(
+                ProcessHandle.current().info().command().orElseThrow(),
+                "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                ScriptedAcpPeer.class.getName(),
+                trace.toString(),
+                scenario);
+    }
+
+    private static Path acpTrace() {
+        return acpFixture.resolve("peer.jsonl");
+    }
+
+    private static Path authTrace() {
+        return acpFixture.resolve("auth-peer.jsonl");
+    }
+
+    @Test
+    void reportsSessionSetupAuthRejectionAsASafeTerminalError(
+            @TempDir final Path root, @Fusion final AgentSessionService service, @Fusion final SessionStore store)
+            throws Exception {
+        final var id = store.create();
+        final var events = new ArrayList<AgentEvent>();
+        final var loop = new RecordingLoop();
+        final var runtime = new SessionRuntime(
+                loop,
+                new PermissionService(configuration, root),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                id,
+                root,
+                new DisabledSandbox(root),
+                null,
+                null,
+                new EventSender(null) {
+                    @Override
+                    public <T> void emit(final T event) {
+                        if (event instanceof AgentEvent agentEvent) {
+                            events.add(agentEvent);
+                        }
+                    }
+                });
+        try {
+            final var frontend = new RecordingFrontend();
+            final var session = new ShellSession().sessionId(id).runtime(runtime);
+            final var env = new ShellEnv(frontend, new FixedIo(true), session, null);
+            final var runner = new TurnRunner(null, EXECUTOR, service);
+            assertTrue(service.selectProvider(runtime, "auth-peer", () -> false));
+            assertFalse(runner.submit(new TurnRunner.TurnRequest(loop, env, id, null, "first", null, () -> false))
+                    .toCompletableFuture()
+                    .get(15, TimeUnit.SECONDS));
+            assertEquals(
+                    List.of(
+                            new AgentEvent.AcpControlsChanged(id, root.toRealPath()),
+                            new AgentEvent.Error(
+                                    "ACP peer rejected the request (JSON-RPC 1001)", id, root.toRealPath())),
+                    events.stream()
+                            .filter(event -> !(event instanceof AgentEvent.UsageUpdated))
+                            .toList());
+            assertEquals(List.of("begin", "end"), frontend.events());
+            assertFalse(session.busy());
+            assertTrue(store.load(id).isEmpty());
+            final var frames = Files.readAllLines(authTrace());
+            assertTrue(frames.stream().anyMatch(line -> line.contains("\"session/new\"")));
+            assertFalse(frames.stream().anyMatch(line -> line.contains("\"session/prompt\"")));
+        } finally {
+            runtime.close();
+        }
+    }
+
+    @Test
+    void delegatesSeparateQueuedTurnsAndParksTheBinding(
+            @TempDir final Path root, @Fusion final AgentSessionService service, @Fusion final SessionStore store)
+            throws Exception {
+        final var trace = acpTrace();
+        final var id = store.create();
+        final var loop = new RecordingLoop();
+        final var runtime = new SessionRuntime(
+                loop,
+                new PermissionService(configuration, root),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                root,
+                new DisabledSandbox(root));
+        final var frontend = new RecordingFrontend();
+        final var session = new ShellSession().sessionId(id).runtime(runtime);
+        final var env = new ShellEnv(frontend, new FixedIo(true), session, null);
+        // Neither the native Maven gate nor native history is available to this runner.
+        final var runner = new TurnRunner(null, EXECUTOR, service);
+        try {
+            assertTrue(service.interactiveProviderIds().contains("peer"));
+            final var nativeSettings = runtime.chatSettings();
+            assertTrue(service.selectProvider(runtime, "peer", () -> false));
+            final var binding = runtime.acpDelegate();
+            assertEquals("peer", runtime.effectiveProviderId());
+            assertSame(nativeSettings, runtime.chatSettings());
+            assertFalse(Files.exists(trace));
+            assertFalse(service.selectProvider(runtime, "missing", () -> false));
+            assertFalse(service.selectProvider(runtime, "default", () -> true));
+            assertSame(binding, runtime.acpDelegate());
+            final var resume = runner.submit(new TurnRunner.TurnRequest(loop, env, id, null, null, null, () -> false));
+            assertThrows(
+                    CompletionException.class,
+                    () -> resume.toCompletableFuture().join());
+            assertFalse(Files.exists(trace));
+
+            final var pending = new ArrayDeque<>(List.of("second", "third"));
+            assertTrue(runner.submit(new TurnRunner.TurnRequest(loop, env, id, null, "first", null, () -> false, () -> {
+                        // The provider stays locked even between separate ACP turns.
+                        assertFalse(service.selectProvider(runtime, "default", () -> false));
+                        return pending.pollFirst();
+                    }))
+                    .toCompletableFuture()
+                    .get(15, TimeUnit.SECONDS));
+            assertEquals(List.of("begin", "end", "begin", "end", "begin", "end"), frontend.events());
+            assertNull(loop.prompt().get());
+            assertNull(loop.resumedSession().get());
+            final var frames = Files.readAllLines(trace);
+            assertEquals(
+                    1,
+                    frames.stream()
+                            .filter(line -> line.contains("\"session/new\""))
+                            .count());
+            final var prompts = frames.stream()
+                    .filter(line -> line.contains("\"session/prompt\""))
+                    .toList();
+            assertEquals(3, prompts.size());
+            assertTrue(prompts.get(0).contains("\"first\""));
+            assertTrue(prompts.get(1).contains("\"second\""));
+            assertTrue(prompts.get(2).contains("\"third\""));
+
+            assertTrue(service.selectProvider(runtime, "default", () -> false));
+            assertFalse(runtime.acpSelected());
+            assertTrue(service.selectProvider(runtime, "peer", () -> false));
+            assertSame(binding, runtime.acpDelegate());
+        } finally {
+            runtime.close();
+        }
+        assertFalse(runtime.acpSelected());
+        assertFalse(service.selectProvider(runtime, "peer", () -> false));
+    }
 
     @Test
     void runsThePromptThroughBeginAndEndTurn() {

@@ -49,7 +49,7 @@ class ShellInputRoutingTest {
                 "/tmp/file\n/model")) {
             assertEquals(
                     ShellInputRouting.Decision.PROMPT,
-                    ShellInputRouting.resolve(input, registry, null)
+                    ShellInputRouting.resolve(input, registry, (ShellIO) null)
                             .toCompletableFuture()
                             .join(),
                     input);
@@ -57,7 +57,7 @@ class ShellInputRoutingTest {
         for (final var input : List.of("/model", "/MODEL /some/path", "/model\t/foo/bar\nmore", "/help")) {
             assertEquals(
                     ShellInputRouting.Decision.COMMAND,
-                    ShellInputRouting.resolve(input, registry, null)
+                    ShellInputRouting.resolve(input, registry, (ShellIO) null)
                             .toCompletableFuture()
                             .join(),
                     input);

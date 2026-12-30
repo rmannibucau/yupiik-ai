@@ -34,8 +34,8 @@ class WebInvocationHistoryTest {
         final var store = new InMemorySessionStore(Clock.systemUTC());
         final var session = store.create();
         store.append(session, SessionEntry.of(1, "user", "question", null, null));
-        final var manager =
-                new WebSessionManager(null, null, null, null, null, store, null, null, mapper, null, null, null, null);
+        final var manager = new WebSessionManager(
+                null, null, null, null, null, store, null, null, mapper, null, null, null, null, null);
         final var factory =
                 new SessionRuntimeFactory(
                         new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),

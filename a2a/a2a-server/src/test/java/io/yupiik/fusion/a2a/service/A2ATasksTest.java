@@ -151,7 +151,7 @@ class A2ATasksTest {
         final var task = tasks.create("c-1", null);
 
         // this is what an executor answering a plain message triggers: the task must not be observable at all
-        tasks.forget(task.id());
+        new A2ATasks$FusionSubclass(() -> tasks).forget(task.id());
         assertTrue(tasks.find(task.id()).isEmpty());
 
         tasks.forget(null); // and it tolerates having nothing to forget

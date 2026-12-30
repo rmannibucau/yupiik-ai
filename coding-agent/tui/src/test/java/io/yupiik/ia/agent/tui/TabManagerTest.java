@@ -39,6 +39,16 @@ class TabManagerTest {
     }
 
     @Test
+    void refreshStatusMarksBothTheChangedAndVisibleTabsDirty() {
+        seed();
+        s1.dirty = false;
+        s3.dirty = false;
+        new TabManager$FusionSubclass(() -> manager).refreshStatus(s1);
+        assertTrue(s1.dirty);
+        assertTrue(s3.dirty);
+    }
+
+    @Test
     void addMakesTabActive() {
         manager.add(s1);
         assertSame(s1, manager.active());

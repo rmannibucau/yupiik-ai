@@ -235,7 +235,7 @@ public abstract class AgentLoopSandbox implements Sandbox {
                         workdir,
                         new DisabledSandbox(workdir));
                 try {
-                    final var answer = loop.run(prompt, "build", sessionId, List.of(), () -> false);
+                    final var answer = loop.run(prompt, null, sessionId, List.of(), () -> false);
                     assertEquals(
                             scenario.answer(),
                             answer,
@@ -309,7 +309,9 @@ public abstract class AgentLoopSandbox implements Sandbox {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     @Override

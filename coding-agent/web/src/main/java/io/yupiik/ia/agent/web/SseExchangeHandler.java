@@ -28,6 +28,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -59,7 +60,7 @@ public class SseExchangeHandler implements Endpoint {
 
     private final SseBroker broker;
     private final Function<String, List<WebEventDto>> snapshotSource;
-    private final BiConsumer<String, SseBroker.SseSubscription> subscriptionRegistrar;
+    private final SnapshotRegistrar subscriptionRegistrar;
     private final int windowBlocks;
 
     /**
@@ -77,6 +78,23 @@ public class SseExchangeHandler implements Endpoint {
             final Function<String, List<WebEventDto>> snapshotSource,
             final int windowBlocks,
             final BiConsumer<String, SseBroker.SseSubscription> subscriptionRegistrar) {
+        this(broker, snapshotSource, windowBlocks, (id, subscription, seed) -> {
+            seed.accept(List.of());
+            subscriptionRegistrar.accept(id, subscription);
+        });
+    }
+
+    @FunctionalInterface
+    interface SnapshotRegistrar {
+        /** Seeds the connection before registering it for live publication. */
+        void subscribe(String sessionId, SseBroker.SseSubscription subscription, Consumer<List<WebEventDto>> seed);
+    }
+
+    SseExchangeHandler(
+            final SseBroker broker,
+            final Function<String, List<WebEventDto>> snapshotSource,
+            final int windowBlocks,
+            final SnapshotRegistrar subscriptionRegistrar) {
         this.broker = broker;
         this.snapshotSource = snapshotSource;
         this.subscriptionRegistrar = subscriptionRegistrar;
@@ -106,10 +124,14 @@ public class SseExchangeHandler implements Endpoint {
                 .build());
     }
 
-    private sealed interface SnapshotPayload permits Snapshot, FailedSnapshot {}
+    private sealed interface SnapshotPayload permits Snapshot, LiveSnapshot, FailedSnapshot {}
 
     @JsonModel
     record Snapshot(List<WebEventDto> events, int total) implements SnapshotPayload {}
+
+    @JsonModel
+    record LiveSnapshot(List<WebEventDto> events, int total, List<WebEventDto> acpToolEvents)
+            implements SnapshotPayload {}
 
     @JsonModel
     record FailedSnapshot(List<WebEventDto> events, int total, String snapshotError) implements SnapshotPayload {}
@@ -265,8 +287,13 @@ public class SseExchangeHandler implements Endpoint {
             // failure it logs loudly and returns an empty snapshot, so the exchange is always seeded and
             // can never be left open-but-silent (which surfaced to the browser as an endless "Loading
             // conversation…" when the snapshot generation threw after onSubscribe).
-            subscription.push(broker.snapshotFrame(snapshotPayload(sessionId)));
-            subscriptionRegistrar.accept(sessionId, subscription);
+            final var persisted = snapshotPayload(sessionId);
+            subscriptionRegistrar.subscribe(sessionId, subscription, tools -> {
+                final var snapshot = persisted instanceof Snapshot tail && !tools.isEmpty()
+                        ? new LiveSnapshot(tail.events(), tail.total(), tools)
+                        : persisted;
+                subscription.push(broker.snapshotFrame(snapshot));
+            });
         }
 
         /** Builds the tail-first snapshot payload: the last {@code windowBlocks} events plus a cursor hint. */

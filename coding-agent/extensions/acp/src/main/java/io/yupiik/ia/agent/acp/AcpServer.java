@@ -582,11 +582,15 @@ public class AcpServer {
             final ChatSettings selection;
             try {
                 preset = id == null ? null : store.metadata(id);
-                selection = preset == null ? options.pin(settings) : options.restore(preset);
             } catch (final RuntimeException invalid) {
                 throw new AcpSessionOptions.InvalidStoredSelectionException();
             }
             final var setup = options.setup(raw, preset);
+            try {
+                selection = preset == null ? options.pin(settings) : options.restore(preset, setup.cwd());
+            } catch (final RuntimeException invalid) {
+                throw new AcpSessionOptions.InvalidStoredSelectionException();
+            }
             if (!setup.additionalDirectories().isEmpty() || setup.systemPrompt() != null) {
                 factory.validateSessionContext(
                         selection, setup.cwd(), setup.additionalDirectories(), setup.systemPrompt());

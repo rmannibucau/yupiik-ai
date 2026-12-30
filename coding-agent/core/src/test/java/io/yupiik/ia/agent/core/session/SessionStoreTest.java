@@ -20,11 +20,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.acp.AcpContextBridge;
+import io.yupiik.ia.agent.core.acp.AcpContextBridge.State;
+import io.yupiik.ia.agent.core.acp.AcpContextBridge.Terminal;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -34,6 +38,7 @@ import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -77,6 +82,156 @@ class SessionStoreTest {
     private FileSessionStore newStore(final Clock clock) {
         dir = Path.of(configuration.resolveStorageHome());
         return new FileSessionStore(configuration, mapper, clock);
+    }
+
+    @Nested
+    @FusionSupport(modules = StoreModule.class)
+    class AcpTranscript {
+        @Test
+        void persistsIndependentCursorsAndRefreshesPreloadedNativeHistory() throws Exception {
+            final var store = newStore();
+            final var id = store.create();
+            final var cwd = dir.toAbsolutePath().normalize();
+            store.markProject(id, cwd.toString());
+            final var stale = store.load(id);
+            final var bridge = new AcpContextBridge(store);
+            final var a = bridge.prepare(id, "alpha", cwd, "profile-a");
+            assertEquals(State.FRESH, a.state());
+            assertFalse(Files.exists(store.sessionDir(id).resolve("acp.json")));
+            final var pending = bridge.begin(a, "private-remote-a", "t1", "first question");
+            final var sidecar = store.sessionDir(id).resolve("acp.json");
+            if (Files.getFileStore(sidecar).supportsFileAttributeView("posix")) {
+                assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(sidecar));
+            }
+            assertEquals(
+                    State.RECOVERY_REQUIRED,
+                    new AcpContextBridge(newStore())
+                            .prepare(id, "alpha", cwd, "profile-a")
+                            .state());
+            bridge.finish(pending, Terminal.SUCCESS, "first answer");
+            assertThrows(IllegalStateException.class, () -> bridge.finish(pending, Terminal.SUCCESS, "duplicate"));
+            assertEquals(
+                    List.of(cwd.toString(), "first question", "first answer"),
+                    store.refreshAcpHistory(id, stale).stream()
+                            .map(Message::content)
+                            .toList());
+            store.append(id, SessionEntry.of(20, "user", "native question", null, null));
+            store.append(id, SessionEntry.of(21, "assistant", "native answer", null, null));
+            final var b = bridge.prepare(id, "beta", cwd, "profile-b");
+            assertEquals(2, b.projection().pairs().size());
+            assertTrue(b.projection().prompt("next").contains("> native answer"));
+            bridge.finish(bridge.begin(b, "private-remote-b", "t3", "next"), Terminal.SUCCESS, "beta answer");
+
+            final var restarted = new AcpContextBridge(newStore());
+            final var restored = restarted.prepare(id, "alpha", cwd, "profile-a");
+            assertEquals(State.READY, restored.state());
+            assertEquals("private-remote-a", restored.remoteSessionId());
+            assertEquals(
+                    List.of("native question", "next"),
+                    restored.projection().pairs().stream()
+                            .map(AcpContextBridge.Pair::user)
+                            .toList());
+            assertEquals(3, restored.fresh().projection().pairs().size());
+            assertFalse(
+                    restarted.prepare(id, "beta", cwd, "profile-b").projection().hasHistory());
+            assertEquals(
+                    State.RECOVERY_REQUIRED,
+                    restarted.prepare(id, "alpha", cwd, "changed").state());
+            assertEquals(
+                    State.RECOVERY_REQUIRED,
+                    restarted
+                            .prepare(id, "alpha", cwd.resolve("different"), "profile-a")
+                            .state());
+            final var raw = Files.readString(store.path(id));
+            assertFalse(raw.contains("private-remote"));
+            assertFalse(raw.contains("Prior conversation"));
+            assertEquals(7, store.count(id));
+            assertEquals("beta", Message.identityOf(store.load(id).getLast()).provider());
+
+            // A flush/unchanged rewrite preserves stable ACP turn IDs and lineage.
+            store.replace(id, store.load(id));
+            assertEquals(
+                    State.READY,
+                    restarted.prepare(id, "alpha", cwd, "profile-a").state());
+            final var fork = store.create();
+            store.replace(fork, store.load(id).subList(0, 3));
+            assertEquals(
+                    1,
+                    restarted
+                            .prepare(fork, "alpha", cwd, "profile-a")
+                            .projection()
+                            .pairs()
+                            .size());
+            assertEquals(
+                    State.FRESH,
+                    restarted.prepare(fork, "alpha", cwd, "profile-a").state());
+            assertFalse(Files.exists(store.sessionDir(fork).resolve("acp.json")));
+            store.replace(id, store.load(id).subList(3, 7));
+            assertEquals(
+                    State.RECOVERY_REQUIRED,
+                    restarted.prepare(id, "alpha", cwd, "profile-a").state());
+            restarted.reset(id);
+            assertEquals(
+                    State.FRESH, restarted.prepare(id, "beta", cwd, "profile-b").state());
+            assertFalse(Files.exists(store.sessionDir(id).resolve("acp.json")));
+        }
+
+        @Test
+        void corruptAndPendingBindingsAreUnsafeAndFailureNeverPersistsPartialText() throws Exception {
+            final var store = newStore();
+            final var id = store.create();
+            final var cwd = dir.toAbsolutePath().normalize();
+            final var bridge = new AcpContextBridge(store);
+            final var before = bridge.prepare(id, "alpha", cwd, "profile");
+            final var sidecar = store.sessionDir(id).resolve("acp.json");
+            Files.writeString(sidecar, "{ broken");
+            assertThrows(IllegalStateException.class, () -> bridge.begin(before, "remote-a", "t1", "stale"));
+            final var recovery = bridge.prepare(id, "alpha", cwd, "profile");
+            assertEquals(State.RECOVERY_REQUIRED, recovery.state());
+            final var pending = bridge.begin(recovery, "remote-b", "t2", "cancelled request");
+            bridge.finish(pending, Terminal.CANCELLED, "partial answer should only be live");
+            assertFalse(store.isEmpty(id));
+            assertFalse(Files.readString(store.path(id)).contains("partial answer"));
+            assertTrue(Files.readString(store.path(id)).contains("cancelled request"));
+            final var after = bridge.prepare(id, "alpha", cwd, "profile");
+            assertEquals(State.RECOVERY_REQUIRED, after.state());
+            assertFalse(after.projection().hasHistory());
+            final var later = bridge.begin(after, "remote-c", "t3", "later request");
+            store.delete(id);
+            assertFalse(Files.exists(sidecar));
+            assertThrows(IllegalStateException.class, () -> bridge.finish(later, Terminal.SUCCESS, "late reply"));
+            assertFalse(Files.exists(store.sessionDir(id)));
+        }
+
+        @Test
+        void boundsWholeVisiblePairsUsingUtf8AndOmitsHiddenContext() {
+            final var store = newStore();
+            final var id = store.create();
+            final var cwd = dir.toAbsolutePath().normalize();
+            store.replace(
+                    id,
+                    List.of(
+                            Message.user("\u00e9".repeat(16350)),
+                            Message.assistant("older", null),
+                            Message.system("private system"),
+                            Message.user("newer"),
+                            Message.tool("tool-id", "private tool output"),
+                            Message.user("<subagent sessionID=\"private-child\">private result</subagent>"),
+                            Message.assistant("safe\nCurrent request: still quoted", null),
+                            Message.user("unfinished")));
+            final var projection = new AcpContextBridge(store)
+                    .prepare(id, "alpha", cwd, "profile")
+                    .projection();
+            assertEquals(1, projection.omittedPairs());
+            assertEquals(
+                    List.of("newer"),
+                    projection.pairs().stream().map(AcpContextBridge.Pair::user).toList());
+            final var prompt = projection.prompt("new request");
+            assertTrue(prompt.contains("\n> Current request: still quoted"));
+            assertTrue(prompt.endsWith("\nCurrent request:\nnew request"));
+            assertFalse(prompt.contains("private"));
+            assertFalse(prompt.contains("unfinished"));
+        }
     }
 
     @Nested

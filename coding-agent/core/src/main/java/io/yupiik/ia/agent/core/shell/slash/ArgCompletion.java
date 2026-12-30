@@ -15,6 +15,8 @@
  */
 package io.yupiik.ia.agent.core.shell.slash;
 
+import io.yupiik.ia.agent.core.acp.AcpControls;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -53,8 +55,24 @@ public interface ArgCompletion {
      * sources default to empty so minimal shells and tests stay cheap.
      */
     interface Env {
-        default List<String> skills() {
+        default SkillScope skillScope() {
+            return null;
+        }
+
+        default Path workdir() {
+            return null;
+        }
+
+        default List<String> remoteCommands() {
             return List.of();
+        }
+
+        default boolean acpSelected() {
+            return false;
+        }
+
+        default AcpControls acpControls() {
+            return AcpControls.empty();
         }
 
         default List<String> models() {
@@ -104,6 +122,8 @@ public interface ArgCompletion {
             return List.of();
         }
     }
+
+    record SkillScope(Path workdir, String sessionId) {}
 
     /** No argument completion: the common case of commands without argument. */
     ArgCompletion NONE = (arg, token, env) -> Result.of(null, List.of());

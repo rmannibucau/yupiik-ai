@@ -465,6 +465,8 @@ class ToolDiagnosticIsolationTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 }

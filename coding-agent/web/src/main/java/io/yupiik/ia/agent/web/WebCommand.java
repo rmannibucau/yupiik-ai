@@ -101,6 +101,8 @@ public class WebCommand implements Runnable, AutoCloseable {
                 }
                 customization.ifPresent(it -> it.validate(conf));
                 sessionManager.sandboxOverride(conf.sandbox());
+                final var bindHost = bindHost(conf.host());
+                sessionManager.loopbackBind(bindHost.loopback());
                 mcpManager.start();
                 // publish the sessions the user asked to restore OOTB; the frontend reads them (sessions.restore)
                 // on boot and opens a tab for each, so `yca web --session a --session b` restores those tabs.
@@ -108,7 +110,10 @@ public class WebCommand implements Runnable, AutoCloseable {
                 final var endpoints = new ArrayList<Endpoint>(List.of(
                         new JsonRpcEndpoint(jsonRpc, mapper, "/api/rpc", true),
                         new SseExchangeHandler(
-                                broker, sessionManager::snapshotFor, conf.windowBlocks(), sessionManager::subscribe),
+                                broker,
+                                sessionManager::snapshotFor,
+                                conf.windowBlocks(),
+                                sessionManager::subscribeWithSnapshot),
                         new StaticAssetsExchangeHandler(conf.host())));
                 customization.ifPresent(it -> endpoints.addAll(it.endpoints()));
                 // when access logging is enabled the logger becomes the single dispatcher in front of the
@@ -123,17 +128,15 @@ public class WebCommand implements Runnable, AutoCloseable {
                                         .orElse(true)))
                         : List.of(dispatcher);
                 http = new JreHttpServer(
-                        new JreHttpServerConfiguration(conf.host(), conf.port(), conf.virtualThreads()), served);
+                        new JreHttpServerConfiguration(bindHost.host(), conf.port(), conf.virtualThreads()), served);
                 this.server = http;
                 http.start();
 
                 startPing();
                 if (conf.openBrowser()) {
-                    openBrowser("http://" + http.configuration().host() + ":" + http.port() + "/");
+                    openBrowser("http://" + conf.host() + ":" + http.port() + "/");
                 }
-                stdout.stream()
-                        .println("web UI listening on http://"
-                                + http.configuration().host() + ":" + http.port() + "/");
+                stdout.stream().println("web UI listening on http://" + conf.host() + ":" + http.port() + "/");
                 // The web command must unblock its own await() on shutdown. CliAwaiter creates the command
                 // instance via its own try-with-resources Instance (not a container-managed bean), so the
                 // container closure triggered by fusion.launcher.useHook does not reach this instance: only
@@ -166,6 +169,23 @@ public class WebCommand implements Runnable, AutoCloseable {
             close();
         }
     }
+
+    static BindHost bindHost(final String host) {
+        if (host != null && !host.isBlank()) {
+            try {
+                final var address = java.net.InetAddress.getByName(host);
+                if (address.isLoopbackAddress()) {
+                    // Pin the checked address so a second hostname resolution cannot change the bind.
+                    return new BindHost(address.getHostAddress(), true);
+                }
+            } catch (final java.net.UnknownHostException ignored) {
+                // Let the server report bind errors; ACP is disabled unless the bind is known loopback.
+            }
+        }
+        return new BindHost(host, false);
+    }
+
+    record BindHost(String host, boolean loopback) {}
 
     private void startPing() {
         ping = scheduler.scheduleAtFixedRate(

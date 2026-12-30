@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.shell.slash;
 
+import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellIO;
 import java.util.Comparator;
 import java.util.List;
@@ -36,6 +37,16 @@ public final class ShellInputRouting {
         COMMAND,
         CORRECT,
         CANCEL
+    }
+
+    public static CompletionStage<Decision> resolve(
+            final String text, final SlashRegistry registry, final ShellEnv env) {
+        final var error = AcpShell.remoteCommandError(env.session().runtime(), text);
+        if (error != null) {
+            env.frontend().status(error);
+            return CompletableFuture.completedStage(Decision.CANCEL);
+        }
+        return resolve(text, registry, env.io());
     }
 
     public static CompletionStage<Decision> resolve(final String text, final SlashRegistry registry, final ShellIO io) {

@@ -253,7 +253,15 @@ class ConfigurationJsonSchemaGeneratorTest {
             for (final var json : new String[] {
                 "{\"provider\":{\"api\":\"auto\",\"model\":\"audit\"},\"mode\":\"plan\"}",
                 "{\"yca\":{\"provider\":{\"api\":\"AUTO\"}},\"$inherit\":true}",
-                "{\"$inherit\":false,\"yca\":{\"memory\":{\"maxRatio\":0.2}}}"
+                "{\"$inherit\":false,\"yca\":{\"memory\":{\"maxRatio\":0.2}}}",
+                """
+                {"acp":{"clients":[{"id":"peer","argv":["/usr/bin/peer"],
+                  "environment":{"inherit":["TOKEN"],"set":"CODEX_PATH=/tools/codex"}}]}}
+                """,
+                """
+                {"acp":{"clients":[{"id":"peer","argv":["/usr/bin/peer"],
+                  "environment":{"set":{"$asList":true,"CODEX_PATH":"/tools/codex"}}}]}}
+                """
             }) {
                 final var errors = validator.validate(json, InputFormat.JSON);
                 assertTrue(errors.isEmpty(), () -> json + "\n" + errors);
@@ -269,6 +277,18 @@ class ConfigurationJsonSchemaGeneratorTest {
             assertFalse(validator
                     .validate("{\"$inherit\":\"true\"}", InputFormat.JSON)
                     .isEmpty());
+            for (final var invalid : List.of(
+                    "\"env\":[\"TOKEN\"]",
+                    "\"environment\":{\"set\":{\"CODEX_PATH\":\"/tools/codex\"}}",
+                    "\"environment\":{\"set\":{\"$asList\":true,\"CODEX_PATH\":false}}")) {
+                assertFalse(
+                        validator
+                                .validate("""
+                        {"acp":{"clients":[{"id":"peer","argv":["/usr/bin/peer"],%s}]}}
+                        """.formatted(invalid), InputFormat.JSON)
+                                .isEmpty(),
+                        invalid);
+            }
             final var page = Files.readString(Path.of("src/main/minisite/content/coding-agent/configuration.adoc"));
             final var examples = JSON_BLOCK.matcher(page);
             int validated = 0;

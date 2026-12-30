@@ -85,11 +85,12 @@ public class BestieForegroundProducer {
             final SubagentRunner runner,
             final FileSessionStore store,
             final SnapshotStore snapshots,
-            final AgentProvider agents,
             final AgentModelResolver models,
             final BestieActivityOwners observations,
             final BestieManagement management,
             final BestieManagement.Owner owner) {
+        // Bestie only advertises owner-configured profiles for delegation.
+        final var agents = new AgentProvider(configuration);
         final var resources = new BestieForegroundResources(
                 chatClient,
                 configuration,
@@ -102,7 +103,8 @@ public class BestieForegroundProducer {
                 () -> new BestieScratch(settings.resolve().settings()).createScope(),
                 () -> settings.resolve().settings().execution().foregroundMode(),
                 List.of(
-                        new SpawnSubagentTool(subagents, runner, store, snapshots, configuration, providers, models),
+                        new SpawnSubagentTool(
+                                subagents, runner, store, snapshots, configuration, providers, models, agents),
                         new CheckSubagentsTool(subagents, mapper),
                         new ListSubagentOptionsTool(agents, providers, configuration, mapper, models),
                         new BestieTaskTool(mapper, () -> management, () -> {

@@ -20,6 +20,10 @@ public class PersistentContentSecrets {
             "-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY(?: BLOCK)?-----");
     private final SecretRegistry registry;
 
+    protected PersistentContentSecrets() { // Fusion's lazy application-scoped proxy.
+        registry = null;
+    }
+
     public PersistentContentSecrets(final SecretRegistry registry) {
         this.registry = Objects.requireNonNull(registry);
     }

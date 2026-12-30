@@ -269,28 +269,32 @@ class ChatClientCustomHeaderTest {
                 List.of(
                         new CustomAuthTemplateHelper(),
                         new CustomAuthHeaderOverride(),
-                        new VaultTemplateHelper(new VaultService(
-                                new SensitiveDataVault() {
-                                    @Override
-                                    public byte[] read(final String key) {
-                                        assertEquals("provider-secrets/demo", key);
-                                        return secret.getBytes(StandardCharsets.UTF_8);
-                                    }
-
-                                    @Override
-                                    public void write(final String key, final byte[] value) {
-                                        throw new UnsupportedOperationException();
-                                    }
-
-                                    @Override
-                                    public boolean delete(final String key) {
-                                        throw new UnsupportedOperationException();
-                                    }
-                                },
-                                new SecretRegistry(null, List.of(), null, List.of()),
-                                key -> Optional.empty()))),
+                        new VaultTemplateHelper$FusionSubclass(this::vaultHelper)),
                 null,
                 null);
+    }
+
+    private VaultTemplateHelper vaultHelper() {
+        return new VaultTemplateHelper(new VaultService(
+                new SensitiveDataVault() {
+                    @Override
+                    public byte[] read(final String key) {
+                        assertEquals("provider-secrets/demo", key);
+                        return secret.getBytes(StandardCharsets.UTF_8);
+                    }
+
+                    @Override
+                    public void write(final String key, final byte[] value) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public boolean delete(final String key) {
+                        throw new UnsupportedOperationException();
+                    }
+                },
+                new SecretRegistry(null, List.of(), null, List.of()),
+                key -> Optional.empty()));
     }
 
     @Nested

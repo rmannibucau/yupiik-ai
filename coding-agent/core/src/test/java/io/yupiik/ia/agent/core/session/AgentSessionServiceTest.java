@@ -52,6 +52,8 @@ import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
+import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
 import io.yupiik.ia.agent.core.todo.PlanFileService;
 import io.yupiik.ia.agent.core.todo.PlanTodoSeeder;
 import io.yupiik.ia.agent.core.todo.TodoItem;
@@ -497,6 +499,29 @@ class AgentSessionServiceTest {
     @FusionSupport(modules = SessionModule.class)
     class AgentOverrideResolvesKnownAndKeepsUnknownAndPlainText {
         @Test
+        void routesSelectionOverridesAndCompletionThroughTheSameSessionCatalog(@TempDir final Path directory)
+                throws Exception {
+            final var rootA = Files.createDirectory(directory.resolve("a"));
+            final var rootB = Files.createDirectory(directory.resolve("b"));
+            final var profiles = Files.createDirectories(rootA.resolve(".yca/agents"));
+            Files.writeString(profiles.resolve("local.md"), "---\nname: local\n---\nLocal instructions");
+            final var config = agentsConfig("shared");
+            final var agents = new AgentProvider(config, new FrontmatterParser(), null, null);
+            final var service = service(agents, config);
+
+            assertEquals("local", service.setAgent("local", rootA));
+            assertNull(service.setAgent("local", rootB));
+            assertEquals(
+                    new AgentSessionService.AgentOverride("local", "inspect"),
+                    service.agentOverride("@local inspect", rootA));
+            assertEquals(
+                    new AgentSessionService.AgentOverride(null, "@local inspect"),
+                    service.agentOverride("@local inspect", rootB));
+            assertTrue(CompletionSources.agentsOf(agents, rootA).contains("local"));
+            assertFalse(CompletionSources.agentsOf(agents, rootB).contains("local"));
+        }
+
+        @Test
         void agentOverrideResolvesKnownAndKeepsUnknownAndPlainText() {
             final var service = service(agentProvider("coder"), agentsConfig("coder"));
 
@@ -726,7 +751,9 @@ class AgentSessionServiceTest {
                     baseline.hooks(),
                     baseline.notifications(),
                     baseline.secrets(),
-                    null);
+                    null,
+                    baseline.vault(),
+                    baseline.acp());
             final var memoryStore = new MemoryStore(config);
             final var service =
                     new AgentSessionService(null, null, null, null, memoryStore, null, null, null, config, null);
@@ -792,7 +819,9 @@ class AgentSessionServiceTest {
                     baseline.hooks(),
                     baseline.notifications(),
                     baseline.secrets(),
-                    null);
+                    null,
+                    baseline.vault(),
+                    baseline.acp());
             final var store = new MemoryStore(config);
             Files.createDirectories(store.globalFile().getParent());
             Files.writeString(store.globalFile(), "- shared\n");
@@ -882,7 +911,9 @@ class AgentSessionServiceTest {
                     baseline.hooks(),
                     baseline.notifications(),
                     baseline.secrets(),
-                    null);
+                    null,
+                    baseline.vault(),
+                    baseline.acp());
             final var service = new AgentSessionService(
                     null, null, null, null, new MemoryStore(config), null, null, null, config, null);
             assertEquals("- explicit\n", service.memory(root).project());
@@ -1280,7 +1311,9 @@ class AgentSessionServiceTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private CodingAgentConfiguration agentsConfig(final String... names) {
@@ -1324,7 +1357,9 @@ class AgentSessionServiceTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private AgentProvider agentProvider(final String... names) {

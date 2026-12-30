@@ -16,20 +16,19 @@
 package io.yupiik.ia.agent.core.shell.slash;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.agent.AgentEvent.UsageUpdated.Quota;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
-import io.yupiik.ia.agent.core.usage.CodexUsageSnapshot;
 import io.yupiik.ia.agent.core.usage.QuotaSnapshotStore;
 import java.time.Instant;
 import java.util.List;
 
 /**
  * {@code /usage} slash command: shows the current provider's account usage/rate-limit quota for
- * this session and forces a refresh of the cached snapshot. Available only when the current
- * provider enables the Codex usage quota ({@code capabilities.codex.enableUsage}); otherwise it
- * reports that the provider does not expose usage (read-only, no reset action).
+ * this session. Native Codex providers refresh their quota; ACP providers report the data already
+ * supplied by their peer (without starting or querying it).
  */
 @ApplicationScoped
 public class UsageCommands implements SlashCommandSet {
@@ -51,7 +50,7 @@ public class UsageCommands implements SlashCommandSet {
                 new SlashCommandSpec(
                         "/usage",
                         null,
-                        "show the current provider's account usage/rate-limit quota (forces a refresh; only for providers that enable Codex usage)",
+                        "show the current provider's account usage/rate-limit quota (refreshes native Codex usage; uses reported ACP data)",
                         SlashGroup.INSPECT),
                 SlashAction.sync(this::usage)));
     }
@@ -60,6 +59,17 @@ public class UsageCommands implements SlashCommandSet {
         final var sessionId = env.session() == null ? null : env.session().sessionId();
         if (sessionId == null || sessionId.isBlank()) {
             return ShellOutcome.status("no active session to show usage for");
+        }
+        final var runtime = env.session().runtime();
+        if (AcpShell.selected(runtime)) {
+            final var delegate = runtime.acpDelegate();
+            final var quota = runtime.quotaSnapshot();
+            runtime.refreshUsage();
+            final var summary = "Usage from " + AcpShell.providerLabel(runtime) + ": "
+                    + (delegate == null ? "not reported yet" : delegate.usageSummary());
+            return quota.supported()
+                    ? ShellOutcome.transcript(render(quota) + "\n" + summary)
+                    : ShellOutcome.status(summary + " (account quota not reported)");
         }
         // ensure this session's provider is attached (first run) and force a fresh fetch
         if (env.session().chatSettings() != null) {
@@ -85,32 +95,28 @@ public class UsageCommands implements SlashCommandSet {
             return ShellOutcome.status(
                     "no usage data available for this account (are you logged in? run /codex login)");
         }
-        return ShellOutcome.transcript(render(view.snapshot()));
+        return ShellOutcome.transcript(render(Quota.of(view.enabled(), view.supported(), view.snapshot())));
     }
 
     /** Renders the usage snapshot as a markdown table (shared shape with the other inspection commands). */
-    private static String render(final CodexUsageSnapshot snapshot) {
+    private static String render(final Quota quota) {
         final var sb = new StringBuilder("# Usage\n\n");
         sb.append("plan: ")
-                .append(snapshot.planType() == null ? "(unknown)" : quoted(snapshot.planType()))
+                .append(quota.planType() == null ? "(unknown)" : quoted(quota.planType()))
                 .append('\n');
-        final Object credits = snapshot.credits() == null
-                ? null
-                : snapshot.credits().unlimited() != null && snapshot.credits().unlimited()
-                        ? "unlimited"
-                        : snapshot.credits().balance();
+        final var credits = quota.creditsUnlimited() ? "unlimited" : quota.creditsBalance();
         if (credits != null) {
             sb.append("credits: ").append(credits).append('\n');
         }
         sb.append('\n');
         final var header = List.of("window", "used", "reset");
-        final var rows = snapshot.rateLimits().stream()
+        final var rows = quota.windows().stream()
                 .map(l -> List.of(
                         SlashRegistry.cell(l.label() == null ? l.kind() : l.label()),
                         l.usedPercent() == null ? "-" : Math.round(l.usedPercent()) + "%",
-                        l.resetAt() == null
+                        l.resetAtEpochSeconds() == null || l.resetAtEpochSeconds() <= 0
                                 ? "-"
-                                : Instant.ofEpochSecond(l.resetAt()).toString()))
+                                : Instant.ofEpochSecond(l.resetAtEpochSeconds()).toString()))
                 .toList();
         if (!rows.isEmpty()) {
             sb.append(SlashRegistry.table(header, rows));

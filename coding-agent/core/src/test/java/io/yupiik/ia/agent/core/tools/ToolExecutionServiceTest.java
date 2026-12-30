@@ -350,7 +350,9 @@ class ToolExecutionServiceTest {
                         baseline.hooks(),
                         baseline.notifications(),
                         baseline.secrets(),
-                        null);
+                        null,
+                        baseline.vault(),
+                        baseline.acp());
                 final var service = new ToolExecutionService(
                         configuration,
                         new EventSender(new Emitter() {
@@ -455,7 +457,9 @@ class ToolExecutionServiceTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private EmbeddedTool tool(final String name, final String output) {

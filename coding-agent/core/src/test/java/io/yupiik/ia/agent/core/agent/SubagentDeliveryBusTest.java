@@ -189,6 +189,29 @@ class SubagentDeliveryBusTest {
     }
 
     @Test
+    void proxyWaitsForTheRegistryCompletionVersion() throws InterruptedException {
+        final var waits = new AtomicInteger();
+        try (final var registry = new SubagentRegistry(null, null) {
+                    @Override
+                    public long completionVersion() {
+                        return 42L;
+                    }
+
+                    @Override
+                    public void awaitCompletion(final long version, final boolean checkCancellation) {
+                        assertEquals(42L, version);
+                        assertTrue(checkCancellation);
+                        waits.incrementAndGet();
+                    }
+                };
+                final var bus = new SubagentDeliveryBus(registry)) {
+            final var proxy = new SubagentDeliveryBus$FusionSubclass(() -> bus);
+            proxy.awaitCompletion(proxy.completionVersion());
+            assertEquals(1, waits.get());
+        }
+    }
+
+    @Test
     void drainRecoversRegistryCompletionBeforeItsPushAndFencesResume() {
         try (final var registry = new SubagentRegistry(null, null) {
                     @Override

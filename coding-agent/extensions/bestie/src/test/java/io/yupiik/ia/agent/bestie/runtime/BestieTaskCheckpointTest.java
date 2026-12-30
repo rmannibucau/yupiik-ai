@@ -247,6 +247,7 @@ class BestieTaskCheckpointTest {
     void realLoopReturnsWaitingAndFreshInvocationResumesOnlyInlineData() throws Exception {
         final var configuration = mapper.fromString(CodingAgentConfiguration.class, """
             {"storageHome":%s,"home":%s,"workingDir":%s,"mode":"BUILD",
+             "agents":[{"name":"reviewer","prompt":"Review the task."}],
              "compaction":{"enabled":false,"mode":"NO_LLM","retriesMaxAttempts":1},"llm":{"maxIterations":2},
              "memory":{},"todos":{},"tools":{},"httpClient":{},"optimize":{},"pruning":{},"compression":{},
              "sandbox":{"enabled":false,"helper":{"executable":""},"macOs":{"experimental":false},

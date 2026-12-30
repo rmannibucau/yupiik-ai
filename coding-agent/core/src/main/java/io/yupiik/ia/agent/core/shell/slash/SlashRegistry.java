@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.shell.slash;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
+import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import java.util.ArrayList;
@@ -55,7 +56,8 @@ public class SlashRegistry {
                 "help",
                 SlashCommand.of(
                         new SlashCommandSpec("/help", null, "show this help", SlashGroup.OTHER),
-                        (arg, env) -> CompletableFuture.completedStage(ShellOutcome.transcript(helpMarkdown()))));
+                        (arg, env) ->
+                                CompletableFuture.completedStage(ShellOutcome.transcript(helpMarkdown(runtime(env))))));
     }
 
     /** Degenerate registry without any contributed command, for subclasses/tests. */
@@ -67,6 +69,13 @@ public class SlashRegistry {
     /** All catalog entries, in registration order. */
     public List<SlashCommandSpec> specs() {
         return commands.values().stream().map(SlashCommand::spec).toList();
+    }
+
+    public List<SlashCommandSpec> specs(final SessionRuntime runtime) {
+        final var acp = AcpShell.selected(runtime);
+        return specs().stream()
+                .filter(spec -> AcpShell.discoverable(spec.command(), acp))
+                .toList();
     }
 
     /** Command names with their leading slash, in registration order. */
@@ -106,7 +115,16 @@ public class SlashRegistry {
         if (command == null) {
             return CompletableFuture.completedStage(ShellOutcome.status("unknown command /" + name + " - type /help"));
         }
+        final var runtime = runtime(env);
+        final var blocked = AcpShell.blockedControl(runtime, name);
+        if (blocked != null) {
+            return CompletableFuture.completedStage(ShellOutcome.status(blocked));
+        }
         try {
+            final var category = AcpShell.category(name);
+            if (category != null && AcpShell.selected(runtime)) {
+                return AcpShell.categoryControl(env, runtime, category, arg);
+            }
             return command.action().apply(arg, env);
         } catch (final RuntimeException e) {
             return CompletableFuture.completedStage(
@@ -119,10 +137,22 @@ public class SlashRegistry {
      * by every shell through its transcript channel.
      */
     public String helpMarkdown() {
+        return helpMarkdown(specs(), List.of());
+    }
+
+    private String helpMarkdown(final SessionRuntime runtime) {
+        return helpMarkdown(specs(runtime), AcpShell.remoteCommands(runtime));
+    }
+
+    private static SessionRuntime runtime(final ShellEnv env) {
+        return env == null || env.session() == null ? null : env.session().runtime();
+    }
+
+    private String helpMarkdown(final List<SlashCommandSpec> specs, final List<String> remoteCommands) {
         final var sb = new StringBuilder("## commands\n");
         for (final var group : SlashGroup.values()) {
             final var rows =
-                    specs().stream().filter(spec -> spec.group() == group).toList();
+                    specs.stream().filter(spec -> spec.group() == group).toList();
             if (rows.isEmpty()) {
                 continue;
             }
@@ -134,6 +164,10 @@ public class SlashRegistry {
                         .append(spec.description())
                         .append('\n');
             }
+        }
+        if (!remoteCommands.isEmpty()) {
+            sb.append("\n### ACP peer commands\n\n");
+            remoteCommands.forEach(command -> sb.append("- `").append(command).append("`\n"));
         }
         return sb.toString();
     }

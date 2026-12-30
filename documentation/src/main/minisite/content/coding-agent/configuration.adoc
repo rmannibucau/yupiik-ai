@@ -34,6 +34,7 @@ For command-based tokens or credentials stored outside this file, see <<_custom_
 
 * <<_global_configuration,Generated global options>>
 * <<_json_schema,JSON Schema and download>>
+* <<_external_acp_client_catalog,Use an external ACP agent as a provider>>
 * xref:cli/index.adoc[CLI command directory]
 * xref:features/opendiff.adoc#_rendering_and_trusted_customization[Local diff preview templates and settings]
 * xref:sandboxing/overview.adoc[Sandboxing] and xref:sandboxing/helper.adoc[Linux helper prerequisites]
@@ -98,6 +99,153 @@ Without `$inherit`, or with `"$inherit": false`, ordinary settings use the proje
 NOTE: Many repositories ignore `.yca`; this repository ignores the root `/.yca/` directory.
 To share a project configuration, check that it contains no credentials or other secrets, then force-add only that file with `git add -f -- .yca/configuration.json`.
 An uncommitted local file still works, but is not shared with other clones.
+
+=== External ACP client catalog
+
+Use a configured external agent as a virtual provider in an existing YCA conversation.
+You need an installed ACP v1 stdio entrypoint and any credentials the external agent requires.
+An ordinary chat CLI is not necessarily an ACP entrypoint.
+Delegated turns do not use a YCA model or require a YCA provider API key.
+See xref:acp-agents.adoc[Set up an ACP agent in YCA] for launch recipes and guidance on running multiple conversations.
+
+Set `yca.acp.clients` in your <<_choose_the_global_configuration,global configuration>> or in a trusted project's `.yca/configuration.json`.
+ACP entries follow <<_project_overrides_and_inheritance,ordinary project overrides and inheritance>>, including list overrides by position with `"$inherit": true` and clearing the list with `"clients": []` under `acp`.
+
+IMPORTANT: Review project configuration before selecting an ACP entry.
+The child process runs as you and receives each session's working directory over ACP.
+It can read or change files independently of permission requests.
+Use only trusted executables and use a separate worktree when you need to keep changes apart.
+
+Merge this example into your configuration, replacing the executable path with your installed entrypoint.
+Use `environment.inherit` to copy named variables from the YCA process, or `environment.set` to set literal values for the ACP process.
+Explicit values override inherited values and are not interpolated.
+In JSON, include `"$asList": true` in the `environment.set` object so Fusion binds it as a string map.
+Keep credentials out of configuration files: pass them by name through `environment.inherit` instead.
+If an existing ACP entry uses `"env": ["NAME"]`, replace it with `"environment": {"inherit": ["NAME"]}`.
+
+[source,json]
+----
+{
+  "yca": {
+    "acp": {
+      "clients": [
+        {
+          "id": "example",
+          "argv": ["~/.local/bin/acp-agent"],
+          "environment": {"inherit": ["EXAMPLE_TOKEN"]}
+        }
+      ]
+    }
+  }
+}
+----
+
+Ordinary list binding splits `argv` and `environment.inherit` on commas, trims surrounding whitespace, and drops empty items, even when the values come from JSON arrays.
+YCA expands a leading `~/` in each `argv` element using the JVM's `user.home` before checking the executable and launching the agent.
+It does not run a shell or expand `$HOME`, `${HOME}`, or `~otheruser`.
+
+==== Use an installed Codex CLI
+
+Use the https://github.com/agentclientprotocol/codex-acp[Codex ACP adapter] rather than launching `codex app-server` directly, which speaks a different protocol.
+Install the adapter in a dedicated directory:
+
+[source,bash]
+----
+npm install --omit=optional @agentclientprotocol/codex-acp@2.18.0
+----
+
+Merge this example into your YCA configuration, replacing the Node, adapter, and Codex paths with those on your machine.
+Passing Node explicitly avoids relying on a version manager being on the child process's restricted `PATH`.
+Use the absolute path to the Codex executable, such as the path printed by `command -v codex`; `environment.set` does not expand `~/`.
+If YCA reports `ACP peer disconnected` on the first prompt, check that the adapter path exists and points to the installed `codex-acp` entrypoint.
+
+[source,json]
+----
+{
+  "yca": {
+    "acp": {
+      "clients": [
+        {
+          "id": "codex-acp",
+          "argv": ["/absolute/path/to/node", "/absolute/path/to/node_modules/.bin/codex-acp"],
+          "environment": {"set": {"$asList": true, "CODEX_PATH": "/absolute/path/to/codex"}}
+        }
+      ]
+    }
+  }
+}
+----
+
+Select `/provider codex-acp` and send a short prompt to check the connection.
+The adapter uses Codex's own authentication and workspace permissions.
+
+==== Use the agent in a conversation
+
+. Start `yca cli`, `yca tui` or `yca web` as usual.
+Web offers ACP providers only when its server is bound to a loopback address.
+. Enter `/provider example` or select `example` from the provider picker where available.
+Look for `example [ACP]` in the selected-provider status.
+Selection affects only this conversation and may start the agent in the background to check which model and variant choices it offers.
+This check does not send prompts or conversation history.
+. Send a prompt, for example `Summarize what this project does without modifying files.`
+If YCA offers to share prior turns, choose *Review* to see what would be sent, then *Continue* or *Cancel*.
+. Follow the reply in the same chat.
+If the agent requests permission, review its choices; YCA does not apply its own tool approval rules to the request or grant permission by default.
+. When the conversation is idle and has no queued prompts, use `/provider <native-id>` with the ID of a configured native provider to switch back.
+The native provider can see completed ACP exchanges in the retained history, alongside native turns.
+
+==== What crosses the ACP boundary
+
+YCA keeps one local transcript and reuses the external session when it can.
+On the next send to an existing external session, YCA offers only intervening turns, if any.
+When a fresh session is needed, YCA offers retained turns instead and does not replay a failed request automatically.
+The history preview includes only complete user and assistant pairs, not tool calls, approvals, or partial replies; YCA reports any omitted turns.
+Deleting the local chat does not delete history kept by the external agent.
+
+The external agent controls its model, tools, credentials and permissions.
+YCA sends the conversation's absolute working directory when opening or restoring a remote session.
+Native model, mode, permissions, memory and sandbox settings do not govern the peer.
+
+YCA does not forward MCP servers by default.
+To share selected definitions, set `"mcpServers": ["reference"]` on the ACP client and define `reference` in `yca.mcp.servers` in the same trusted global configuration.
+Use `"mcpServers": ["*"]` to share all eligible servers, including any you add later.
+The wildcard skips disabled, built-in and managed OAuth servers and servers with a custom working directory; malformed selected definitions still fail setup.
+Use enabled stdio servers with absolute executables or Streamable HTTP servers with a peer that advertises HTTP support.
+The agent starts its own connections, not a proxy through YCA's tool permissions.
+
+WARNING: Only select servers for an ACP agent you trust with their credentials. YCA sends configured stdio `env` values and HTTP `headers` to that agent, and maps an HTTP `apiKey` to a Bearer authorization header. A wildcard also grants access to credentials on future eligible servers.
+
+Do not put secrets in command arguments or URL paths: the peer receives them.
+Forwarding rejects project overrides and URLs containing user information, queries or fragments.
+The TUI and Web session sidebars list delegated MCP servers, not their connection status; only the ACP agent knows whether it connected to them.
+The Web transcript restores up to 128 recent ACP tool cards when you reconnect to a live session, but does not save them to disk.
+YCA marks unavailable local controls with `Managed by <id> (ACP)`.
+
+Run `/acp config` to see the peer's advertised options or `/acp config <option>` to inspect one option.
+If the agent supports a session options preview, you can choose a model and variant before your first prompt.
+The preview is optional: if it is unavailable or still loading, you can send your prompt and use the options reported by the running session.
+Use `/acp config <option> <value>` with the advertised IDs to change a setting, or `/mode`, `/model` and `/variant` for the peer's mode, model and thought level when available.
+Run `/model` to pick a model and then, if offered, a variant, or `/variant` to change only the thought level.
+You can also enter `/model <model> <variant>` using advertised IDs.
+If the peer changes the available variants after switching models, cancelling the variant picker or entering an unavailable variant leaves the new model selected.
+When Codex advertises separate collaboration and approval modes, `/mode` selects the collaboration mode and `/acp config mode` inspects the approval preset.
+Listing options never changes them; a peer mode may change which tools it uses or approves, so review the advertised choices before setting one.
+These settings affect only the peer session, not the parked native model or permissions.
+Use `/acp` or `/acp <id>` to check configured provider status; for the reserved ID `config`, use `/acp status config`.
+
+Use `//name arguments` to forward a command advertised by the connected agent; a single slash still addresses YCA.
+If history is pending, send an ordinary prompt first to review and share it.
+When `/skill` or `/agent` offers to include local instructions, review the text before adding it to the next ordinary prompt.
+*Instructions only* does not transfer a model, tool restrictions or subagent rights.
+
+When an ACP agent reports context usage or prompt token totals, YCA displays those values separately from native provider usage.
+For `codex-acp`, YCA sums per-call `token_usage` reports when available and uses prompt totals as a fallback, never both for the same prompt.
+Input includes cache reads and writes; the context gauge shows the latest reported model-window usage, not cumulative tokens.
+Returning to an ACP provider restores its last reported values; YCA does not display ACP-reported monetary costs.
+
+==== ACP configuration reference
+
+include::content/coding-agent/_partials/generated/configuration-acp.adoc[]
 
 === Choose the global configuration
 
@@ -241,6 +389,7 @@ The command deletes migrated files but does not erase backups or other copies.
 
 The `provider` group (`yca.provider.*`) supports multiple providers under `provider.providers`.
 Each entry has an `id`; use `$<id>/<model>` wherever a model is expected, including the main model, `model.compact` and code graph enrichment.
+<<_external_acp_client_catalog,External ACP agents>> are separate from this list and selectable as providers only for interactive conversations, not for model routes.
 
 `yca.provider.defaultProvider` selects the active entry.
 A blank value falls back to the first entry, then to the implicit `default` provider.

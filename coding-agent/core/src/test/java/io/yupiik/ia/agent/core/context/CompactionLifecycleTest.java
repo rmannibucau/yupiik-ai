@@ -622,7 +622,9 @@ class CompactionLifecycleTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     public static class DefaultLifecycleModule extends ConfigurationTestModule {

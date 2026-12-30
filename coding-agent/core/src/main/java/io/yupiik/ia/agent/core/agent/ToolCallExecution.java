@@ -109,7 +109,12 @@ public class ToolCallExecution {
     }
 
     private final ConcurrentHashMap<Long, AtomicBoolean> runningToolCancels = new ConcurrentHashMap<>();
-    private final AtomicLong toolCallOrdinal = new AtomicLong();
+    private static final AtomicLong TOOL_CALL_ORDINAL = new AtomicLong();
+
+    /** Allocates a tool event identity shared by native and delegated tools in the live transcript. */
+    public static long nextToolCallOrdinal() {
+        return TOOL_CALL_ORDINAL.incrementAndGet();
+    }
 
     public ToolCallExecution(
             final ToolRegistry toolRegistry,
@@ -331,7 +336,7 @@ public class ToolCallExecution {
                 ? "{}"
                 : call.function().arguments();
         final var callCancel = new AtomicBoolean();
-        final var ordinal = toolCallOrdinal.incrementAndGet();
+        final var ordinal = nextToolCallOrdinal();
         registerRunningTool(ordinal, callCancel);
         ToolOutcome outcome = null;
         try {

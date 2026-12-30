@@ -826,7 +826,9 @@ class McpManagerTest {
                 base.hooks(),
                 base.notifications(),
                 null, // secrets (default redaction)
-                null);
+                null,
+                base.vault(),
+                base.acp());
     }
 
     private static void respond(
