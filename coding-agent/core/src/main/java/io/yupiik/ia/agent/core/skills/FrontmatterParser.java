@@ -75,7 +75,7 @@ public class FrontmatterParser {
      * Reads discovery metadata without loading the body. If a body fallback is needed,
      * inspects at most 256 Ki UTF-16 code units of Markdown. Does not close the reader.
      */
-    Metadata readMetadata(final Reader reader, final String fallbackName) throws IOException {
+    protected Metadata readMetadata(final Reader reader, final String fallbackName) throws IOException {
         final var input = new MetadataInput(reader);
         if (input.peek() == '\uFEFF') {
             input.advance();

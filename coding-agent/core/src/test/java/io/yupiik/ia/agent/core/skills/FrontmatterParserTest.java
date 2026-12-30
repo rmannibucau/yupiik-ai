@@ -29,7 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class FrontmatterParserTest {
-    private final FrontmatterParser parser = new FrontmatterParser();
+    private final FrontmatterParser parser = new FrontmatterParser$FusionSubclass(FrontmatterParser::new);
 
     @Test
     void readsOnlyTopLevelMetadataAndPreservesBody() {

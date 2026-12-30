@@ -107,7 +107,7 @@ public class TabManager {
         return index < 0 ? null : tabs.get(index);
     }
 
-    void refreshStatus(final UiState state) {
+    protected void refreshStatus(final UiState state) {
         state.dirty = true;
         final var visible = active();
         if (visible != null) {

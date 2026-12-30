@@ -230,7 +230,7 @@ public class WebSessionManager implements AutoCloseable {
         return loopbackBind ? acpIds : List.of();
     }
 
-    List<Map<String, Object>> acpOptions(final SessionRuntime runtime) {
+    protected List<Map<String, Object>> acpOptions(final SessionRuntime runtime) {
         if (!loopbackBind || !runtime.acpSelected()) {
             return List.of();
         }
@@ -247,7 +247,7 @@ public class WebSessionManager implements AutoCloseable {
                 .toList();
     }
 
-    Map<String, Object> routeStyle(final SessionRuntime runtime, final String model) {
+    protected Map<String, Object> routeStyle(final SessionRuntime runtime, final String model) {
         if (chatClient == null) {
             return Map.of();
         }
@@ -298,7 +298,8 @@ public class WebSessionManager implements AutoCloseable {
                 dark.bold());
     }
 
-    void setAcpOption(final String sessionId, final String provider, final String option, final String value) {
+    protected void setAcpOption(
+            final String sessionId, final String provider, final String option, final String value) {
         if (!loopbackBind) {
             throw new IllegalStateException(ACP_LOOPBACK_ONLY);
         }
@@ -467,7 +468,7 @@ public class WebSessionManager implements AutoCloseable {
     }
 
     /** Rebuilds the runtime for a new root, retaining only an ACP provider selection, not its binding. */
-    boolean changeProject(final String sessionId, final Path workdir, final AgentSessionService service) {
+    protected boolean changeProject(final String sessionId, final Path workdir, final AgentSessionService service) {
         final var previous = attach(sessionId);
         previous.stateLock.lock();
         try {
@@ -1042,7 +1043,7 @@ public class WebSessionManager implements AutoCloseable {
         subscribeWithSnapshot(sessionId, subscription, _ -> {});
     }
 
-    void subscribeWithSnapshot(
+    protected void subscribeWithSnapshot(
             final String sessionId,
             final SseBroker.SseSubscription subscription,
             final Consumer<List<WebEventDto>> seedSnapshot) {

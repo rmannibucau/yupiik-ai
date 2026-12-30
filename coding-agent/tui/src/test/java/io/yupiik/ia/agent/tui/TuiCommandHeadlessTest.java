@@ -1508,10 +1508,11 @@ class TuiCommandHeadlessTest {
                 awaitText("yca coding agent");
                 tuiRef.get().dispatch(new PasteEvent("/provider test-peer"));
                 tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
-                awaitText("test-peer [ACP]");
+                awaitText("provider: test-peer [ACP] - same conversation");
                 tuiRef.get().dispatch(new PasteEvent("/variant"));
                 tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
-                awaitText("Managed by test-peer (ACP)");
+                // The sidebar already says "Managed by ..." before the asynchronous /variant completes.
+                awaitText("ⓘ Managed by test-peer (ACP)");
                 tuiRef.get().dispatch(new PasteEvent("//not-advertised"));
                 tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
                 awaitText("Remote command not advertised");

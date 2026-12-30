@@ -188,7 +188,7 @@ public class ChatClient implements AutoCloseable {
     }
 
     /** Whether this client is bound to a mandatory task dispatch budget. */
-    public final boolean isTaskScoped() {
+    public boolean isTaskScoped() {
         return taskDispatch != null;
     }
 

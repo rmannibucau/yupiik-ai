@@ -458,12 +458,14 @@ class WebSessionResolveNullResultTest {
 
     @Test
     void sseBootstrapReplaysPendingRpcAfterSnapshotOnEveryConnection() throws Exception {
+        final var proxy = new WebSessionManager$FusionSubclass(() -> manager);
         final var pending = manager.attach("s1").env().io().readLine("Survives reload");
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor();
                 final var client = HttpClient.newHttpClient();
                 final var server = new JreHttpServer(
                         new JreHttpServerConfiguration(null, 0, true),
-                        List.of(new SseExchangeHandler(broker, manager::snapshotFor, 10, manager::subscribe)))) {
+                        List.of(new SseExchangeHandler(
+                                broker, proxy::snapshotFor, 10, proxy::subscribeWithSnapshot)))) {
             server.start();
             final var request = HttpRequest.newBuilder(
                             URI.create("http://127.0.0.1:" + server.port() + "/api/stream?session=s1"))

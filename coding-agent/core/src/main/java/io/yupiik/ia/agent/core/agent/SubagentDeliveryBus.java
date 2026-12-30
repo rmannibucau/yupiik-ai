@@ -157,11 +157,11 @@ public class SubagentDeliveryBus implements AutoCloseable {
         return registry != null && !registry.listActive(parentSessionId).isEmpty();
     }
 
-    long completionVersion() {
+    protected long completionVersion() {
         return registry == null ? 0 : registry.completionVersion();
     }
 
-    void awaitCompletion(final long version) throws InterruptedException {
+    protected void awaitCompletion(final long version) throws InterruptedException {
         if (registry != null) {
             registry.awaitCompletion(version, true);
         }

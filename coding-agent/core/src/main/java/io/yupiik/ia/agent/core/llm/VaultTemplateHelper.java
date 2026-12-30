@@ -39,7 +39,7 @@ public class VaultTemplateHelper implements CustomDynamicHeaderTemplateHelper {
         return new SafeString(vault.read(key));
     }
 
-    String resolveReference(final String reference) {
+    protected String resolveReference(final String reference) {
         return vault.resolveReference(reference);
     }
 }

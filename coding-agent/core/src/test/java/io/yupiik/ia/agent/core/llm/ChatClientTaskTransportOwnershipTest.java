@@ -49,6 +49,7 @@ class ChatClientTaskTransportOwnershipTest {
             final var budget = new Budget(() -> {});
             try (final var ordinary = ordinary(mapper, configuration, http, listener.getLocalPort());
                     final var task = ordinary.forTask(budget)) {
+                assertTrue(new ChatClient$FusionSubclass(() -> task).isTaskScoped());
                 final var result = executor.submit(() -> assertThrows(IOException.class, () -> task.chat(request())));
                 try (final var peer = listener.accept()) {
                     peer.setSoTimeout(2000);
