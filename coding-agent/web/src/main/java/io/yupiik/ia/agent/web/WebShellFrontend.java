@@ -312,16 +312,34 @@ public class WebShellFrontend implements ShellFrontend {
         }
     }
 
-    void onChildWaitEvent(final AgentEvent event) {
+    void onChildEvent(final AgentEvent event) {
         eventLock.lock();
         try {
-            if (!disposed && activeChildren.contains(event.subagentId())) {
-                if (event instanceof AgentEvent.Pause pause) {
-                    publishPause(pause);
-                } else {
-                    clearWait(event.subagentId());
-                }
+            if (disposed || !activeChildren.contains(event.subagentId())) {
+                return;
             }
+            if (event instanceof AgentEvent.Pause pause) {
+                publishPause(pause);
+                return;
+            }
+            if (event instanceof AgentEvent.TurnDone
+                    || event instanceof AgentEvent.TurnCancelled
+                    || event instanceof AgentEvent.Error) {
+                clearWait(event.subagentId());
+            } else if (!(event instanceof AgentEvent.FeedbackStarted
+                    || event instanceof AgentEvent.TextDelta
+                    || event instanceof AgentEvent.TextReset
+                    || event instanceof AgentEvent.ThinkingDelta
+                    || event instanceof AgentEvent.ToolStarted
+                    || event instanceof AgentEvent.ToolStream
+                    || event instanceof AgentEvent.ToolDiagnostic
+                    || event instanceof AgentEvent.ToolFinished
+                    || event instanceof AgentEvent.ToolFilesChanged
+                    || event instanceof AgentEvent.Notice
+                    || event instanceof AgentEvent.Status)) {
+                return;
+            }
+            broker.pushChildEvent(sessionId, event);
         } finally {
             eventLock.unlock();
         }

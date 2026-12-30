@@ -422,14 +422,9 @@ public class WebSessionManager implements AutoCloseable {
                 .toList();
     }
 
-    /** ShellRegistry routes by exact session id; child waits also belong on the parent's stream. */
-    public void onChildWaitEvent(@OnEvent final AgentEvent event) {
-        if (!(event instanceof AgentEvent.Pause
-                        || event instanceof AgentEvent.TurnDone
-                        || event instanceof AgentEvent.TurnCancelled
-                        || event instanceof AgentEvent.Error)
-                || event.sessionId() == null
-                || event.subagentId() == null) {
+    /** ShellRegistry routes by exact session id; child feedback also belongs on the parent's stream. */
+    public void onChildEvent(@OnEvent final AgentEvent event) {
+        if (event.sessionId() == null || event.subagentId() == null) {
             return;
         }
         final var suffix = "-subagent-" + event.subagentId();
@@ -437,7 +432,7 @@ public class WebSessionManager implements AutoCloseable {
             final var parent = sessions.get(
                     event.sessionId().substring(0, event.sessionId().length() - suffix.length()));
             if (parent != null && !parent.closed) {
-                parent.frontend().onChildWaitEvent(event);
+                parent.frontend().onChildEvent(event);
             }
         }
     }

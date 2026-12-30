@@ -110,6 +110,14 @@ public class SseBroker {
         broadcastRaw(sessionId, frame("agent", agentEvent(sessionId, event)), isDroppable(event));
     }
 
+    /** Match the parent session and child id used by lifecycle frames without changing the execution session. */
+    void pushChildEvent(final String parentId, final AgentEvent event) {
+        final var dto = agentEvent(event.sessionId(), event);
+        final var feedback =
+                new WebEventDto(dto.type(), parentId, dto.subagentId(), dto.subagentName(), dto.message(), dto.data());
+        broadcastRaw(parentId, frame("agent", feedback), isDroppable(event));
+    }
+
     /** Projects an event under the session's display policy, for live delivery and reconnect replay. */
     public WebEventDto agentEvent(final String sessionId, final AgentEvent event) {
         return WebEventDto.of(event, text -> redactor == null ? text : redactor.redact(text, sessionId));
