@@ -2,10 +2,16 @@
 :minisite-breadcrumb: Home[index.html] > CLI[cli.html] > ACP
 :minisite-nav-prev-link: cli.html
 :minisite-nav-prev-label: CLI
+:minisite-nav-next-link: acp-agents.html
+:minisite-nav-next-label: Set up an ACP agent in YCA
 
 The `acp` extension depends on `core` and is included in the `yca-bin` fatjar and native executable.
 It implements the stable ACP protocol version `1`, not the draft v2 protocol.
 See xref:cli/acp.adoc[the generated command reference] for invocation details and xref:configuration.adoc[Configuration] for shared provider settings.
+
+This page covers `yca acp`, which exposes YCA as an ACP server for another application.
+To go the other direction and delegate a turn from `yca cli`, `yca tui` or `yca web`, see xref:acp-agents.adoc[Set up an ACP agent in YCA].
+
 The protocol reference is the https://agentclientprotocol.com/protocol/v1/initialization[stable v1 documentation] and https://github.com/agentclientprotocol/agent-client-protocol/blob/56331565417adce881793622a4ad1e326a78be5d/schema/v1/schema.json[stable v1 schema at commit `56331565417adce881793622a4ad1e326a78be5d`].
 See xref:../testing/protocol-conformance.adoc[the cross-protocol conformance review] for confirmed defects, including explicit null request IDs and incomplete reusable error/content models.
 The implemented routes and remaining gaps below describe the current source, not complete ACP conformance or full Air/YCA feature parity.

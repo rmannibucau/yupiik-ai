@@ -73,7 +73,12 @@ describe('SessionMetadata', () => {
         const [, id, name] = label;
         expect(['Working dir', 'Model', 'Provider', 'Permissions']).toContain(name);
         const tag = name === 'Working dir' ? 'input' : 'select';
-        expect(value).toContain(`<${tag} id="${id}" class="yca-metadata-control"`);
+        const control = value.match(new RegExp(`<${tag} id="${id}" class="([^"]+)"`));
+        const classes = control?.[1].split(/\s+/);
+        expect(classes).toContain('yca-metadata-control');
+        if (name === 'Provider' || name === 'Model') {
+          expect(classes).toContain('yca-route-label');
+        }
         ids.push(id);
       }
     }

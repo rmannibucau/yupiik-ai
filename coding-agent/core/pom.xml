@@ -12,6 +12,11 @@
   <description>Agent core: configuration, OpenAI compatible client, tools, context management.</description>
   <dependencies>
     <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>acp-protocol</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
       <groupId>io.yupiik.maven</groupId>
       <artifactId>simple-language-tokenizer</artifactId>
     </dependency>

@@ -1,0 +1,114 @@
+= Set up an ACP agent in YCA
+:minisite-breadcrumb: Home[index.html] > CLI[cli.html] > ACP[acp.html] > Agent setup
+:minisite-nav-prev-link: acp.html
+:minisite-nav-prev-label: ACP stdio frontend
+
+Use this guide if you want to select an installed agent with `/provider <id>` in `yca cli`, `yca tui`, or a loopback-only `yca web` server.
+For the reverse direction, where another application launches YCA, see xref:acp.adoc[ACP stdio frontend].
+
+== Install and connect an agent
+
+. Choose an entry below and install an ACP v1-capable release using the linked instructions.
+. Sign in or configure the model provider outside YCA as the same OS user who will run YCA.
+If you use an environment variable for credentials, set it in the environment that starts YCA and put only its name in `environment.inherit`.
+Do not put secrets in `argv` or project JSON.
+. Add the entry to xref:configuration.adoc#_external_acp_client_catalog[`yca.acp.clients`] in your global or trusted project configuration.
+Use absolute paths or `~/` paths, with one JSON string per argument.
+YCA expands `~/` to its home directory but does not run the array through a shell.
+For an npm script that needs Node on `PATH`, list the path to the Node executable first and the installed JavaScript entrypoint second.
+Do not rely on terminal startup files, aliases, or version-manager shims being available to the child.
+. Start YCA, select `/provider <id>`, then send a short prompt in a trusted, disposable workspace.
+YCA may start the agent in the background when you select it to discover available models and variants, without sending a prompt or sharing history.
+
+IMPORTANT: YCA's sandbox and tool rules do not govern the external agent.
+Review the agent's own workspace settings, tools, hooks, and permissions before sending a prompt.
+
+For example, after installing and authenticating OpenCode, merge this into your YCA configuration and replace the executable path:
+
+[source,json]
+----
+{
+  "yca": {
+    "acp": {
+      "clients": [
+        {"id": "opencode", "argv": ["/absolute/path/to/opencode", "acp"]}
+      ]
+    }
+  }
+}
+----
+
+=== Feedback during a turn
+
+YCA shows the remote agent's notices, plan and tool progress, reported subagent state, and context-compaction status while it handles your prompt.
+Notice severity does not decide the turn outcome; YCA reports turn failures and stop reasons separately.
+This feedback does not enter the saved conversation or get sent to another provider.
+YCA does not open resources, play audio, or display image attachments from these updates.
+
+== Check the launch command
+
+Run `/acp` to list configured agents and their process status: `not started`, `starting` or `started`.
+For the example above, `/acp opencode` also shows the redacted launch command without environment values.
+Neither command starts a process.
+A started process does not guarantee that the agent can authenticate or accept a prompt.
+
+== Launch recipes
+
+Each row gives a suggested YCA ID, an `argv` array, and the setup to perform before launch.
+Replace `/path/to/` with the actual installation path.
+If a helper needs an environment variable shown below, add its name to `environment.inherit` or supply a literal value in `environment.set`.
+
+The YCA-to-YCA setup was exercised with a scripted model, and Codex CLI 0.180.0 through adapter 2.18.0 was smoke-tested live in CLI, TUI, and loopback web.
+The other recipes are based on upstream instructions, not live YCA compatibility results.
+In particular, a documented stdio launch does not prove that simultaneous turns, loading history, or approval prompts work with a particular release.
+
+[cols="1,3,4",options="header"]
+|===
+|YCA ID and upstream guide |`argv` |Installation, sign-in, and session notes
+|`yca-stdio` (xref:acp.adoc[YCA]) |`["/path/to/yca", "acp"]` |Install a YCA distribution and configure a native model provider for the child YCA instance. For a JVM distribution use the absolute Java path, `-jar`, the absolute fat JAR path, then `acp`. The child owns its own ACP sessions; use separate storage if you also want its YCA state kept apart from the parent.
+|`claude-agent` (https://github.com/agentclientprotocol/claude-agent-acp[Claude Agent SDK adapter]) |`["/path/to/claude-agent-acp"]` |Use the standalone release and keep its bundled `claude` alongside the adapter, or install `@agentclientprotocol/claude-agent-acp` with Node as described upstream. Sign in with Claude Code, or use `ANTHROPIC_API_KEY`. If reusing your own compatible CLI, pass `CLAUDE_CODE_EXECUTABLE`. The adapter applies settings and hooks from each session's workspace without Claude Code's usual workspace trust dialog.
+|`opencode` (https://opencode.ai/docs/cli/acp/[OpenCode]) |`["/path/to/opencode", "acp"]` |Install OpenCode and run `opencode auth login`. Upstream documents multiple sessions per process, one prompt at a time per session, and a private in-process server with no ACP network port. Keep a resumed conversation in the same project.
+|`codex-acp` (https://github.com/agentclientprotocol/codex-acp[Codex CLI adapter]) |`["/path/to/node", "/path/to/node_modules/.bin/codex-acp"]` |Follow xref:configuration.adoc#_use_an_installed_codex_cli[the installed Codex CLI recipe], including `CODEX_PATH` and Codex sign-in. The adapter starts Codex App Server itself; do not point YCA directly at `codex app-server`. Codex accounts and settings are not isolated by YCA conversation.
+|`gemini` (https://geminicli.com/docs/cli/acp-mode/[Gemini CLI]) |`["/path/to/gemini", "--acp"]` |Install Gemini CLI and select an https://geminicli.com/docs/get-started/authentication/[authentication method] in `gemini` first. If using the API-key method, pass `GEMINI_API_KEY`. Multiple chats can still share the same account quota.
+|`copilot` (https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server[GitHub Copilot CLI]) |`["/path/to/copilot", "--acp", "--stdio"]` |Install Copilot CLI and run `copilot login`, or follow the upstream BYOK setup. Do not pass `--port`: that switches to TCP. The server applies launch-time tool and reasoning options to all its sessions.
+|`cursor` (https://cursor.com/docs/cli/acp[Cursor CLI]) |`["/path/to/agent", "acp"]` |Install a Cursor CLI release with the `acp` subcommand and run `agent login`, or pass `CURSOR_API_KEY`. Use the actual installed executable name if it is `cursor-agent`. Upstream documents `session/new` and `session/load`; team-level dashboard MCP is not available in ACP mode.
+|`junie` (https://junie.jetbrains.com/docs/junie-cli-acp.html[Junie]) |`["/path/to/junie", "--acp", "true"]` |Install Junie CLI and sign in from `junie`, or pass `JUNIE_API_KEY`. Junie-local MCP settings apply; YCA does not supply the JetBrains IDE connection or Air's shared MCP setup.
+|`kiro` (https://kiro.dev/docs/cli/v3/acp-migration/[Kiro CLI]) |`["/path/to/kiro-cli", "acp", "--agent-engine=v3"]` |Install a release with the V3 engine and run `kiro-cli login`. V3 here names the Kiro engine, not the ACP wire version: Kiro documents ACP v1 for both the V2 and V3 engines. Review the upstream note about automatic upgrades of eligible V2 agent configurations before first launch.
+|`cline` (https://docs.cline.bot/usage/acp[Cline]) |`["/path/to/cline", "--acp"]` |Install `cline` and configure `cline auth`, or pass `CLINE_API_KEY` and any required provider selection. Upstream documents persisted chats and session loading. Leave tool auto-approval off unless you intend it to apply to every conversation started with the entry.
+|`goose` (https://goose-docs.ai/docs/guides/zed/[goose]) |`["/path/to/goose", "acp"]` |Install goose and run `goose configure` to set up its provider. Pass `GOOSE_PROVIDER` and `GOOSE_MODEL` if using environment overrides. Sessions can share configured extensions; `goose acp` is not a request to start a separate web server.
+|`qwen` (https://qwenlm.github.io/qwen-code-docs/en/users/integration-zed/[Qwen Code]) |`["/path/to/qwen", "--acp"]` |Install `@qwen-code/qwen-code` and set up a model provider in `qwen` with `/auth`. Do not substitute `qwen serve`, which is a separate daemon with its own HTTP port.
+|`auggie` (https://docs.augmentcode.com/cli/acp/agent[Auggie]) |`["/path/to/auggie", "--acp"]` |Install the Auggie CLI and run `auggie login`. The documented ACP mode is stdio; test concurrent turns in your version before relying on them.
+|`amp` (https://github.com/tao12345666333/amp-acp[Amp community adapter]) |`["/path/to/amp-acp"]` |Install the Amp CLI and run `amp login`, then install the adapter's standalone binary. Pass `AMP_CLI_PATH` with the absolute Amp path. Amp's active account and thread storage are separate from YCA's conversation storage.
+|`droid` (https://docs.factory.ai/ide-integrations[Factory Droid]) |`["/path/to/droid", "exec", "--output-format", "acp"]` |Install Droid and sign in using the CLI, or pass `FACTORY_API_KEY`. Use the vendor's manual ACP entrypoint, not `stream-jsonrpc` or a one-shot exec prompt. Test concurrent turns in your version before relying on them.
+|`vibe` (https://github.com/mistralai/mistral-vibe/blob/main/docs/acp-setup.md[Mistral Vibe]) |`["/path/to/vibe-acp"]` |Install Mistral Vibe and set up `vibe` first. For manual API-key setup, pass `MISTRAL_API_KEY`. Point YCA at `vibe-acp`, not interactive `vibe`; test concurrent turns in your version before relying on them.
+|===
+
+== Run more than one conversation
+
+Within one running YCA application, conversations selecting the same ACP ID share one lazily started subprocess.
+Each conversation gets a separate remote session ID and supplies its own working directory via ACP, not via a process-wide directory change.
+Different ACP IDs, or separate YCA application processes, use separate agent subprocesses.
+Separate sessions do not isolate credentials, agent state on disk, files in a shared checkout, or quotas.
+Use separate worktrees to avoid conflicting edits; for distinct credentials or agent state, use the agent's documented profile or storage options, or separate OS accounts where appropriate.
+
+* *No ACP port per conversation.* YCA launches the agent over stdin/stdout, not TCP or HTTP.
+You do not need another provider entry or port for each tab.
+* *One HTTP port per YCA web server.* Multiple conversations on the same web server share its loopback listener.
+If you run two web server processes, start each with a different unused port, for example `yca web --host 127.0.0.1 --port 6060` and `yca web --host 127.0.0.1 --port 6061`.
+* *Check helper ports separately.* A browser login callback, a local model endpoint, a plugin, or a separately configured MCP server may use a port of its own.
+If a helper reports an address conflict, check the agent or helper's documentation for its bind settings; changing the YCA web port does not change those settings.
+* *Check parallel turns instead of assuming them.* Some releases may serialize work or fail with concurrent sessions.
+Try sequential turns first, or use separate YCA processes if you need separate ACP connections; separate processes will not fix conflicts over the same files or a fixed helper port.
+
+=== Check isolation and cancellation
+
+. Open two new YCA conversations and select the same ACP ID in both.
+Use harmless prompts in trusted workspaces: ask the agent to remember `maple-29` in the first conversation and `cobalt-74` in the second, without calling tools.
+. In each conversation, ask for its tag without repeating it.
+Each should return only its own tag.
+. Start a longer text-only reply in both conversations and stop only the first.
+Check that the second continues and can still answer a follow-up.
+If the second stalls or disconnects, try sequential work before relying on concurrent turns with that agent/version.
+. Send a follow-up in the stopped conversation.
+If YCA offers a fresh session, review the retained history before choosing *Continue*.
+Check that the follow-up can recover the right tag and that the cancelled reply is not included in the handoff.

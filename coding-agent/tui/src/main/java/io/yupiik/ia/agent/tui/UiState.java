@@ -21,6 +21,8 @@ import dev.tamboui.widgets.input.TextAreaState;
 import dev.tamboui.widgets.spinner.SpinnerState;
 import dev.tamboui.widgets.spinner.SpinnerStyle;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.acp.AcpDelegate;
+import io.yupiik.ia.agent.core.agent.AgentEvent.UsageUpdated;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.InterruptCoordinator;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
@@ -88,6 +90,10 @@ final class UiState {
     record ToolTop(long ordinal, int row, boolean runMember, boolean bordered) {}
 
     final TuiTranscriptModel model;
+
+    record AcpUsage(AcpDelegate delegate, UsageUpdated event) {}
+
+    AcpUsage acpUsage;
     final TuiCommand.ContentLayout contentLayout = new TuiCommand.ContentLayout();
     final Clock clock;
     final ProviderWaits providerWaits = new ProviderWaits();

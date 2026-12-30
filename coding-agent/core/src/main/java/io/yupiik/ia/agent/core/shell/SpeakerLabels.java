@@ -132,7 +132,21 @@ public class SpeakerLabels {
             String sessionId,
             Map<String, Object> configuration,
             Long timestamp,
-            boolean currentTime) {
+            boolean currentTime,
+            boolean acp,
+            String variant) {
+        public Ctx(
+                final String modelName,
+                final String provider,
+                final String agent,
+                final String mode,
+                final String sessionId,
+                final Map<String, Object> configuration,
+                final Long timestamp,
+                final boolean currentTime) {
+            this(modelName, provider, agent, mode, sessionId, configuration, timestamp, currentTime, false, null);
+        }
+
         public Ctx(
                 final String modelName,
                 final String provider,
@@ -143,9 +157,21 @@ public class SpeakerLabels {
             this(modelName, provider, agent, mode, sessionId, configuration, null, true);
         }
 
+        public Ctx(
+                final String modelName,
+                final String provider,
+                final String agent,
+                final String mode,
+                final String sessionId,
+                final Map<String, Object> configuration,
+                final boolean acp,
+                final String variant) {
+            this(modelName, provider, agent, mode, sessionId, configuration, null, true, acp, variant);
+        }
+
         /** Captured feedback time, or null for a legacy block whose time is unknown. */
         public Ctx at(final Long at) {
-            return new Ctx(modelName, provider, agent, mode, sessionId, configuration, at, false);
+            return new Ctx(modelName, provider, agent, mode, sessionId, configuration, at, false, acp, variant);
         }
     }
 
@@ -186,10 +212,13 @@ public class SpeakerLabels {
     private Map<String, Object> context(final Ctx ctx) {
         final var data = new LinkedHashMap<String, Object>();
         data.put("timestampKnown", ctx.currentTime() || ctx.timestamp() != null);
+        data.put("acp", ctx.acp());
         put(data, "modelName", ctx.modelName());
         put(data, "provider", ctx.provider());
+        put(data, "providerName", ctx.provider());
         put(data, "agent", ctx.agent());
         put(data, "mode", ctx.mode());
+        put(data, "variant", ctx.variant());
         put(data, "sessionId", ctx.sessionId());
         if (ctx.modelName() != null && !ctx.modelName().isBlank()) {
             final var model = new LinkedHashMap<String, Object>();

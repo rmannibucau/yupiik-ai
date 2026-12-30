@@ -1,4 +1,4 @@
-import { eventKey, type WebEvent, type SubagentInvocationState } from './useSessionStream';
+import { acpToolKey, eventKey, type WebEvent, type SubagentInvocationState } from './useSessionStream';
 import { parseFileChanges, type FileChange } from '../lib/fileChanges';
 
 /**
@@ -39,6 +39,7 @@ export type Block = { id?: string; startedAt?: number; speakerLabel?: string } &
       // distinct from both a success and a hard failure
       pending?: boolean;
       toolOrdinal?: number;
+      acpProvider?: string;
       subagentId?: string;
       files?: FileChange[];
     }
@@ -212,7 +213,7 @@ function collapseReplayDuplicate(blocks: Block[], runningTools: Map<string, numb
         let cut = blocks.length;
         for (let k = blocks.length - 1; k > i; k--) {
           const c = blocks[k];
-          if (c.kind === 'tool' && c.state !== 'running') {
+          if (c.kind === 'tool' && c.state !== 'running' && c.acpProvider === undefined) {
             cut = k; // tentatively part of the removable replayed-duplicate suffix
             continue;
           }
@@ -259,6 +260,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
   const blocks: Block[] = [];
   idFor ??= blockIds(events);
   const runningTools = new Map<string, number[]>();
+  const unfinishedAcpTools = new Map<string, Extract<Block, { kind: 'tool' }>>();
   const pendingUsers = new Map<string, Block[]>();
   const userKey = (event: WebEvent) => JSON.stringify([event.sessionId, event.subagentId ?? '', event.message ?? '']);
   let feedback: { startedAt?: number; speakerLabel?: string } | undefined;
@@ -294,6 +296,13 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       }
     }
     runningTools.clear();
+    settleAcpTools();
+  };
+  const settleAcpTools = () => {
+    for (const card of unfinishedAcpTools.values()) {
+      card.state = INTERRUPTED;
+    }
+    // Keep their identities: a reconnect can recover a finish missed before this boundary.
   };
   for (const ev of events) {
     const last = blocks.length > childTurnStart ? blocks[blocks.length - 1] : undefined;
@@ -347,8 +356,9 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       const idx = blocks.length;
       const ord = ev.data?.ordinal;
       const args = typeof ev.data?.args === 'string' && ev.data.args.trim() ? ev.data.args : undefined;
-      blocks.push({
-        id: idFor(ev, 'tool'),
+      const acpKey = acpToolKey(ev);
+      const card: Extract<Block, { kind: 'tool' }> = {
+        id: acpKey === undefined ? idFor(ev, 'tool') : `acp-tool:${acpKey}`,
         kind: 'tool',
         name,
         content: '',
@@ -356,8 +366,14 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
         args,
         toolOrdinal: typeof ord === 'number' && ord > 0 ? ord : undefined,
         ...(ev.subagentId ? { subagentId: ev.subagentId } : {}),
-      });
-      runningTools.set(name, [...(runningTools.get(name) ?? EMPTY_TOOL_STACK), idx]);
+      };
+      blocks.push(card);
+      if (acpKey === undefined) {
+        runningTools.set(name, [...(runningTools.get(name) ?? EMPTY_TOOL_STACK), idx]);
+      } else {
+        card.acpProvider = ev.data?.acpProvider as string;
+        unfinishedAcpTools.set(acpKey, card);
+      }
     } else if (ev.type === 'tool-stream') {
       settle();
       // the DTO maps message=name and data.fragment (the live stdout fragment). Bind by the per-call
@@ -372,24 +388,30 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       settle();
       // Mutation events precede tool-finished. Never attach an unmatched ordinal
       // or another agent's file contents to a same-name card.
-      const stack = runningTools.get(ev.message ?? '') ?? EMPTY_TOOL_STACK;
+      const acpKey = acpToolKey(ev);
+      const stack = acpKey === undefined ? runningTools.get(ev.message ?? '') ?? EMPTY_TOOL_STACK : EMPTY_TOOL_STACK;
       const ordinal = ev.data?.ordinal;
       const target = stack.findLast((index) => {
         const card = blocks[index];
         return card.kind === 'tool' && (card.subagentId ?? '') === (ev.subagentId ?? '')
           && (!(typeof ordinal === 'number' && ordinal > 0) || card.toolOrdinal === ordinal);
       });
-      const card = target === undefined ? undefined : blocks[target];
+      const card = acpKey === undefined ? (target === undefined ? undefined : blocks[target]) : unfinishedAcpTools.get(acpKey);
       const files = parseFileChanges(ev.data?.files);
       if (card?.kind === 'tool' && files.length > 0) {
         card.files = files;
       }
     } else if (ev.type === 'tool-finished') {
       settle();
-      const stack = runningTools.get(ev.message ?? '');
+      const acpKey = acpToolKey(ev);
+      const stack = acpKey === undefined ? runningTools.get(ev.message ?? '') : undefined;
       // prefer finishing the exact started call identified by the runner's ordinal; fall back to the
       // name deque (parallel batches, legacy events) when the ordinal never matched.
       let toolBlock: Block | undefined;
+      if (acpKey !== undefined) {
+        toolBlock = unfinishedAcpTools.get(acpKey);
+        unfinishedAcpTools.delete(acpKey);
+      }
       if (stack && stack.length > 0) {
         const ord = ev.data?.ordinal;
         const idx = typeof ord === 'number' && ord > 0
@@ -543,7 +565,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       // /btw answers live in the status bar pill + modal (folded from the same log by foldStatus),
       // never in the transcript stream - the side conversation must not pollute the main thread.
       // Deliberately no-op: the event carries no transcript block.
-    } else if (childTranscript && ev.type === 'notice') {
+    } else if (ev.type === 'notice' && (childTranscript || typeof ev.data?.acpProvider === 'string')) {
       settle();
       blocks.push({ id: idFor(ev, 'notice'), kind: 'notice', content: ev.message ?? '' });
     } else if (ev.type === 'error') {
@@ -576,6 +598,8 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
     } else if (ev.type === 'turn-cancelled') {
       settle();
       settleInterrupted();
+    } else if (ev.type === 'status' && ev.data?.busy === false) {
+      settleAcpTools();
     } else if (ev.type === 'text-reset') {
       // a stream retry discards ONLY the partial assistant rendering, never the whole history:
       // drop the trailing in-progress text/thought so prior turns stay visible.

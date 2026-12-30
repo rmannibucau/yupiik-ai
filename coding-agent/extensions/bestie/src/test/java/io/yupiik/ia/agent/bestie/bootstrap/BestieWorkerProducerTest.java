@@ -195,7 +195,7 @@ class BestieWorkerProducerTest {
                 final var diagnostic = root.resolve("worker-failure");
                 awaitRegistration(process, registered, diagnostic, 20);
                 awaitCompletion(process, diagnostic, 10);
-                awaitLauncherReconciliation(launcher);
+                awaitWorkerClosure(launcher, gate, process, diagnostic);
                 assertEquals(
                         mode.equals("cancelled") ? 1 : 0,
                         process.exitValue(),
@@ -217,7 +217,6 @@ class BestieWorkerProducerTest {
                     assertNull(completed.get(), "Cancellation must never emit an outcome");
                 }
                 assertEquals(process.pid(), seenPid.get(), "Controller tracks its exact spawned worker");
-                assertTrue(gate.workerKnownClosed("attempt", 1));
                 assertFalse(gate.workerKnownClosed("attempt", 2));
                 assertTrue(journal.instance().snapshot().entries().stream()
                         .anyMatch(entry -> entry.kind().equals("task-transcript-owner")));
@@ -365,7 +364,7 @@ class BestieWorkerProducerTest {
                 final var diagnostic = root.resolve("worker-failure");
                 awaitRegistration(process, registered, diagnostic, 20);
                 awaitCompletion(process, diagnostic, 10);
-                awaitLauncherReconciliation(launcher);
+                awaitWorkerClosure(launcher, gate, process, diagnostic);
                 assertEquals(0, process.exitValue(), () -> readFailure(diagnostic));
                 assertNotNull(completed.get(), () -> readFailure(diagnostic));
                 assertTrue(completed.get().terminationQualified());
@@ -375,7 +374,6 @@ class BestieWorkerProducerTest {
                 assertEquals(2, requests.get());
                 assertEquals(2, tools.get());
                 assertEquals(2, invocations.get());
-                assertTrue(gate.workerKnownClosed("attempt", 1));
             }
         }
     }
@@ -406,10 +404,24 @@ class BestieWorkerProducerTest {
                 () -> "Execution phase: registered worker did not exit within budget\n" + readFailure(diagnostic));
     }
 
-    private static void awaitLauncherReconciliation(final WorkerLauncher launcher) throws Exception {
-        // Process exit does not join the launcher's callback, which can still write to the journal.
+    private static void awaitWorkerClosure(
+            final WorkerLauncher launcher,
+            final ServiceAdmissionGate gate,
+            final Process process,
+            final Path diagnostic)
+            throws Exception {
         launcher.onExit().get(10, TimeUnit.SECONDS);
-        launcher.reconcileClosures();
+        // The exit callback does not join the control handler, which must also drain before closure.
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            launcher.reconcileClosures();
+            if (gate.workerKnownClosed("attempt", 1)) {
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(10);
+        } while (System.nanoTime() < deadline);
+        fail("Reconciliation phase: no durable closure for attempt generation 1 (pid=" + process.pid() + ", exit="
+                + process.exitValue() + ")\n" + readFailure(diagnostic));
     }
 
     @ParameterizedTest

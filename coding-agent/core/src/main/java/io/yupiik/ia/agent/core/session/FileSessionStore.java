@@ -74,6 +74,8 @@ import java.util.zip.GZIPOutputStream;
 
 @ApplicationScoped
 public class FileSessionStore implements SessionStore {
+    private static final String ACP_FILE = "acp.json";
+    private static final long ACP_METADATA_LIMIT = 65536;
     private EventSender observationEmitter;
     private final CodingAgentConfiguration configuration;
     private final JsonMapper mapper;
@@ -396,6 +398,9 @@ public class FileSessionStore implements SessionStore {
             if (filtered.isEmpty()) {
                 throw new IOException("Missing authoritative transcript representation");
             }
+            // A remote binding cannot attest to a locally redacted history. No remote deletion is
+            // implied.
+            clearAcpBindings(id);
             for (final var copy : copies) {
                 if (copy.getFileName().toString().contains(".redact-")) {
                     Files.delete(copy);
@@ -573,6 +578,14 @@ public class FileSessionStore implements SessionStore {
                         // Bounded display metadata (or its atomic-write staging file), not transcript evidence.
                         if (Files.size(child) > 65536) {
                             throw new IOException("Invalid title representation");
+                        }
+                        continue;
+                    }
+                    if (directory.equals(folder)
+                            && (ACP_FILE.equals(name)
+                                    || ACP_STAGING_FILE.matcher(name).matches())) {
+                        if (Files.size(child) > ACP_METADATA_LIMIT) {
+                            throw new IOException("ACP metadata size limit");
                         }
                         continue;
                     }
@@ -832,6 +845,7 @@ public class FileSessionStore implements SessionStore {
     private static final int REDACTION_LIMIT = 8 * 1024 * 1024;
     private static final Pattern REDACTION_DIGEST = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern TITLE_STAGING_FILE = Pattern.compile("title-[0-9]+\\.tmp");
+    private static final Pattern ACP_STAGING_FILE = Pattern.compile("acp\\.tmp-[0-9a-f-]{36}");
     private static final Pattern REDACTION_COPY =
             Pattern.compile("\\.jsonl(?:\\.gz)?(?:\\.bak|\\.tmp--?[0-9]+|\\.redact-[0-9a-f-]{36})?");
 
@@ -1337,6 +1351,9 @@ public class FileSessionStore implements SessionStore {
         if (messages.isEmpty()) {
             return true;
         }
+        if (messages.stream().anyMatch(m -> m.others() != null && m.others().containsKey(ACP_TURN_KEY))) {
+            return false;
+        }
         // leading system markers (the web project marker, the compaction marker) are structural
         // and do not make a session "non-empty"; only a real user turn does.
         var first = 0;
@@ -1363,6 +1380,237 @@ public class FileSessionStore implements SessionStore {
             fileLock.unlock();
         }
     }
+
+    @Override
+    public AcpSnapshot acpSnapshot(final String id, final String clientId) {
+        fileLock.lock();
+        try {
+            final var bindings = readAcpBindings(id);
+            return new AcpSnapshot(load(id), bindings.entries().get(clientId), bindings.corrupt());
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
+    public boolean beginAcpSend(
+            final String id, final String clientId, final AcpSnapshot expected, final AcpCheckpoint pending) {
+        fileLock.lock();
+        try {
+            if (resolveLoadSource(id) == null || !expected.equals(acpSnapshot(id, clientId))) {
+                return false;
+            }
+            final var bindings = readAcpBindings(id).entries();
+            bindings.put(clientId, pending);
+            writeAcpBindings(id, bindings);
+            return true;
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
+    public boolean finishAcpSend(
+            final String id,
+            final String clientId,
+            final AcpSnapshot expected,
+            final AcpCheckpoint pending,
+            final List<SessionEntry> entries,
+            final AcpCheckpoint next) {
+        fileLock.lock();
+        try {
+            final var source = resolveLoadSource(id);
+            final var bindings = readAcpBindings(id);
+            if (source == null
+                    || !pending.equals(bindings.entries().get(clientId))
+                    || !expected.history().equals(load(id))) {
+                return false;
+            }
+            final var target = path(id);
+            try {
+                Files.createDirectories(target.getParent());
+                final var stage = target.resolveSibling(target.getFileName() + ".tmp-"
+                        + ThreadLocalRandom.current().nextLong());
+                try {
+                    createPrivateFile(stage);
+                    try (final var raw = Files.newInputStream(source.path());
+                            final var in = source.gz() ? new GZIPInputStream(raw) : raw;
+                            final var out = Files.newOutputStream(stage)) {
+                        in.transferTo(out);
+                        // Delimit even a legacy last line with no terminating newline.
+                        out.write('\n');
+                        for (final var entry : entries) {
+                            out.write((mapper.toString(entry) + '\n').getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                    publishAcpFile(stage, target);
+                } finally {
+                    Files.deleteIfExists(stage);
+                }
+            } catch (final IOException failure) {
+                throw new UncheckedIOException("Cannot commit ACP transcript", failure);
+            }
+            // Commit point is the transcript replacement. A crash or error publishing the checkpoint
+            // leaves the already durable pending reservation unsafe rather than permitting replay.
+            if (next != null) {
+                bindings.entries().put(clientId, next);
+                writeAcpBindings(id, bindings.entries());
+            }
+            return true;
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
+    public void clearAcpBindings(final String id) {
+        fileLock.lock();
+        try {
+            final var target = sessionDir(id).resolve(ACP_FILE);
+            if (Files.deleteIfExists(target)) {
+                forceRedactionDirectory(target.getParent());
+            }
+        } catch (final IOException failure) {
+            throw new UncheckedIOException("Cannot clear ACP checkpoints", failure);
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
+    public List<Message> refreshAcpHistory(final String id, final List<Message> history) {
+        if (id == null || history == null) {
+            return history;
+        }
+        fileLock.lock();
+        try {
+            final var priorAcp = acpTurnMessages(history);
+            if (!Files.exists(sessionDir(id).resolve(ACP_FILE), LinkOption.NOFOLLOW_LINKS)) {
+                if (priorAcp.isEmpty()) {
+                    return history;
+                }
+            }
+            final var current = load(id);
+            return acpTurnMessages(current).equals(priorAcp) ? history : current;
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    private static List<Message> acpTurnMessages(final List<Message> history) {
+        return history.stream()
+                .filter(m -> !"system".equals(m.role())
+                        && m.others() != null
+                        && m.others().containsKey(ACP_TURN_KEY))
+                .toList();
+    }
+
+    private AcpBindings readAcpBindings(final String id) {
+        final var target = sessionDir(id).resolve(ACP_FILE);
+        final var entries = new LinkedHashMap<String, AcpCheckpoint>();
+        try {
+            if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) {
+                return new AcpBindings(entries, false);
+            }
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) || Files.size(target) > ACP_METADATA_LIMIT) {
+                return new AcpBindings(entries, true);
+            }
+            final var json = Files.readString(target);
+            requireUnambiguousRedactionRecord(json);
+            if (!(mapper.fromString(Object.class, json) instanceof Map<?, ?> object)) {
+                return new AcpBindings(entries, true);
+            }
+            for (final var entry : object.entrySet()) {
+                final var client = (String) entry.getKey();
+                if (!(entry.getValue() instanceof Map<?, ?> fields)) {
+                    return new AcpBindings(new LinkedHashMap<>(), true);
+                }
+                final var remote = (String) fields.get("remoteSessionId");
+                final var cursor = (String) fields.get("cursor");
+                final var lineage = (String) fields.get("lineage");
+                final var cwd = (String) fields.get("cwd");
+                final var profile = (String) fields.get("profileIdentity");
+                final var pending = (String) fields.get("pendingToken");
+                if (remote == null
+                        || remote.isBlank()
+                        || cwd == null
+                        || cwd.isBlank()
+                        || profile == null
+                        || profile.isBlank()
+                        || pending == null
+                                && (cursor == null
+                                        || cursor.isBlank()
+                                        || lineage == null
+                                        || !REDACTION_DIGEST.matcher(lineage).matches())) {
+                    return new AcpBindings(new LinkedHashMap<>(), true);
+                }
+                entries.put(client, new AcpCheckpoint(remote, cursor, lineage, cwd, profile, pending));
+            }
+            return new AcpBindings(entries, false);
+        } catch (final IOException | RuntimeException invalid) {
+            // Decoder failures may include private values. Do not retain or log them.
+            return new AcpBindings(new LinkedHashMap<>(), true);
+        }
+    }
+
+    private void writeAcpBindings(final String id, final Map<String, AcpCheckpoint> bindings) {
+        final var object = new LinkedHashMap<String, Object>();
+        bindings.forEach((client, checkpoint) -> {
+            final var fields = new LinkedHashMap<String, String>();
+            fields.put("remoteSessionId", checkpoint.remoteSessionId());
+            fields.put("cwd", checkpoint.cwd());
+            fields.put("profileIdentity", checkpoint.profileIdentity());
+            if (checkpoint.pendingToken() != null) {
+                fields.put("pendingToken", checkpoint.pendingToken());
+            } else {
+                fields.put("cursor", checkpoint.cursor());
+                fields.put("lineage", checkpoint.lineage());
+            }
+            object.put(client, fields);
+        });
+        final var json = mapper.toString(object);
+        if (json.getBytes(StandardCharsets.UTF_8).length > ACP_METADATA_LIMIT) {
+            throw new IllegalArgumentException("ACP checkpoints exceed storage limit");
+        }
+        final var target = sessionDir(id).resolve(ACP_FILE);
+        final var stage = target.resolveSibling("acp.tmp-" + UUID.randomUUID());
+        try {
+            if (Files.notExists(target.getParent(), LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectory(target.getParent());
+            }
+            if (!Files.isDirectory(target.getParent(), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Invalid session directory");
+            }
+            try {
+                createPrivateFile(stage);
+                Files.writeString(stage, json);
+                publishAcpFile(stage, target);
+            } finally {
+                Files.deleteIfExists(stage);
+            }
+        } catch (final IOException failure) {
+            throw new UncheckedIOException("Cannot persist ACP checkpoints", failure);
+        }
+    }
+
+    private static void createPrivateFile(final Path path) throws IOException {
+        if (Files.getFileStore(path.getParent()).supportsFileAttributeView("posix")) {
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        } else {
+            Files.createFile(path);
+        }
+    }
+
+    private void publishAcpFile(final Path stage, final Path target) throws IOException {
+        try (final var channel = FileChannel.open(stage, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+            channel.force(true);
+        }
+        Files.move(stage, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        forceRedactionDirectory(target.getParent());
+        forceRedactionDirectory(target.getParent().getParent());
+    }
+
+    private record AcpBindings(Map<String, AcpCheckpoint> entries, boolean corrupt) {}
 
     @Override
     public SessionMetadata metadata(final String id) {

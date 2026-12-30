@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { eventsToBlocks } from './eventLog';
 import { TAIL_LIMIT, useSessionStream, type WebEvent } from './useSessionStream';
 
 const rpc = vi.hoisted(() => ({ call: vi.fn(), dispatchServerRequest: vi.fn() }));
@@ -77,6 +78,35 @@ afterEach(() => {
 });
 
 describe('mounted session history pagination', () => {
+  it('recovers ACP tool finishes on reconnect without duplicating live starts or advancing pagination', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    render('s1');
+    const native: WebEvent = { type: 'tool-started', sessionId: 's1', message: 'Inspect', data: { ordinal: 7 } };
+    const start: WebEvent = { ...native, data: { ordinal: 7, acpProvider: 'peer' } };
+    const other = { ...start, data: { ...start.data, ordinal: 8 } };
+    const finish = { ...start, type: 'tool-finished', data: { ...start.data, output: 'recovered', success: false } };
+    const first = Stream.instances[0];
+    act(() => {
+      first.emit('snapshot', { events: [native], total: 2, acpToolEvents: [start] });
+      first.emit('agent', start); // overlap on a live connection must not create another card
+      first.emit('agent', { type: 'status', sessionId: 's1', data: { busy: false } });
+      first.onerror?.();
+      vi.advanceTimersByTime(500);
+      Stream.instances[1].emit('snapshot', { events: [native], total: 2, acpToolEvents: [start, finish, other] });
+    });
+    flushFrames();
+
+    const tools = eventsToBlocks(current.events).filter(card => card.kind === 'tool');
+    expect(tools).toMatchObject([
+      { toolOrdinal: 7, state: 'running' },
+      { toolOrdinal: 7, acpProvider: 'peer', state: 'done', output: 'recovered', success: false },
+      { toolOrdinal: 8, acpProvider: 'peer', state: 'running' },
+    ]);
+    rpc.call.mockResolvedValueOnce({ events: page(0, 1), loaded: 2 });
+    await load();
+    expect(rpc.call).toHaveBeenCalledWith('session.loadEarlier', { sessionId: 's1', excludeFromTail: 1 });
+  });
+
 it('reconstructs independent waits from SSE snapshots and clears stale waits on reconnect', () => {
 vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 render('s1');

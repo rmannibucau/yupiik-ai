@@ -281,7 +281,9 @@ class WebSearchToolTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static String parallelPayload() {

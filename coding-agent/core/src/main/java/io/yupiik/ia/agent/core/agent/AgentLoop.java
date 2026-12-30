@@ -500,6 +500,11 @@ public class AgentLoop {
         return sandbox;
     }
 
+    /** Shared notification boundary for turns routed outside the native loop. */
+    public NotificationService notificationService() {
+        return notificationService;
+    }
+
     public AgentLoop(
             final SubagentDeliveryBus deliveryBus,
             final ChatClient chatClient,

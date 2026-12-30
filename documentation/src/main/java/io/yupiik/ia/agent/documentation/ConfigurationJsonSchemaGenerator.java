@@ -467,7 +467,40 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
             }
             defaultValue(mapper, doc.get("defaultValue"), property).ifPresent(v -> property.put("default", v));
         }
+        if (target == SchemaTarget.YCA
+                && "io.yupiik.ia.agent.core.configuration.AcpClientConfiguration".equals(schemaKey)) {
+            describeAcpEnvironment(defs, map(properties.get("environment")));
+        }
         return rewritten;
+    }
+
+    private void describeAcpEnvironment(final Map<String, Object> defs, final Map<String, Object> property) {
+        // ACP uses plain Fusion binding, unlike the sandbox and custom tool JSON loaders.
+        final var definition = new LinkedHashMap<>(map(defs.get("SandboxEnvironment")));
+        final var properties = new LinkedHashMap<>(map(definition.get("properties")));
+        final var set = new LinkedHashMap<>(map(properties.get("set")));
+        set.remove("type");
+        set.put(
+                "anyOf",
+                List.of(
+                        Map.of("type", "string"),
+                        Map.of(
+                                "type", "object",
+                                "required", List.of("$asList"),
+                                "properties",
+                                        Map.of(
+                                                "$asList",
+                                                Map.of(
+                                                        "const",
+                                                        true,
+                                                        "description",
+                                                        "Tell Fusion to bind this object as a map of environment variables.")),
+                                "additionalProperties", Map.of("type", "string"))));
+        properties.put("set", set);
+        definition.put("title", "AcpEnvironment");
+        definition.put("properties", properties);
+        defs.put("AcpEnvironment", definition);
+        property.put("$ref", "#/$defs/AcpEnvironment");
     }
 
     private Class<?> componentType(final String className, final String name) {

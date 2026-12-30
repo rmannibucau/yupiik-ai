@@ -60,8 +60,10 @@ import java.util.regex.Pattern;
  */
 public class LazyJsonConfigurationSource implements ConfigurationSource {
     public static final String PROJECT_PROVIDER_SETTINGS = "yca.configuration.project.providerSettings";
+    public static final String PROJECT_ACP_FORWARDING_CONFLICT = "yca.configuration.project.acpForwardingConflict";
     private static final Pattern CUSTOM_ENVIRONMENT_SET =
             Pattern.compile("tools\\.custom\\.[0-9]+\\.environment\\.set");
+    private static final Pattern ACP_MCP_SERVERS = Pattern.compile("acp\\.clients\\.[0-9]+\\.mcpServers(?:\\..*)?");
     private static final String PREFIX = "yca.";
     private static final String INHERIT = "$inherit";
     private static final String GLOBAL_CONFIG_KEY = PREFIX + "configuration.json";
@@ -80,6 +82,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         OPEN_TELEMETRY,
         CUSTOM_TOOLS,
         MCP_OAUTH,
+        ACP_MCP_FORWARDING,
         VAULT_OR_STORAGE_HOME,
         NONE
     }
@@ -146,7 +149,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         // Project $inherit:false must not discard trusted execution or telemetry policy.
         // In particular, a repository must never enable export or redirect credentials.
         return key -> {
-            if (PROJECT_PROVIDER_SETTINGS.equals(key)) {
+            if (PROJECT_PROVIDER_SETTINGS.equals(key) || PROJECT_ACP_FORWARDING_CONFLICT.equals(key)) {
                 return child.get(key);
             }
             return trustedSetting(key) != TrustedSetting.NONE
@@ -200,6 +203,9 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         if (inNamespace(normalized, "mcp.oauthServers")) {
             return TrustedSetting.MCP_OAUTH;
         }
+        if (ACP_MCP_SERVERS.matcher(normalized).matches()) {
+            return TrustedSetting.ACP_MCP_FORWARDING;
+        }
         if (inNamespace(normalized, "vault") || "storageHome".equals(normalized) || "storage.home".equals(normalized)) {
             return TrustedSetting.VAULT_OR_STORAGE_HOME;
         }
@@ -211,6 +217,15 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
     }
 
     private static void rejectProjectTrustedSettings(final Object value, final String prefix, final Path path) {
+        if (value instanceof List<?> list) {
+            // ACP client settings can be expressed in a JSON array or via flattened indexed keys.
+            if (inNamespace(prefix, "acp.clients")) {
+                for (var index = 0; index < list.size(); index++) {
+                    rejectProjectTrustedSettings(list.get(index), prefix + "." + index, path);
+                }
+            }
+            return;
+        }
         if (value instanceof Map<?, ?> map) {
             for (final var entry : map.entrySet()) {
                 final var key = KEY_NORMALIZER.apply(
@@ -223,6 +238,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                             case OPEN_TELEMETRY -> "override OpenTelemetry settings ('" + key + "' in " + path + ")";
                             case CUSTOM_TOOLS -> "override tools.custom settings";
                             case MCP_OAUTH -> "define MCP OAuth servers";
+                            case ACP_MCP_FORWARDING -> "configure ACP MCP forwarding";
                             case VAULT_OR_STORAGE_HOME -> "configure the credential vault or storage home";
                             case NONE -> null;
                         };
@@ -269,7 +285,16 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 return source;
             }
             final var providerSettings = Boolean.toString(hasProjectProviderSettings(document));
-            return key -> PROJECT_PROVIDER_SETTINGS.equals(key) ? providerSettings : source.get(key);
+            final var acpForwardingConflict = Boolean.toString(hasProjectAcpForwardingConflict(document, ""));
+            return key -> {
+                if (PROJECT_PROVIDER_SETTINGS.equals(key)) {
+                    return providerSettings;
+                }
+                if (PROJECT_ACP_FORWARDING_CONFLICT.equals(key)) {
+                    return acpForwardingConflict;
+                }
+                return source.get(key);
+            };
         } catch (final IOException e) {
             throw new UncheckedIOException("Invalid configuration file: '" + path + "'", e);
         }
@@ -284,6 +309,22 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                             || key.equals("httpClient")
                             || key.startsWith("httpClient.")
                             || key.equals("yca") && hasProjectProviderSettings(entry.getValue());
+                });
+    }
+
+    private static boolean hasProjectAcpForwardingConflict(final Object value, final String prefix) {
+        // Even trusted flat/CLI opt-in must not resolve against a project-controlled peer or server.
+        if (inNamespace(prefix, "acp.clients")
+                || inNamespace(prefix, "mcp.servers")
+                || inNamespace(prefix, "mcp.oauthServers")
+                || inNamespace(prefix, "mcp.enabled")) {
+            return true;
+        }
+        return value instanceof Map<?, ?> map
+                && map.entrySet().stream().anyMatch(entry -> {
+                    final var key = KEY_NORMALIZER.apply(
+                            prefix.isEmpty() ? entry.getKey().toString() : prefix + "." + entry.getKey());
+                    return hasProjectAcpForwardingConflict(entry.getValue(), key);
                 });
     }
 

@@ -712,6 +712,8 @@ class NotificationServiceTest {
                 baseline.hooks(),
                 notifications,
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 }

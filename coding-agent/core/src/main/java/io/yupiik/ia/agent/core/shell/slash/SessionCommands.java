@@ -245,6 +245,15 @@ public class SessionCommands implements SlashCommandSet {
         final var mode = request.mode();
         final var path = request.path();
 
+        final var runtime = env.session().runtime();
+        if (AcpShell.selected(runtime)
+                && ("compact".equals(mode)
+                        || "prune".equals(mode)
+                        || "llm-payload".equals(mode)
+                        || "next-request".equals(mode))) {
+            return ShellOutcome.status(AcpShell.managed(runtime));
+        }
+
         if (CHECK.equals(mode)) {
             return checkContext(path, env);
         }
@@ -262,7 +271,6 @@ public class SessionCommands implements SlashCommandSet {
                                 : "a context operation is already pending this turn");
             }
             final var sessionId = env.session().sessionId();
-            final var runtime = env.session().runtime();
             if ("prune".equals(mode)) {
                 final var applied = agentSessionService.prune(sessionId, runtime);
                 return ShellOutcome.status(applied.message());

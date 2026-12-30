@@ -91,7 +91,7 @@ class WebPermissionMetadataTest {
                             }
                         }) {
             final var service =
-                    new AgentSessionService(null, null, null, null, null, null, null, null, configuration, null);
+                    new AgentSessionService(null, null, null, null, null, null, null, null, configuration, null, null);
             final var rpc = new WebJsonRpc(
                     null,
                     service,
@@ -120,7 +120,7 @@ class WebPermissionMetadataTest {
                         List.of(new WebJsonRpc.McpDto("yca", "NOT_STARTED", "in-process", null)),
                         metadata.mcpServers());
                 assertEquals(List.of(), metadata.modelCandidates());
-                assertEquals(List.of(), metadata.providerCandidates());
+                assertEquals(service.interactiveProviderIds(), metadata.providerCandidates());
                 assertEquals(mode, metadata.permissionMode());
                 assertEquals(enabled && !"full_yolo".equals(mode), metadata.sandboxEnabled());
                 final var json = mapper.toString(metadata);

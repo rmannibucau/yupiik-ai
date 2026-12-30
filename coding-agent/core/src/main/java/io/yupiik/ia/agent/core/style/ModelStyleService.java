@@ -135,9 +135,7 @@ public class ModelStyleService {
             // the family tone carries the provider hue; each model shades it deterministically
             lightness = modelLightness(model);
         } else {
-            hue = providerHue(provider);
-            chroma = PROVIDER_SATURATION;
-            lightness = modelLightness(model);
+            return implicitModelStyle(provider.id(), model, bold, dark);
         }
 
         final var hex = toHex(hslToRgb(hue, chroma, lightness));
@@ -162,10 +160,32 @@ public class ModelStyleService {
         if (provider.color() != null && !provider.color().isBlank()) {
             return adjustContrast(toHex(parseHex(provider.color())), dark);
         }
-        if (provider.id() == null || provider.id().isBlank()) {
+        return implicitProviderColor(provider.id(), dark);
+    }
+
+    /** A provider without a native configuration, such as an ACP peer. */
+    public String implicitProviderColor(final String providerId) {
+        return implicitProviderColor(providerId, effectiveBackground());
+    }
+
+    /** A provider without a native configuration, against an explicit background. */
+    public String implicitProviderColor(final String providerId, final boolean dark) {
+        if (providerId == null || providerId.isBlank()) {
             return neutralColor(dark);
         }
-        return adjustContrast(toHex(hslToRgb(providerHue(provider), PROVIDER_SATURATION, 0.66)), dark);
+        return adjustContrast(toHex(hslToRgb(providerHue(providerId), PROVIDER_SATURATION, 0.66)), dark);
+    }
+
+    /** Uses the provider family palette without borrowing any native model configuration. */
+    public ModelStyle implicitModelStyle(final String providerId, final String model, final boolean bold) {
+        return implicitModelStyle(providerId, model, bold, effectiveBackground());
+    }
+
+    /** Uses the provider family palette against an explicit background. */
+    public ModelStyle implicitModelStyle(
+            final String providerId, final String model, final boolean bold, final boolean dark) {
+        final var hex = toHex(hslToRgb(providerHue(providerId), PROVIDER_SATURATION, modelLightness(model)));
+        return new ModelStyle(adjustContrast(hex, dark), bold);
     }
 
     private static String neutralColor(final boolean dark) {
@@ -274,9 +294,8 @@ public class ModelStyleService {
     }
 
     /** Deterministic hue (degrees) derived from the provider id, stable regardless of list position. */
-    private static double providerHue(final ProviderConfiguration provider) {
-        final var seed =
-                provider == null || provider.id() == null ? 0 : provider.id().hashCode();
+    private static double providerHue(final String providerId) {
+        final var seed = providerId == null ? 0 : providerId.hashCode();
         return (seed & 0x7FFFFFFF) % 360;
     }
 

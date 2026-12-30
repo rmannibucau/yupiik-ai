@@ -62,6 +62,8 @@ import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.acp.AcpControls;
+import io.yupiik.ia.agent.core.acp.AcpProcessRegistry.McpTarget;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
@@ -71,9 +73,10 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.MetricsDisplayMode;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
-import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
+import io.yupiik.ia.agent.core.llm.Message;
+import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.notifications.NotificationService;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
@@ -103,8 +106,10 @@ import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.links.LocalFileLink;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
+import io.yupiik.ia.agent.core.shell.slash.AcpShell;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
+import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
 import io.yupiik.ia.agent.core.shell.slash.ExecutingToolsView;
 import io.yupiik.ia.agent.core.shell.slash.OpendiffCommands;
 import io.yupiik.ia.agent.core.shell.slash.ShellInputRouting;
@@ -394,6 +399,7 @@ public class TuiCommand implements Runnable {
     private static final long DEFAULT_HEARTBEAT_RENDER_INTERVAL_MILLIS = 3_500;
 
     private static final Pattern SPLIT_COMMAND = Pattern.compile("\\s+");
+    private static final Pattern ACP_LABEL_CONTROLS = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]");
 
     public TuiCommand(
             final TuiConf conf,
@@ -540,6 +546,22 @@ public class TuiCommand implements Runnable {
         this.persistHistory = tuiConfiguration.history();
         this.completionEngine = new CompletionEngine(this.slashRegistry, new ArgCompletion.Env() {
             @Override
+            public boolean acpSelected() {
+                return isAcp(active());
+            }
+
+            @Override
+            public AcpControls acpControls() {
+                final var current = active();
+                final var runtime = current == null ? null : current.runtime();
+                return runtime == null ? AcpControls.empty() : runtime.acpControls();
+            }
+
+            public List<String> remoteCommands() {
+                final var current = active();
+                return current == null ? List.of() : AcpShell.remoteCommands(current.runtime());
+            }
+
             public List<String> models() {
                 ensureModelsLoaded();
                 final var current = active();
@@ -548,11 +570,7 @@ public class TuiCommand implements Runnable {
 
             @Override
             public List<String> providers() {
-                return providerManager == null || providerManager.providers() == null
-                        ? List.of()
-                        : providerManager.providers().stream()
-                                .map(ProviderConfiguration::id)
-                                .toList();
+                return CompletionSources.providersOf(agentSessionService, providerManager);
             }
 
             @Override
@@ -600,6 +618,9 @@ public class TuiCommand implements Runnable {
             @Override
             public List<String> variants() {
                 final var current = active();
+                if (isAcp(current)) {
+                    return List.of();
+                }
                 final var model = chatClient == null
                         ? null
                         : chatClient.model(current == null ? null : current.session.chatSettings());
@@ -1399,17 +1420,7 @@ public class TuiCommand implements Runnable {
      */
     private void appendLogRegion(
             final UiState target, final Level level, final String loggerName, final String message, final long at) {
-        final var settings = target.session.chatSettings();
-        final var mode = target.session.runtime() == null
-                ? null
-                : String.valueOf(target.session.runtime().permissions().mode());
-        final var ctx = new SpeakerLabels.Ctx(
-                chatClient == null ? null : chatClient.model(settings),
-                chatClient == null ? null : chatClient.providerId(settings),
-                target.activeAgent,
-                mode,
-                target.sessionId,
-                null);
+        final var ctx = speakerContext(target);
         target.model.appendTranscript(ConversationTranscript.LOG_BEGIN + "\n"
                 + speakerLabels.logsLabel(ctx.at(at)) + "\n"
                 + level.getName() + " " + shortLoggerName(loggerName) + "\n"
@@ -1795,6 +1806,23 @@ public class TuiCommand implements Runnable {
     }
 
     private void onEvent(final AgentEvent event, final UiState state) {
+        if (event instanceof AgentEvent.AcpControlsChanged) {
+            if (Objects.equals(event.sessionId(), state.sessionId)) {
+                if (acpUsage(state) == null) {
+                    state.acpUsage = null;
+                }
+                refreshLabels(state);
+                final var visible = active();
+                if (visible != null) {
+                    // The tab list can display a changed mode even for a background tab.
+                    visible.dirty = true;
+                    if (visible == state) {
+                        recomputePendingCompletion();
+                    }
+                }
+            }
+            return;
+        }
         if (event instanceof AgentEvent.Pause pause) {
             if (Objects.equals(pause.sessionId(), state.sessionId)) {
                 applyProviderPause(state, pause);
@@ -1883,6 +1911,7 @@ public class TuiCommand implements Runnable {
             // text which stays on the short busy/ready state: recording it before the model
             // event lets the shared transcript keep the "error: ..." line for history while
             // the status strip shows it as an error (clearError runs on the next submit).
+            state.wait = null;
             modelError(state, error.message());
             state.model.onEvent(event);
             state.model.status("ready");
@@ -2043,21 +2072,29 @@ public class TuiCommand implements Runnable {
                 state.notification = null;
                 state.notificationShownAt = 0;
             }
-            // the interrupt dropped the queues (see interruptTurn): nothing may auto-submit after
-            // a cancel, even a prompt re-queued in the race window
-            if (!state.interrupted) {
-                if (!state.pendingPrompts.isEmpty()) {
-                    final var runner = state.runner;
-                    if (runner != null && !state.model.busy()) {
-                        final var next = state.pendingPrompts.removeFirst();
-                        runLater(state, () -> submitPrompt(next, state, false));
-                    }
-                }
-                // startup prompts run one turn each: the next one starts now that this turn ended
-                if (!state.initialPrompts.isEmpty() && state.runner != null && !state.model.busy()) {
-                    runLater(state, () -> submitNextInitialPrompt(state));
+            if (!state.pendingPrompts.isEmpty() || !state.initialPrompts.isEmpty()) {
+                final var turn = state.inFlight;
+                // The terminal event can arrive before TurnRunner releases its route admission.
+                // Starting a queued turn from that event alone can reject it as still busy.
+                if (turn != null) {
+                    turn.whenComplete((_, _) -> runLater(state, () -> drainAfterTurn(state, turn)));
+                } else {
+                    runLater(state, () -> drainAfterTurn(state, null));
                 }
             }
+        }
+    }
+
+    private void drainAfterTurn(final UiState state, final CompletableFuture<Boolean> turn) {
+        // Stop clears the queues; ignore stale completions after another turn has started.
+        if (state.inFlight != turn || state.interrupted || state.runner == null || state.model.busy()) {
+            return;
+        }
+        final var pending = state.pendingPrompts.pollFirst();
+        if (pending != null) {
+            submitPrompt(pending, state, false);
+        } else {
+            submitNextInitialPrompt(state);
         }
     }
 
@@ -2230,8 +2267,16 @@ public class TuiCommand implements Runnable {
                 if (event instanceof final MouseEvent pickMouse) {
                     return onPickerMouse(pickMouse, state);
                 }
-                if (event instanceof final KeyEvent pickKey && !state.picker.confirm(pickKey)) {
-                    state.picker.stroke(pickKey, scrollService);
+                if (event instanceof final KeyEvent pickKey) {
+                    if (state.picker.title.startsWith("Stage these instructions for ")
+                            && pickKey.hasShift()
+                            && (pickKey.isKey(KeyCode.PAGE_UP) || pickKey.isKey(KeyCode.PAGE_DOWN))) {
+                        scrollTranscript(
+                                state,
+                                pickKey.isKey(KeyCode.PAGE_UP) ? -scrollService.pageRows() : scrollService.pageRows());
+                    } else if (!state.picker.confirm(pickKey)) {
+                        state.picker.stroke(pickKey, scrollService);
+                    }
                 }
                 return true;
             }
@@ -2648,11 +2693,17 @@ public class TuiCommand implements Runnable {
                 notify(state, "Mode changes belong to the session authority");
                 return true;
             }
-            // shift+tab flips plan/build like /mode (tab stays on completion)
-            slash(
-                    "/mode " + (state.session.runtime().permissions().mode() == AgentMode.BUILD ? "plan" : "build"),
-                    runner,
-                    state);
+            if (isAcp(state)) {
+                if (!pickAcpControl(state, runner, "mode")) {
+                    notify(state, "No selectable ACP mode; see /acp config");
+                }
+            } else {
+                // Native sessions retain the plan/build toggle (plain Tab stays on completion).
+                slash(
+                        "/mode " + (state.session.runtime().permissions().mode() == AgentMode.BUILD ? "plan" : "build"),
+                        runner,
+                        state);
+            }
             return true;
         }
         if (key.isKey(KeyCode.TAB)) {
@@ -2889,7 +2940,7 @@ public class TuiCommand implements Runnable {
         acknowledgeInteraction(state);
         dismissCompletion(state);
         state.inputRoutingPending = true;
-        final var routing = ShellInputRouting.resolve(text, slashRegistry, io(runner, state))
+        final var routing = ShellInputRouting.resolve(text, slashRegistry, env(runner, state))
                 .toCompletableFuture();
         // Ordinary input and known commands already resolve on the UI thread. Do not defer
         // their dispatch behind subsequent key events (which can start new completion lookups).
@@ -2907,7 +2958,7 @@ public class TuiCommand implements Runnable {
                 switch (decision) {
                     case COMMAND -> {
                         clearError(state);
-                        slash(text, runner, state);
+                        slash(text.stripLeading(), runner, state);
                     }
                     case PROMPT -> {
                         if (!agentSessionService.isResumeAlias(text)) {
@@ -3023,7 +3074,7 @@ public class TuiCommand implements Runnable {
             state.input.clear();
             return;
         }
-        if (agentSessionService.isResumeAlias(text)) {
+        if (!isAcp(state) && agentSessionService.isResumeAlias(text)) {
             startResumeTurn(state);
             return;
         }
@@ -3033,10 +3084,13 @@ public class TuiCommand implements Runnable {
         state.model.startUserTurn(text, pinToBottom);
         state.interrupted = false;
         waiting(state, BusyLabels.thinking(0), SpinnerStyle.CLOCK);
-        final var override = agentSessionService.agentOverride(text);
-        final var agentName = override.agentName() != null ? override.agentName() : state.activeAgent;
-        final var prompt = override.prompt();
-        startTurn(state, agentName, prompt);
+        if (isAcp(state)) {
+            startTurn(state, null, text.stripLeading().startsWith("//") ? text.stripLeading() : text);
+        } else {
+            final var override = agentSessionService.agentOverride(text);
+            startTurn(
+                    state, override.agentName() != null ? override.agentName() : state.activeAgent, override.prompt());
+        }
     }
 
     /**
@@ -3053,6 +3107,7 @@ public class TuiCommand implements Runnable {
     private void startTurn(final UiState state, final String agentName, final String prompt) {
         state.providerWaits.clear(null);
         state.turnCompleted = false;
+        final var acp = isAcp(state);
         state.inFlight = turnRunner
                 .submit(new TurnRunner.TurnRequest(
                         state.session.runtime().loop(),
@@ -3071,8 +3126,17 @@ public class TuiCommand implements Runnable {
                     if (state.inFlight == inFlight) {
                         state.wait = null;
                         state.providerWaits.clear(null);
+                        if (acp && !state.turnCompleted) {
+                            // Transport failures emit Error. Limits/refusals can end with only a
+                            // notice, which does not release the transcript's busy flag.
+                            state.model.busy(false);
+                            state.model.status("ready");
+                            if (!state.interrupted && !activeError(state)) {
+                                modelError(state, "ACP turn failed without a diagnostic");
+                            }
+                        }
                         tabManager.refreshStatus(state);
-                        if (error == null) {
+                        if (error == null && !acp) {
                             notify(state, "maven knowledge index still running - prompt not sent");
                         }
                     }
@@ -3099,6 +3163,82 @@ public class TuiCommand implements Runnable {
         }
     }
 
+    private boolean pickAcpControl(final UiState state, final TuiRunner runner, final String category) {
+        final var runtime = state.runtime();
+        final var delegate = runtime.acpDelegate();
+        final var options = runtime.acpControls().options().stream()
+                .filter(option -> category.equals(option.category()))
+                .toList();
+        if (delegate == null
+                || options.size() != 1
+                || options.getFirst().choices().isEmpty()) {
+            return false;
+        }
+        if (state.model.busy() || !state.pendingPrompts.isEmpty()) {
+            modelError(state, "Cannot change ACP " + category + " while a turn or queued prompt is pending");
+            return true;
+        }
+        final var option = options.getFirst();
+        final var choices = new LinkedHashMap<String, AcpControls.Choice>();
+        final var items = new ArrayList<String>();
+        items.add("Keep current " + category);
+        for (final var choice : option.choices()) {
+            if (!choice.id().equals(option.value())) {
+                final var row = items.size() + ". " + acpLabel(state, choice.name() + " (" + choice.id() + ")");
+                choices.put(row, choice);
+                items.add(row);
+            }
+        }
+        final Runnable cancel = () -> {
+            // A bare /model may be a scripted startup command.
+            if ("model".equals(category)) {
+                submitNextInitialPrompt(state);
+            }
+        };
+        clearError(state);
+        openPicker(
+                state,
+                "ACP " + category + ": " + acpValue(state, option),
+                items,
+                0,
+                selected -> {
+                    final var choice = choices.get(selected);
+                    if (choice == null) {
+                        cancel.run();
+                        return;
+                    }
+                    executor.execute(() -> {
+                        try {
+                            if (state.runtime() != runtime
+                                    || !runtime.acpControls().options().contains(option)) {
+                                throw new IllegalStateException("ACP options changed; reopen the picker");
+                            }
+                            runtime.setAcpOption(delegate, option.id(), choice.id());
+                            runLater(state, () -> {
+                                if (state.runtime() == runtime && runtime.acpDelegate() == delegate) {
+                                    apply(
+                                            ShellOutcome.status("ACP " + category + ": " + acpValue(state, category)),
+                                            runner,
+                                            state);
+                                }
+                            });
+                        } catch (final RuntimeException failure) {
+                            runLater(
+                                    state,
+                                    () -> apply(
+                                            ShellOutcome.error("ACP " + category + " change failed: "
+                                                    + acpLabel(
+                                                            state,
+                                                            Objects.toString(failure.getMessage(), "Unknown error"))),
+                                            runner,
+                                            state));
+                        }
+                    });
+                },
+                cancel);
+        return true;
+    }
+
     private void slash(final String text, final TuiRunner runner, final UiState state) {
         if (productLifecycle != null) {
             submitProduct(text, runner, state);
@@ -3107,6 +3247,20 @@ public class TuiCommand implements Runnable {
         // Includes modal-only commands and shortcut-generated commands, before any early return.
         promptHistory.add(text);
         final var parts = SPLIT_COMMAND.split(text.substring(1), 2);
+        final var command = parts[0].toLowerCase(Locale.ROOT);
+        // The shared registry owns /variant and /mode, including ACP option dispatch.
+        final var blocked = "variant".equals(command) || "mode".equals(command)
+                ? null
+                : AcpShell.blockedControl(state.runtime(), command);
+        if (blocked != null) {
+            notify(state, blocked);
+            submitNextInitialPrompt(state);
+            return;
+        }
+        if ("provider".equals(command) && (state.model.busy() || !state.pendingPrompts.isEmpty())) {
+            notify(state, "Cannot switch providers while a turn or queued prompt is pending");
+            return;
+        }
         if ("btw".equals(parts[0].toLowerCase(Locale.ROOT))) {
             btw(parts.length > 1 ? parts[1].strip() : "", runner, state);
             return;
@@ -3121,6 +3275,19 @@ public class TuiCommand implements Runnable {
         // an inline-code span made slash commands look exactly like `code`; plain text (under
         // the You bar) stays visually distinct from code tokens
         state.model.appendTranscript("\n\n---\n\n" + state.model.userMarker() + "\n\n" + text + "\n");
+        if (isAcp(state)
+                && "model".equals(command)
+                && (parts.length == 1 || parts[1].isBlank())
+                && pickAcpControl(state, runner, "model")) {
+            return;
+        }
+        if (isAcp(state) && "metrics".equals(command) && (parts.length == 1 || parts[1].isBlank())) {
+            apply(
+                    ShellOutcome.status("ACP call counts are not reported; see /usage for agent-reported usage"),
+                    runner,
+                    state);
+            return;
+        }
         // the TUI keeps its modal-driven plan editor (Enter/Esc handling needs the widget stack)
         if ("editplan".equals(parts[0].toLowerCase(Locale.ROOT))) {
             editPlan(parts.length > 1 ? parts[1].strip() : "", runner, state);
@@ -3405,30 +3572,54 @@ public class TuiCommand implements Runnable {
         if (productLifecycle != null) {
             return;
         }
-        final var settings = state.session.chatSettings();
-        final var mode = state.session.runtime() == null
-                ? null
-                : String.valueOf(state.session.runtime().permissions().mode());
-        final var ctx = new SpeakerLabels.Ctx(
-                chatClient == null ? null : chatClient.model(settings),
-                chatClient == null ? null : chatClient.providerId(settings),
-                state.activeAgent,
-                mode,
-                state.sessionId,
-                null);
+        final var ctx = speakerContext(state);
         state.model.setLabels(speakerLabels.userLabel(ctx), speakerLabels.assistantLabel(ctx));
         state.model.setFeedbackLabelResolver((identity, user, at) -> {
-            final var captured = identity == null
-                    ? ctx.at(at)
-                    : new SpeakerLabels.Ctx(identity.model(), identity.provider(), identity.agent(), null, null, null)
-                            .at(at);
+            final var captured = (identity == null ? ctx : capturedSpeakerContext(identity)).at(at);
             return user ? speakerLabels.userLabel(captured) : speakerLabels.assistantLabel(captured);
         });
         state.model.setLabelResolver((identity, user) -> {
-            final var ictx =
-                    new SpeakerLabels.Ctx(identity.model(), identity.provider(), identity.agent(), null, null, null);
+            final var ictx = capturedSpeakerContext(identity);
             return user ? speakerLabels.userLabel(ictx) : speakerLabels.assistantLabel(ictx);
         });
+    }
+
+    private SpeakerLabels.Ctx capturedSpeakerContext(final Message.Identity identity) {
+        // Persisted identities do not record peer controls; never use current controls for replay.
+        final var acp = configuration != null
+                && configuration.acp() != null
+                && configuration.acp().clients() != null
+                && configuration.acp().clients().stream()
+                        .anyMatch(client -> Objects.equals(client.id(), identity.provider()));
+        return new SpeakerLabels.Ctx(
+                identity.model(), identity.provider(), identity.agent(), null, null, null, acp, null);
+    }
+
+    private SpeakerLabels.Ctx speakerContext(final UiState state) {
+        final var runtime = state.runtime();
+        final var delegate = runtime == null ? null : runtime.acpDelegate();
+        if (delegate != null) {
+            final var controls = delegate.controls();
+            return new SpeakerLabels.Ctx(
+                    AcpShell.controlLabel(runtime, controls, "model"),
+                    delegate.providerId(),
+                    null,
+                    AcpShell.controlLabel(runtime, controls, "mode"),
+                    state.sessionId,
+                    null,
+                    true,
+                    AcpShell.controlLabel(runtime, controls, "thought_level"));
+        }
+        final var settings = state.session.chatSettings();
+        return new SpeakerLabels.Ctx(
+                chatClient == null ? null : chatClient.model(settings),
+                chatClient == null ? null : chatClient.providerId(settings),
+                state.activeAgent,
+                runtime == null ? null : String.valueOf(runtime.permissions().mode()),
+                state.sessionId,
+                null,
+                false,
+                chatClient == null ? null : chatClient.resolvedVariant(settings));
     }
 
     private ShellFrontend frontend(final TuiRunner runner, final UiState state) {
@@ -3445,6 +3636,22 @@ public class TuiCommand implements Runnable {
 
             @Override
             public void onEvent(final AgentEvent event) {
+                // ACP usage events do not carry a native model. Keep them separate so a late
+                // native quota refresh cannot overwrite the selected agent's token counters.
+                if (event instanceof AgentEvent.UsageUpdated usage
+                        && usage.model() == null
+                        && usage.subagentId() == null) {
+                    final var runtime = state.runtime();
+                    final var delegate = runtime == null ? null : runtime.acpDelegate();
+                    if (delegate != null) {
+                        runLater(state, () -> {
+                            if (state.runtime() == runtime && runtime.acpDelegate() == delegate) {
+                                state.acpUsage = new UiState.AcpUsage(delegate, usage);
+                            }
+                        });
+                        return;
+                    }
+                }
                 runLater(state, () -> TuiCommand.this.onEvent(event, state));
             }
 
@@ -3464,7 +3671,21 @@ public class TuiCommand implements Runnable {
 
             @Override
             public void notice(final AgentEvent.Notice.Level level, final String message) {
-                runLater(state, () -> TuiCommand.notify(state, message));
+                runLater(state, () -> {
+                    if (level != AgentEvent.Notice.Level.INFO && isAcp(state)) {
+                        // ACP refusals, limits and unsettled cancellations are notices; transport
+                        // and startup failures already arrive as AgentEvent.Error.
+                        TuiCommand.this.onEvent(
+                                new AgentEvent.Notice(
+                                        level,
+                                        message,
+                                        state.sessionId,
+                                        state.runtime().workdir()),
+                                state);
+                    } else {
+                        TuiCommand.notify(state, message);
+                    }
+                });
             }
 
             @Override
@@ -3683,6 +3904,48 @@ public class TuiCommand implements Runnable {
                             0,
                             value -> future.complete(Optional.of(value)),
                             () -> future.complete(Optional.empty()));
+                });
+                return future;
+            }
+
+            @Override
+            public CompletionStage<Optional<String>> pickForAcp(final String title, final List<String> options) {
+                final var future = interaction(state);
+                runLater(state, () -> {
+                    if (future.isDone()) {
+                        return;
+                    }
+                    if (hiddenInteraction.get() != null || state.picker != null) {
+                        future.complete(Optional.empty());
+                        return;
+                    }
+                    final var previewStart = title.indexOf("\n\n");
+                    final var items = new ArrayList<>(options);
+                    if (previewStart != -1) {
+                        // The modal title is clipped to one line. Put reviewed text in the scrollable picker body.
+                        title.substring(previewStart + 2).lines().forEach(line -> {
+                            if (line.isEmpty()) {
+                                items.add("| ");
+                            }
+                            for (int offset = 0; offset < line.length(); offset += 40) {
+                                items.add("| " + line.substring(offset, Math.min(offset + 40, line.length())));
+                            }
+                        });
+                    }
+                    openPicker(
+                            state,
+                            previewStart == -1 ? title : title.substring(0, previewStart),
+                            items,
+                            0,
+                            selected -> future.complete(
+                                    options.contains(selected) ? Optional.of(selected) : Optional.empty()),
+                            () -> future.complete(Optional.empty()));
+                    final var bound = state.picker;
+                    future.whenComplete((_, _) -> runLater(state, () -> {
+                        if (state.picker == bound) {
+                            state.picker = null;
+                        }
+                    }));
                 });
                 return future;
             }
@@ -4021,10 +4284,37 @@ public class TuiCommand implements Runnable {
      * active tab yet). Every provider-scoped completion slice (models, variants) is keyed by
      * this value, so each tab's provider gets its own lazily-fetched list.
      */
+    private static boolean isAcp(final UiState state) {
+        return state != null && AcpShell.selected(state.runtime());
+    }
+
+    private static String acpValue(final UiState state, final String category) {
+        return state.runtime().acpControls().options().stream()
+                .filter(option -> category.equals(option.category()))
+                .map(option -> acpValue(state, option))
+                .collect(joining(" / "));
+    }
+
+    private static String acpValue(final UiState state, final AcpControls.Option option) {
+        final var value = option.choices().stream()
+                .filter(choice -> choice.id().equals(option.value()))
+                .map(AcpControls.Choice::name)
+                .filter(name -> !name.isBlank())
+                .findFirst()
+                .orElse(option.value());
+        return acpLabel(state, value);
+    }
+
+    private static String acpLabel(final UiState state, final String value) {
+        return ACP_LABEL_CONTROLS
+                .matcher(state.runtime().redactForDisplay(value, state.sessionId))
+                .replaceAll("?");
+    }
+
     private String providerIdOf(final UiState state) {
-        return chatClient == null
-                ? ""
-                : chatClient.providerId(state == null || state.session == null ? null : state.session.chatSettings());
+        return state != null && state.runtime() != null
+                ? state.runtime().effectiveProviderId()
+                : chatClient == null ? "" : chatClient.providerId(null);
     }
 
     /** Lazily loads the tools slice (application-scoped) on first need. */
@@ -4097,7 +4387,7 @@ public class TuiCommand implements Runnable {
     private void ensureModelsLoaded() {
         final var activeState = active();
         final var providerId = providerIdOf(activeState);
-        if (chatClient == null || !completionCache.beginModelsLoad(providerId)) {
+        if (isAcp(activeState) || chatClient == null || !completionCache.beginModelsLoad(providerId)) {
             return;
         }
         executor.execute(() -> {
@@ -4118,7 +4408,7 @@ public class TuiCommand implements Runnable {
     private void ensureVariantsLoaded(final String model) {
         final var activeState = active();
         final var providerId = providerIdOf(activeState);
-        if (chatClient == null || !completionCache.beginVariantsLoad(providerId, model)) {
+        if (isAcp(activeState) || chatClient == null || !completionCache.beginVariantsLoad(providerId, model)) {
             return;
         }
         executor.execute(() -> {
@@ -5123,7 +5413,20 @@ public class TuiCommand implements Runnable {
         }
         final var style = modelStyleService.resolve(
                 chatClient.currentProvider(settings), model, !"light".equalsIgnoreCase(theme));
-        final var base = Style.EMPTY.fg(Color.hex(style.hex()));
+        return modelStyle(style);
+    }
+
+    private Style acpProviderStyle(final String providerId) {
+        return palette.style(modelStyleService.implicitProviderColor(providerId, !"light".equalsIgnoreCase(theme)));
+    }
+
+    private Style acpModelStyle(final String providerId, final String model) {
+        return modelStyle(
+                modelStyleService.implicitModelStyle(providerId, model, true, !"light".equalsIgnoreCase(theme)));
+    }
+
+    private Style modelStyle(final ModelStyleService.ModelStyle style) {
+        final var base = palette.style(style.hex());
         return style.bold() ? base.bold() : base;
     }
 
@@ -5167,7 +5470,7 @@ public class TuiCommand implements Runnable {
             final var closeable = width >= 6;
             // the leading mode mark (▪ plan / ◆ build) is tinted with that tab's own
             // mode color, so every tab - background ones included - shows its mode
-            final var mark = glyphs.modeMark(tabBuildMode(state));
+            final var mark = isAcp(state) ? "A" : glyphs.modeMark(tabBuildMode(state));
             final var body = " " + tabStatusIcon(state) + " " + mark + " " + tabTitle(state) + " ";
             // a padded label always fills the cell exactly: Paragraph aligns by
             // width, so a shorter line would drift away from the close zone
@@ -5264,6 +5567,83 @@ public class TuiCommand implements Runnable {
         return contribution().map(TuiUiContribution::title).orElse("yca");
     }
 
+    private void renderAcpSidebar(final Frame frame, final Rect inner, final UiState state) {
+        state.contextGaugeRect = null;
+        final var snapshot = acpUsage(state);
+        final var usage = snapshot == null ? Usage.EMPTY : snapshot.usage();
+        final var quota = snapshot == null ? null : snapshot.quota();
+        final var windows = sidebarQuotaWindows(quota != null && quota.supported() ? quota.windows() : List.of());
+        final var quotaRows = Math.min(windows.size(), Math.max(0, inner.height() - 2));
+        final var rows = Layout.vertical()
+                .constraints(Constraint.fill(), Constraint.length(quotaRows))
+                .split(inner);
+        final var provider = state.runtime().effectiveProviderId();
+        final var lines = new ArrayList<Line>();
+        lines.add(Line.from(Span.styled(AcpShell.providerLabel(state.runtime()), acpProviderStyle(provider))));
+        for (final var option : state.runtime().acpControls().options()) {
+            final var title =
+                    switch (Objects.toString(option.category(), "")) {
+                        case "mode" -> "mode";
+                        case "model" -> "model";
+                        case "thought_level" -> "variant";
+                        default -> "";
+                    };
+            if (!title.isEmpty()) {
+                final var value = acpValue(state, option);
+                lines.add(Line.from(
+                        Span.raw(title + " "),
+                        Span.styled(value, "model".equals(title) ? acpModelStyle(provider, value) : Style.EMPTY)));
+            }
+        }
+        final var details = new ArrayList<>(List.of(
+                AcpShell.managed(state.runtime()),
+                "",
+                "cwd " + workingDirectory(),
+                "session " + state.sessionId,
+                "",
+                "tokens in  " + formatTokens(usage.contextInputTokens()),
+                "tokens out " + formatTokens(usage.completionTokens()),
+                "context    " + formatTokens(snapshot == null ? 0 : snapshot.estimatedContextTokens()) + " ("
+                        + Math.round(snapshot == null ? 0 : snapshot.contextPercent()) + "%)"));
+        final var cached = acpCachedInput(usage.cacheReadTokens());
+        if (!cached.isEmpty()) {
+            details.add("cached     " + cached);
+        }
+        details.forEach(line -> lines.add(Line.from(Span.raw(line))));
+        final var delegate = state.runtime().acpDelegate();
+        final var servers = delegate == null ? List.<McpTarget>of() : delegate.mcpTargets();
+        if (!servers.isEmpty()) {
+            lines.add(Line.from(Span.raw("MCP servers (ACP)")));
+            for (final var server : servers) {
+                lines.add(Line.from(Span.raw(ellipsize(
+                        state.runtime().redactForDisplay(server.name(), state.sessionId) + " (" + server.transport()
+                                + ")",
+                        inner.width()))));
+            }
+        }
+        frame.renderWidget(
+                Paragraph.builder()
+                        .text(Text.from(lines.toArray(Line[]::new)))
+                        .overflow(Overflow.WRAP_WORD)
+                        .build(),
+                rows.getFirst());
+        renderSidebarQuota(
+                frame,
+                rows.get(1),
+                state,
+                windows,
+                Style.EMPTY.fg(Color.hex(palette.textMuted())),
+                Style.EMPTY.fg(Color.hex(palette.text())));
+    }
+
+    private static AgentEvent.UsageUpdated acpUsage(final UiState state) {
+        final var snapshot = state.acpUsage;
+        final var runtime = state.runtime();
+        return snapshot != null && runtime != null && snapshot.delegate() == runtime.acpDelegate()
+                ? snapshot.event()
+                : null;
+    }
+
     private void renderSidebar(final Rect rect, final Frame frame, final UiState state) {
         if (productLifecycle != null) {
             final var border = block(" " + productTitle() + " ");
@@ -5287,15 +5667,15 @@ public class TuiCommand implements Runnable {
         if (inner.isEmpty()) {
             return;
         }
+        if (isAcp(state)) {
+            renderAcpSidebar(frame, inner, state);
+            return;
+        }
         final var width = inner.width();
         final var label = Style.EMPTY.fg(Color.hex(palette.textMuted()));
         final var value = Style.EMPTY.fg(Color.hex(palette.text()));
         final var branch = gitBranch();
-        final var quotaWindows = state.model.quotaWindows().stream()
-                .sorted(Comparator.comparingLong(
-                        window -> window.windowSeconds() == null ? 0L : window.windowSeconds()))
-                .limit(2)
-                .toList();
+        final var quotaWindows = sidebarQuotaWindows(state.model.quotaWindows());
         final var showQuota = state.model.quotaVisible() && !quotaWindows.isEmpty() && inner.height() > 2;
         final var quotaRows = showQuota ? quotaWindows.size() : 0;
         final var rows = Layout.vertical()
@@ -5421,33 +5801,7 @@ public class TuiCommand implements Runnable {
         final var textRect = rows.getFirst();
         final var overflow = Math.max(0, lines.height() - textRect.height());
         frame.renderWidget(Paragraph.builder().text(lines).scroll(overflow).build(), textRect);
-        // Account usage shares the sidebar width with context, rather than overflowing a text row.
-        // The hover hit-areas are populated/cleared under this exact showQuota gate so they only
-        // ever track the frames where a gauge is actually drawn (no tooltip after a provider switch).
-        final var hoverAreas = new ArrayList<UiState.QuotaHoverArea>();
-        if (showQuota && !rows.get(1).isEmpty()) {
-            for (var i = 0; i < quotaWindows.size() && i < rows.get(1).height(); i++) {
-                final var window = quotaWindows.get(i);
-                final Double used = window.usedPercent() == null ? null : Math.clamp(window.usedPercent(), 0, 100);
-                final var kind = compactWindowLabel(window);
-                final var pctText = used == null ? "?" : Math.round(used) + "%";
-                final Color color = Color.hex(
-                        used == null ? "#777777" : used >= 90 ? "#ef4444" : used >= 70 ? "#f59e0b" : "#3b82f6");
-                final var rowRect = new Rect(
-                        rows.get(1).x(), rows.get(1).y() + i, rows.get(1).width(), 1);
-                frame.renderWidget(
-                        Paragraph.builder()
-                                .text(Text.from(
-                                        quotaWindowRow(rows.get(1).width(), kind, pctText, used, color, label, value)))
-                                .build(),
-                        rowRect);
-                final var reset = window.resetAtEpochSeconds();
-                if (reset != null && reset > 0) {
-                    hoverAreas.add(new UiState.QuotaHoverArea(rowRect, reset));
-                }
-            }
-        }
-        state.quotaHoverAreas = showQuota ? List.copyOf(hoverAreas) : List.of();
+        renderSidebarQuota(frame, rows.get(1), state, showQuota ? quotaWindows : List.of(), label, value);
 
         // the hover hit-area is only recorded while the gauge is actually drawn (no tooltip after
         // a provider switch or resize): cleared on every frame where the gauge is absent
@@ -5469,6 +5823,44 @@ public class TuiCommand implements Runnable {
                     rows.get(2));
             state.contextGaugeRect = rows.get(2);
         }
+    }
+
+    private static List<AgentEvent.UsageUpdated.Quota.Window> sidebarQuotaWindows(
+            final List<AgentEvent.UsageUpdated.Quota.Window> windows) {
+        return windows.stream()
+                .sorted(Comparator.comparingLong(
+                        window -> window.windowSeconds() == null ? 0L : window.windowSeconds()))
+                .limit(2)
+                .toList();
+    }
+
+    private static void renderSidebarQuota(
+            final Frame frame,
+            final Rect rect,
+            final UiState state,
+            final List<AgentEvent.UsageUpdated.Quota.Window> windows,
+            final Style label,
+            final Style value) {
+        final var hoverAreas = new ArrayList<UiState.QuotaHoverArea>();
+        for (var i = 0; !rect.isEmpty() && i < windows.size() && i < rect.height(); i++) {
+            final var window = windows.get(i);
+            final Double used = window.usedPercent() == null ? null : Math.clamp(window.usedPercent(), 0, 100);
+            final var kind = compactWindowLabel(window);
+            final var pctText = used == null ? "?" : Math.round(used) + "%";
+            final var color =
+                    Color.hex(used == null ? "#777777" : used >= 90 ? "#ef4444" : used >= 70 ? "#f59e0b" : "#3b82f6");
+            final var rowRect = new Rect(rect.x(), rect.y() + i, rect.width(), 1);
+            frame.renderWidget(
+                    Paragraph.builder()
+                            .text(Text.from(quotaWindowRow(rect.width(), kind, pctText, used, color, label, value)))
+                            .build(),
+                    rowRect);
+            final var reset = window.resetAtEpochSeconds();
+            if (reset != null && reset > 0) {
+                hoverAreas.add(new UiState.QuotaHoverArea(rowRect, reset));
+            }
+        }
+        state.quotaHoverAreas = List.copyOf(hoverAreas);
     }
 
     static String cleanupLabel(final List<String> kinds, final String mode) {
@@ -7949,29 +8341,48 @@ public class TuiCommand implements Runnable {
         } else {
             parts.add(Span.styled("working  ", Style.EMPTY.fg(statusColor)));
         }
-        final var statusModel =
-                productLifecycle == null ? chatClient.model(state.session.chatSettings()) : "owned session";
-        final var activeModel = ellipsize(statusModel, 40);
-        final var activeVariant =
-                productLifecycle == null ? chatClient.resolvedVariant(state.session.chatSettings()) : null;
-        final var variantSuffix =
-                activeVariant == null || activeVariant.isBlank() ? " (default)" : " [" + activeVariant + "]";
-        parts.add(Span.styled(modeWord() + " ", Style.EMPTY.fg(modeColor())));
-        parts.add(Span.styled(
-                activeModel + variantSuffix + "  ",
-                modelNameStyle(state.session == null ? null : state.session.chatSettings(), statusModel)));
-        parts.add(Span.styled(state.activeAgent.isBlank() ? "" : "agent " + state.activeAgent + "  ", muted));
+        final var acp = isAcp(state);
+        if (acp) {
+            final var provider = state.runtime().effectiveProviderId();
+            parts.add(Span.styled(AcpShell.providerLabel(state.runtime()) + "  ", acpProviderStyle(provider)));
+            final var mode = acpValue(state, "mode");
+            final var model = acpValue(state, "model");
+            if (!mode.isBlank()) {
+                parts.add(Span.styled("mode " + ellipsize(mode, 24) + "  ", muted));
+            }
+            if (!model.isBlank()) {
+                parts.add(Span.styled("model ", muted));
+                parts.add(Span.styled(ellipsize(model, 40) + "  ", acpModelStyle(provider, model)));
+            }
+        } else {
+            final var statusModel =
+                    productLifecycle == null ? chatClient.model(state.session.chatSettings()) : "owned session";
+            final var activeModel = ellipsize(statusModel, 40);
+            final var activeVariant =
+                    productLifecycle == null ? chatClient.resolvedVariant(state.session.chatSettings()) : null;
+            final var variantSuffix =
+                    activeVariant == null || activeVariant.isBlank() ? " (default)" : " [" + activeVariant + "]";
+            parts.add(Span.styled(modeWord() + " ", Style.EMPTY.fg(modeColor())));
+            parts.add(Span.styled(
+                    activeModel + variantSuffix + "  ",
+                    modelNameStyle(state.session == null ? null : state.session.chatSettings(), statusModel)));
+            parts.add(Span.styled(state.activeAgent.isBlank() ? "" : "agent " + state.activeAgent + "  ", muted));
+        }
         // narrow terminals have no sidebar: keep the essential context numbers in the strip
         if (narrow) {
-            parts.add(Span.styled("  ctx " + state.model.contextPercent() + "%", muted));
-            final var cached = state.model.cacheReadTokens();
-            final var fullInputTokens = state.model.contextInputTokens();
-            final var cachedSuffix = cached > 0 && fullInputTokens > 0
-                    ? " cached " + formatTokens(cached) + " (" + Math.round(cached * 100.0 / fullInputTokens) + "%)"
-                    : "";
+            final var snapshot = acp ? acpUsage(state) : null;
+            final var usage = snapshot == null ? Usage.EMPTY : snapshot.usage();
+            final var contextPercent =
+                    acp ? Math.round(snapshot == null ? 0 : snapshot.contextPercent()) : state.model.contextPercent();
+            parts.add(Span.styled("  ctx " + contextPercent + "%", muted));
+            final var fullInputTokens = acp ? usage.contextInputTokens() : state.model.contextInputTokens();
+            final var outputTokens = acp ? usage.completionTokens() : state.model.completionTokens();
+            final var cached = acp
+                    ? acpCachedInput(usage.cacheReadTokens())
+                    : cachedInput(state.model.cacheReadTokens(), fullInputTokens);
             parts.add(Span.styled(
-                    "  in " + formatTokens(fullInputTokens) + " out " + formatTokens(state.model.completionTokens())
-                            + cachedSuffix,
+                    "  in " + formatTokens(fullInputTokens) + " out " + formatTokens(outputTokens)
+                            + (cached.isEmpty() ? "" : " cached " + cached),
                     muted));
         }
         if (conf.bindings() == KeyBindingPreset.VIM) {
@@ -7979,7 +8390,7 @@ public class TuiCommand implements Runnable {
         }
         // Per-turn metrics (live from the session so /config metrics applies immediately)
         final var metrics = state.session.metrics();
-        if (metrics.showPerTurn() && state.model.turnLlmCalls() > 0) {
+        if (!acp && metrics.showPerTurn() && state.model.turnLlmCalls() > 0) {
             final var mode = metrics.displayMode();
             final var duration = DurationFormat.humanize(state.model.turnDurationMs());
             // empty when the throughput cannot be measured: the segment is then simply skipped
@@ -8012,14 +8423,12 @@ public class TuiCommand implements Runnable {
                         muted));
             }
         }
-        if (state.session.runtime() != null
-                && metrics.showSessionTotals()
-                && state.session.runtime().usage().requests() > 0) {
-            parts.add(
-                    Span.styled(" · session: " + state.session.runtime().usage().requests() + " LLM calls  ", muted));
+        final var usage_ = acp || state.session.runtime() == null
+                ? null
+                : state.session.runtime().usage();
+        if (metrics.showSessionTotals() && usage_ != null && usage_.requests() > 0) {
+            parts.add(Span.styled(" · session: " + usage_.requests() + " LLM calls  ", muted));
         }
-        final var usage_ =
-                state.session.runtime() == null ? null : state.session.runtime().usage();
         if (metrics.showSessionTotals() && usage_ != null && usage_.optimizedOutputs() > 0) {
             parts.add(Span.styled(
                     " · optimized " + usage_.optimizedOutputs() + " (~"
@@ -8097,7 +8506,7 @@ public class TuiCommand implements Runnable {
         }
         final var percent = state.model.contextPercent();
         final var compactionThreshold = compactionThreshold();
-        if (percent >= compactionThreshold) {
+        if (!acp && percent >= compactionThreshold) {
             final var banner = Line.from(Span.styled(
                     "⚠  context at " + percent + "% (will compact at " + compactionThreshold
                             + "%) - consider /compact  ",
@@ -8420,9 +8829,12 @@ public class TuiCommand implements Runnable {
             final var index = Span.styled(String.format("%2d ", i + 1), isActive ? accent : muted);
             final var icon = Span.styled(tabStatusIcon(tab) + " ", isActive ? accent : muted);
             // the mode badge (same mark/color contract as the tab bar) sits between the status icon and the full title
-            final var modeMark = Span.styled(glyphs.modeMark(tabBuildMode(tab)), Style.EMPTY.fg(tabModeColor(tab)));
+            final var acp = isAcp(tab);
+            final var mark = acp ? "A" : glyphs.modeMark(tabBuildMode(tab));
+            final var modeMark = Span.styled(mark, Style.EMPTY.fg(tabModeColor(tab)));
+            final var mode = acp ? acpValue(tab, "mode") : tabBuildMode(tab) ? "build" : "plan";
             final var modeLabel =
-                    Span.styled(" " + (tabBuildMode(tab) ? "build" : "plan") + "  ", isActive ? accent : muted);
+                    Span.styled(" " + (mode.isBlank() ? "ACP" : ellipsize(mode, 24)) + "  ", isActive ? accent : muted);
             final var title = Span.styled(tabTitle(tab), isActive ? accent : textStyle);
             final var marker = isActive ? Span.styled("  (active)", accent) : Span.styled("", muted);
             rows.add(Line.from(index, icon, modeMark, modeLabel, title, marker));
@@ -10801,17 +11213,18 @@ public class TuiCommand implements Runnable {
     private boolean tabBuildMode(final UiState state) {
         final var runtime = state.session == null ? null : state.session.runtime();
         return runtime != null
+                && !isAcp(state)
                 && runtime.permissions() != null
                 && runtime.permissions().mode() == AgentMode.BUILD;
     }
 
     /** The mode badge color of a specific tab: plan uses the warning tone, build the accent one. */
     private Color tabModeColor(final UiState state) {
-        return Color.hex(tabBuildMode(state) ? palette.accent() : palette.warning());
+        return Color.hex(isAcp(state) ? palette.border() : tabBuildMode(state) ? palette.accent() : palette.warning());
     }
 
     private Color modeColor() {
-        return Color.hex(planMode() ? palette.warning() : palette.accent());
+        return Color.hex(isAcp(active()) ? palette.border() : planMode() ? palette.warning() : palette.accent());
     }
 
     private static String ellipsize(final String text, final int max) {
@@ -10820,6 +11233,15 @@ public class TuiCommand implements Runnable {
 
     private static String ellipsizeLeading(final String text, final int max) {
         return TuiTextRender.ellipsizeLeading(text, max);
+    }
+
+    private static String acpCachedInput(final long cached) {
+        // ACP agents may report input tokens exclusive of cache reads, so no reliable denominator is available.
+        return cached > 0 ? Long.toString(cached) : "";
+    }
+
+    private static String cachedInput(final long cached, final int input) {
+        return cached > 0 && input > 0 ? formatTokens(cached) + " (" + Math.round(cached * 100.0 / input) + "%)" : "";
     }
 
     private static String formatTokens(final long value) {
@@ -10858,7 +11280,7 @@ public class TuiCommand implements Runnable {
         if (state.errorMessage != null) {
             return 4;
         }
-        return state.model.contextPercent() >= compactionThreshold() ? 2 : 1;
+        return !isAcp(state) && state.model.contextPercent() >= compactionThreshold() ? 2 : 1;
     }
 
     /** The pruning threshold in %, falling back to a safe default when configuration is absent (rendering tests). */

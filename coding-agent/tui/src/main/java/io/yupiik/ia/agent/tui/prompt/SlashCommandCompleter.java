@@ -17,14 +17,17 @@ package io.yupiik.ia.agent.tui.prompt;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
+import io.yupiik.ia.agent.core.acp.AcpControls;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.mcp.McpManager;
+import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.ShellRegistered;
 import io.yupiik.ia.agent.core.shell.ShellSession;
 import io.yupiik.ia.agent.core.shell.ShellUnregistered;
+import io.yupiik.ia.agent.core.shell.slash.AcpShell;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
 import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
@@ -77,17 +80,46 @@ public class SlashCommandCompleter implements Completer {
             final SessionStore sessionStore,
             final McpManager mcpManager,
             final SubagentRegistry subagentRegistry) {
+        this(registry, chatClient, providerManager, agentProvider, sessionStore, mcpManager, subagentRegistry, null);
+    }
+
+    public SlashCommandCompleter(
+            final SlashRegistry registry,
+            final ChatClient chatClient,
+            final ProviderManager providerManager,
+            final AgentProvider agentProvider,
+            final SessionStore sessionStore,
+            final McpManager mcpManager,
+            final SubagentRegistry subagentRegistry,
+            final AgentSessionService sessions) {
         this.slashNames = registry.names();
         this.parser = new SlashCommandParser(registry);
         this.engine = new CompletionEngine(registry, new ArgCompletion.Env() {
             @Override
+            public boolean acpSelected() {
+                final var current = session;
+                return current != null && AcpShell.selected(current.runtime());
+            }
+
+            @Override
+            public AcpControls acpControls() {
+                final var current = session;
+                final var runtime = current == null ? null : current.runtime();
+                return runtime == null ? AcpControls.empty() : runtime.acpControls();
+            }
+
+            public List<String> remoteCommands() {
+                final var current = session;
+                return current == null ? List.of() : AcpShell.remoteCommands(current.runtime());
+            }
+
             public List<String> models() {
-                return modelsOf(chatClient);
+                return acpSelected() ? List.of() : modelsOf(chatClient);
             }
 
             @Override
             public List<String> providers() {
-                return CompletionSources.providersOf(providerManager);
+                return CompletionSources.providersOf(sessions, providerManager);
             }
 
             @Override
@@ -120,12 +152,14 @@ public class SlashCommandCompleter implements Completer {
 
             @Override
             public List<String> variants(final String model) {
-                return variantsOf(chatClient, model);
+                return acpSelected() ? List.of() : variantsOf(chatClient, model);
             }
 
             @Override
             public List<String> variants() {
-                return variantsOf(chatClient, chatClient == null ? null : chatClient.model());
+                return acpSelected()
+                        ? List.of()
+                        : variantsOf(chatClient, chatClient == null ? null : chatClient.model());
             }
 
             @Override
@@ -160,7 +194,7 @@ public class SlashCommandCompleter implements Completer {
         }
         final var text = line.line();
         final var cursor = line.cursor();
-        if (isCompletingCommand(text, cursor)) {
+        if (!text.startsWith("//") && isCompletingCommand(text, cursor)) {
             final var token = text.substring(0, cursor).toLowerCase(Locale.ROOT);
             for (final var name : slashNames) {
                 if (name.toLowerCase(Locale.ROOT).contains(token)) {

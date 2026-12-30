@@ -640,6 +640,19 @@ describe('eventsToBlocks - turn boundaries settle still-running tool cards as in
     const tools = blocks.filter((b) => b.kind === 'tool');
     expect(tools[0]).toMatchObject({ state: 'done', success: true });
   });
+  it('keeps same-name ACP results separate from each other and from turn success', () => {
+    const tools = eventsToBlocks([
+      ev({ type: 'tool-started', sessionId: 's1', message: 'Run command', data: { ordinal: 1 } }),
+      ev({ type: 'tool-started', sessionId: 's1', message: 'Run command', data: { ordinal: 2 } }),
+      ev({ type: 'tool-finished', sessionId: 's1', message: 'Run command', data: { ordinal: 2, output: 'terminal output', success: true, pending: false } }),
+      ev({ type: 'tool-finished', sessionId: 's1', message: 'Run command', data: { ordinal: 1, output: 'The ACP tool did not report a final status.', success: false, pending: false } }),
+      ev({ type: 'turn-done', sessionId: 's1', message: 'done' }),
+    ]).filter((b) => b.kind === 'tool');
+    expect(tools).toMatchObject([
+      { toolOrdinal: 1, state: 'done', success: false, pending: false, output: 'The ACP tool did not report a final status.' },
+      { toolOrdinal: 2, state: 'done', success: true, pending: false, output: 'terminal output' },
+    ]);
+  });
 
   it('a pending tool-finished is done-but-pending (renders neutral, not a failure)', () => {
     const blocks = eventsToBlocks([

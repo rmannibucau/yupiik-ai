@@ -16,11 +16,15 @@
 package io.yupiik.ia.agent.core.session;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.acp.AcpClients;
+import io.yupiik.ia.agent.core.acp.AcpDelegate;
+import io.yupiik.ia.agent.core.acp.AcpProcessRegistry;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
@@ -42,6 +46,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 
 /**
  * Shared implementation of the interactive slash-command operations, so the
@@ -65,6 +71,37 @@ public class AgentSessionService {
     private final CodingAgentConfiguration configuration;
     private final SnapshotStore snapshotStore;
     private final MemoryCompactor memoryCompactor;
+    private final AcpClients acpClients;
+    private final AcpProcessRegistry acpRegistry;
+
+    public AgentSessionService(
+            final ChatClient chatClient,
+            final McpManager mcpManager,
+            final AgentProvider agentProvider,
+            final SessionStore sessionStore,
+            final MemoryStore memoryStore,
+            final StructuralCodeGraph structuralCodeGraph,
+            final PlanFileService planFileService,
+            final PlanTodoSeeder planTodoSeeder,
+            final CodingAgentConfiguration configuration,
+            final SnapshotStore snapshotStore,
+            final MemoryCompactor memoryCompactor,
+            final AcpClients acpClients,
+            final AcpProcessRegistry acpRegistry) {
+        this.chatClient = chatClient;
+        this.mcpManager = mcpManager;
+        this.agentProvider = agentProvider;
+        this.sessionStore = sessionStore;
+        this.memoryStore = memoryStore;
+        this.structuralCodeGraph = structuralCodeGraph;
+        this.planFileService = planFileService;
+        this.planTodoSeeder = planTodoSeeder;
+        this.configuration = configuration;
+        this.snapshotStore = snapshotStore;
+        this.memoryCompactor = memoryCompactor;
+        this.acpClients = acpClients;
+        this.acpRegistry = acpRegistry;
+    }
 
     public AgentSessionService(
             final ChatClient chatClient,
@@ -78,17 +115,20 @@ public class AgentSessionService {
             final CodingAgentConfiguration configuration,
             final SnapshotStore snapshotStore,
             final MemoryCompactor memoryCompactor) {
-        this.chatClient = chatClient;
-        this.mcpManager = mcpManager;
-        this.agentProvider = agentProvider;
-        this.sessionStore = sessionStore;
-        this.memoryStore = memoryStore;
-        this.structuralCodeGraph = structuralCodeGraph;
-        this.planFileService = planFileService;
-        this.planTodoSeeder = planTodoSeeder;
-        this.configuration = configuration;
-        this.snapshotStore = snapshotStore;
-        this.memoryCompactor = memoryCompactor;
+        this(
+                chatClient,
+                mcpManager,
+                agentProvider,
+                sessionStore,
+                memoryStore,
+                structuralCodeGraph,
+                planFileService,
+                planTodoSeeder,
+                configuration,
+                snapshotStore,
+                memoryCompactor,
+                null,
+                null);
     }
 
     /** Kept for callers that do not wire the compactor (eg. tests). */
@@ -272,17 +312,45 @@ public class AgentSessionService {
         return settings.withModel(effective).withVariant(null).withSampling(null);
     }
 
-    /**
-     * Sets the provider of one session, returning the provider id. The selection lands in the passed
-     * {@link ChatSettings} (owned by the shell/tab), never in the shared client: each tab can run on
-     * its own provider. The process-wide default ({@code yca.provider.defaultProvider} or the first
-     * provider) applies to sessions without an override; a blank or {@code "default"} arg clears the
-     * override so the session falls back to it. The session override (model/variant/sampling) is
-     * provider-scoped, so switching provider resets the per-session model selection and lets the new
-     * provider's configured model apply again. {@code chatClient.setProvider} is not called: it would
-     * mutate the process-wide provider for every tab.
-     */
-    private volatile String lastProviderId;
+    /** Raw interactive provider IDs; discovering ACP clients never launches them. */
+    public List<String> interactiveProviderIds() {
+        return Stream.concat(nativeProviderIds(), acpClients == null ? Stream.empty() : acpClients.ids().stream())
+                .distinct()
+                .toList();
+    }
+
+    private Stream<String> nativeProviderIds() {
+        if (configuration == null || configuration.provider() == null) {
+            return Stream.empty();
+        }
+        final var provider = configuration.provider();
+        final var configured = provider.providers();
+        return (configured == null || configured.isEmpty()
+                        ? Stream.of(provider.asSingleProvider())
+                        : configured.stream())
+                .filter(Objects::nonNull)
+                .map(ProviderConfiguration::id)
+                .map(id -> id == null || id.isBlank() ? "default" : id);
+    }
+
+    /** Changes only this conversation's next destination, never launching an ACP peer. */
+    public boolean selectProvider(final SessionRuntime runtime, final String id, final BooleanSupplier cancelled) {
+        final var requested = id == null ? "" : id.strip();
+        if (acpClients != null && acpClients.ids().contains(requested)) {
+            return acpClients
+                    .find(requested)
+                    .map(client -> runtime.selectAcpProvider(
+                            requested, () -> new AcpDelegate(client, acpRegistry, sessionStore, runtime), cancelled))
+                    .orElse(false);
+        }
+        if (!requested.isEmpty()
+                && !"default".equalsIgnoreCase(requested)
+                && nativeProviderIds().noneMatch(requested::equals)) {
+            return false;
+        }
+        return runtime.selectNativeProvider(
+                () -> runtime.updateChatSettings(setProvider(requested, runtime.chatSettings()), cancelled), cancelled);
+    }
 
     /**
      * Sets the provider of one session, returning the new selection value (pure; the caller applies
@@ -292,18 +360,14 @@ public class AgentSessionService {
      */
     public ChatSettings setProvider(final String arg, final ChatSettings settings) {
         final var id = arg == null ? "" : arg.strip();
-        final var next = settings == null
-                ? ChatSettings.EMPTY
-                : settings.withProviderId(id).withoutModelOverrides();
-        if (next.providerId() != null) {
-            lastProviderId = next.providerId();
-        }
-        return next;
+        return (settings == null ? ChatSettings.EMPTY : settings)
+                .withProviderId(id)
+                .withoutModelOverrides();
     }
 
-    /** The last provider id this session ran on (the effective provider for display), or null. */
+    /** Legacy fallback for callers not yet using the runtime's effective provider. */
     public String lastProviderId() {
-        return lastProviderId;
+        return chatClient == null ? null : chatClient.providerId(ChatSettings.EMPTY);
     }
 
     /**

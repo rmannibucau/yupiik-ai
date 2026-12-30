@@ -350,11 +350,15 @@ class WebSlashCommandsTest {
         assertEquals(new ShellOutcome.Transcript("shared result"), dispatch("/inspect"));
         final var help = assertInstanceOf(ShellOutcome.Transcript.class, dispatch("/help"))
                 .markdown();
-        final var completion = new CompletionEngine(commands.registry(), new ArgCompletion.Env() {});
-        for (final var spec : commands.registry().specs()) {
-            assertTrue(help.contains(spec.name()), spec.name());
-            assertNotNull(commands.registry().find(spec.command()).orElseThrow().action());
-            assertTrue(
+        final var registry = commands.registry();
+        final var visibleSpecs = registry.specs(env.session().runtime());
+        final var completion = new CompletionEngine(registry, new ArgCompletion.Env() {});
+        for (final var spec : registry.specs()) {
+            final var visible = visibleSpecs.contains(spec);
+            assertEquals(visible, help.contains("- **" + spec.display() + "** - "), spec.name());
+            assertNotNull(registry.find(spec.command()).orElseThrow().action());
+            assertEquals(
+                    visible,
                     completion
                             .suggest(spec.name(), spec.name().length())
                             .items()

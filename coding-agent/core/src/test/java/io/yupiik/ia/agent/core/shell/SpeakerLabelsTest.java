@@ -141,15 +141,26 @@ class SpeakerLabelsTest {
 
         @Test
         void defaultAssistantLabelIsProviderColonColonModel(@Fusion final CodingAgentConfiguration configuration) {
-            final var rendered = labels(configuration)
-                    .assistantLabel(new SpeakerLabels.Ctx("llm-test", "default", null, "plan", "s1", null));
-            assertTrue(rendered.startsWith(stamp()), rendered);
-            assertTrue(rendered.endsWith("default::llm-test"), rendered);
-            // no model resolved -> falls back to "Assistant"
-            final var fallenBack =
-                    labels(configuration).assistantLabel(new SpeakerLabels.Ctx(null, null, null, "plan", "s1", null));
-            assertTrue(fallenBack.startsWith(stamp()), fallenBack);
-            assertTrue(fallenBack.endsWith("Assistant"), fallenBack);
+            final var renderer = labels(configuration);
+            assertEquals(
+                    stamp() + "default::llm-test",
+                    renderer.assistantLabel(new SpeakerLabels.Ctx("llm-test", "default", null, "plan", "s1", null)));
+            assertEquals(
+                    stamp() + "Assistant",
+                    renderer.assistantLabel(new SpeakerLabels.Ctx(null, null, null, "plan", "s1", null)));
+            assertEquals(
+                    stamp() + "default",
+                    renderer.assistantLabel(new SpeakerLabels.Ctx(null, "default", null, "plan", "s1", null)));
+            assertEquals(
+                    stamp() + "llm-test",
+                    renderer.assistantLabel(new SpeakerLabels.Ctx("llm-test", null, null, "plan", "s1", null)));
+            assertEquals(
+                    stamp() + "peer::Peer model [ACP]",
+                    renderer.assistantLabel(
+                            new SpeakerLabels.Ctx("Peer model", "peer", null, "Review", "s1", null, true, null)));
+            assertEquals(
+                    stamp() + "peer [ACP]",
+                    renderer.assistantLabel(new SpeakerLabels.Ctx(null, "peer", null, null, "s1", null, true, null)));
         }
     }
 

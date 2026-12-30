@@ -56,6 +56,15 @@ function RequestDialog({ request, onAnswer, pendingCount = 1 }: Omit<SessionRequ
   const approval = request.method === 'session.approval';
   const qs = questions(params);
   const isPicker = !approval && qs.length === 0 && Array.isArray(params.options);
+  const pickerOptions = (Array.isArray(params.options) ? params.options : []).flatMap((option, index) => {
+    if (typeof option === 'string') {
+      return [{ id: String(index), label: option, answer: option }];
+    }
+    if (option && typeof option.id === 'string' && typeof option.label === 'string') {
+      return [{ id: option.id as string, label: option.label as string, answer: option.id as string }];
+    }
+    return [];
+  });
   const confirmation = !approval && !isPicker && qs.length === 0;
   const freeText = qs.length === 1 && qs[0].options.length === 0 && !qs[0].multiple;
 
@@ -156,11 +165,16 @@ function RequestDialog({ request, onAnswer, pendingCount = 1 }: Omit<SessionRequ
               className="max-w-none whitespace-pre-wrap break-words" />
           ) : isPicker ? (
             <>
-              <OptionList aria-label={text(params.prompt, 'Select an option')} options={options(params.options).map((label, index) => ({ id: String(index), label }))}
+              <OptionList aria-label={text(params.prompt, 'Select an option')} options={pickerOptions}
                 value={picker} onValueChange={setPicker} disabled={busy} className="max-w-none" />
               <div className="mt-3 flex justify-end gap-2">
                 <button type="button" className={`${ghostButton} px-3 py-2 text-xs`} onClick={cancel}>Cancel</button>
-                <button type="button" className={`${inkButton} px-3 py-2 text-xs`} disabled={picker.length === 0} onClick={() => { void answer(options(params.options)[Number(picker[0])]); }}>Select</button>
+                <button type="button" className={`${inkButton} px-3 py-2 text-xs`} disabled={picker.length === 0} onClick={() => {
+                  const selected = pickerOptions.find((option) => option.id === picker[0]);
+                  if (selected) {
+                    void answer(selected.answer);
+                  }
+                }}>Select</button>
               </div>
             </>
           ) : confirmation ? (

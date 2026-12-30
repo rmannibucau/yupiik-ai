@@ -174,7 +174,8 @@ class WebSessionManagerFeedbackGateTest {
                             final BooleanSupplier closed) {
                         alerts.add(session + ":approval:" + tool + ":" + source);
                     }
-                });
+                },
+                null);
     }
 
     @AfterEach

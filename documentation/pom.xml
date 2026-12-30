@@ -322,6 +322,17 @@ if uppercased, dot/hyphens replaced by underscores and leading hyphens/dots remo
                 <module>core</module>
                 <includeEnvironmentNames>true</includeEnvironmentNames>
                 <formatter>definitionlist</formatter>
+                <namePrefix>yca.acp.</namePrefix>
+                <output>${project.basedir}/src/main/minisite/content/coding-agent/_partials/generated/configuration-acp.adoc</output>
+              </configuration>
+            </preAction>
+            <preAction>
+              <type>io.yupiik.fusion.documentation.DocumentationGenerator</type>
+              <configuration>
+                <urls>${project.basedir}/../coding-agent/core/target/classes/META-INF/fusion/configuration/documentation.json</urls>
+                <module>core</module>
+                <includeEnvironmentNames>true</includeEnvironmentNames>
+                <formatter>definitionlist</formatter>
                 <namePrefix>yca.compression.</namePrefix>
                 <output>${project.basedir}/src/main/minisite/content/coding-agent/_partials/generated/configuration-compression.adoc</output>
               </configuration>

@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.web;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.httpserver.jre.JreHttpServer;
 import io.yupiik.fusion.httpserver.jre.JreHttpServerConfiguration;
@@ -249,6 +250,55 @@ class WebSessionResolveNullResultTest {
                 assertFalse(asking.isAlive(), "asking thread must terminate");
             }
         }
+    }
+
+    @Test
+    void acpPickerUsesLiveOpaqueChoicesAndReplaysWithoutSubmittingAgain() throws Exception {
+        final var session = manager.attach("s1");
+        manager.attach("s2");
+        final var frames = new ConcurrentLinkedQueue<Map<?, ?>>();
+        final SseBroker.SseSubscription read = bytes -> {
+            final var frame = new String(bytes, StandardCharsets.UTF_8);
+            if (frame.contains("session.question")) {
+                frames.add(mapper.read(
+                        Map.class,
+                        new StringReader(
+                                frame.substring(frame.indexOf("data: ") + 6).strip())));
+            }
+        };
+        manager.subscribe("s1", read);
+        final var rpc = new WebJsonRpc(
+                null, null, manager, null, null, null, null, null, null, null, null, null, runtimeFactory);
+        final var label = "Read (allow_once)";
+        final var first = session.env()
+                .io()
+                .pickForAcp("peer [ACP] permission", List.of(label))
+                .toCompletableFuture();
+        final var live = frames.remove();
+        final var requestId = live.get("id").toString();
+        final var option = (Map<?, ?>) ((List<?>) ((Map<?, ?>) live.get("params")).get("options")).getFirst();
+        manager.subscribe("s1", read);
+        assertEquals(live, frames.remove());
+        assertEquals(Map.of("resolved", false), rpc.resolveRequest("s2", requestId, option.get("id")));
+        assertFalse(first.isDone());
+        assertEquals(Map.of("resolved", true), rpc.resolveRequest("s1", requestId, option.get("id")));
+        assertEquals(label, first.get(5, TimeUnit.SECONDS).orElseThrow());
+        assertEquals(Map.of("resolved", false), rpc.resolveRequest("s1", requestId, option.get("id")));
+
+        final var second = session.env()
+                .io()
+                .pickForAcp("peer [ACP] permission", List.of(label))
+                .toCompletableFuture();
+        final var secondId = frames.remove().get("id").toString();
+        assertEquals(Map.of("resolved", true), rpc.resolveRequest("s1", secondId, label));
+        assertTrue(second.get(5, TimeUnit.SECONDS).isEmpty());
+
+        final var third = session.env()
+                .io()
+                .pickForAcp("peer [ACP] permission", List.of(label))
+                .toCompletableFuture();
+        manager.cancel("s1");
+        assertTrue(third.get(5, TimeUnit.SECONDS).isEmpty());
     }
 
     @Test

@@ -27,6 +27,10 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.acp.AcpClients;
+import io.yupiik.ia.agent.core.acp.AcpDelegate;
+import io.yupiik.ia.agent.core.acp.AcpProcessRegistry;
+import io.yupiik.ia.agent.core.acp.ScriptedAcpPeer;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
@@ -138,11 +142,22 @@ class CliSessionSwitchTest {
     public static class SessionModule extends ConfigurationTestModule {
         public SessionModule() {
             super(Map.of(
-                    "yca.storageHome", home.resolve("storage").toString(),
-                    "yca.workingDir", home.resolve("invocation").toString(),
-                    "yca.projectDir", home.resolve("invocation").toString(),
-                    "yca.memory.enabled", "true",
-                    "yca.memory.maxChars", "8000"));
+                    "yca.storageHome",
+                    home.resolve("storage").toString(),
+                    "yca.workingDir",
+                    home.resolve("invocation").toString(),
+                    "yca.projectDir",
+                    home.resolve("invocation").toString(),
+                    "yca.memory.enabled",
+                    "true",
+                    "yca.memory.maxChars",
+                    "8000",
+                    "yca.prompt.template",
+                    "{{#if acp}}peer:{{providerName}}|{{mode}}|{{modelName}}|{{model.name}}"
+                            + "|{{reasoning}}|{{permission}}|{{agent}}|{{prune}}|{{compact}}"
+                            + "|{{model.contextPercentage}}|{{model.contextTokens}}|{{model.contextWindow}}"
+                            + "|{{usage.inputTokens}}|{{usage.outputTokens}}|{{usage.totalTokens}}"
+                            + "{{else}}native:{{providerName}}|{{modelName}}{{/if}}> "));
         }
     }
 
@@ -165,6 +180,89 @@ class CliSessionSwitchTest {
         assertTrue(f.input.isEmpty());
     }
 
+    @Test
+    void selectedAcpRouteUsesTheCliTemplateAndOnlyItsOwnState(final JsonMapper mapper) throws Exception {
+        final var f = new Fixture(home, mapper, configuration);
+        f.renderPromptTemplate = true;
+        f.promptProvider = configuration.provider().asSingleProvider();
+        final var java = Path.of(System.getProperty("java.home"), "bin", "java");
+        final var argv = List.of(
+                (Files.exists(java) ? java : java.resolveSibling("java.exe")).toString(),
+                "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                ScriptedAcpPeer.class.getName(),
+                home.resolve("peer-trace.jsonl").toString(),
+                "shell-controls");
+        final var peerConfig = mapper.fromString(
+                CodingAgentConfiguration.class,
+                mapper.toString(Map.of(
+                        "acp", Map.of("clients", List.of(Map.of("id", "scripted", "argv", argv))),
+                        "storageHome", home.resolve("peer-store").toString())));
+        final var clients = new AcpClients(peerConfig);
+        final var peerStore = new FileSessionStore(peerConfig, mapper, Clock.systemUTC());
+        peerStore.replace("A", List.of());
+        try (final var processes = new AcpProcessRegistry(clients, mapper)) {
+            f.input.add(() -> {
+                assertEquals(false, f.lastPromptData.get("acp"));
+                assertEquals("native:" + f.promptProvider.id() + "|cli-root-switch-exact> ", f.lastPromptLine);
+                final var runtime = f.created.getLast().runtime;
+                assertTrue(runtime.selectAcpProvider(
+                        "scripted",
+                        () -> new AcpDelegate(clients.find("scripted").orElseThrow(), processes, peerStore, runtime),
+                        () -> false));
+                return " ";
+            });
+            f.input.add(() -> {
+                assertEquals(true, f.lastPromptData.get("acp"));
+                assertEquals("peer:scripted" + "|".repeat(14) + "> ", f.lastPromptLine);
+                for (final var field :
+                        List.of("mode", "modelName", "reasoning", "permission", "agent", "prune", "compact", "usage")) {
+                    assertFalse(f.lastPromptData.containsKey(field), field);
+                }
+                assertEquals(Map.of(), f.lastPromptData.get("model"));
+                final var runtime = f.created.getLast().runtime;
+                assertTrue(runtime.acpDelegate().commands().isEmpty(), "Selection must not establish an ACP session");
+                assertTrue(
+                        runtime.acpDelegate()
+                                .run(
+                                        new TurnRunner.TurnRequest(
+                                                null,
+                                                f.registry.active("A"),
+                                                "A",
+                                                null,
+                                                "codex-usage",
+                                                null,
+                                                () -> false),
+                                        () -> false),
+                        f.output::toString);
+                return " ";
+            });
+            f.input.add(() -> {
+                assertEquals("peer:scripted|Default|small|small|low|||||25|250|1000|240|10|250> ", f.lastPromptLine);
+                final var runtime = f.created.getLast().runtime;
+                final var reasoning = runtime.acpControls().options().stream()
+                        .filter(option -> "thought_level".equals(option.category()))
+                        .findFirst()
+                        .orElseThrow();
+                runtime.setAcpOption(reasoning.id(), "high");
+                return " ";
+            });
+            f.input.add(() -> {
+                assertEquals("peer:scripted|Default|small|small|high|||||25|250|1000|240|10|250> ", f.lastPromptLine);
+                assertTrue(f.created.getLast().runtime.selectNativeProvider(() -> true, () -> false));
+                return " ";
+            });
+            f.input.add(() -> {
+                assertEquals(false, f.lastPromptData.get("acp"));
+                assertFalse(f.lastPromptData.containsKey("usage"));
+                assertEquals("native:" + f.promptProvider.id() + "|cli-root-switch-exact> ", f.lastPromptLine);
+                return "exit";
+            });
+            f.run();
+            assertTrue(f.input.isEmpty());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"correct", "cancel"})
     void rejectedStartupCommandStopsTheScriptWithoutSendingLaterEntries(final String choice, final JsonMapper mapper)
@@ -185,7 +283,8 @@ class CliSessionSwitchTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/tmp/file.txt", "//server/share", "/hello/world", "/tmp/file.txt /help"})
+    @ValueSource(
+            strings = {"/tmp/file.txt", "//server/share", "//model ignored", "/hello/world", "/tmp/file.txt /help"})
     void slashPathsArePromptsWithoutAnInteraction(final String text, final JsonMapper mapper) throws Exception {
         final var f = new Fixture(home, mapper, configuration);
         f.line(text);
@@ -673,6 +772,8 @@ class CliSessionSwitchTest {
         private CompletableFuture<Boolean> deferred;
         private ProviderConfiguration promptProvider;
         private Map<String, Object> lastPromptData;
+        private boolean renderPromptTemplate;
+        private String lastPromptLine;
 
         private Fixture(final Path home, final JsonMapper mapper, final CodingAgentConfiguration configuration)
                 throws Exception {
@@ -1025,6 +1126,7 @@ class CliSessionSwitchTest {
             final var prompt = new LinedPrompt() {
                 @Override
                 public Optional<String> readLine(final String text) {
+                    lastPromptLine = text;
                     return input.isEmpty()
                             ? Optional.empty()
                             : Optional.of(input.removeFirst().get());
@@ -1091,11 +1193,11 @@ class CliSessionSwitchTest {
                                 registry,
                                 coordinator,
                                 null,
-                                new CliPromptTemplate() {
+                                new CliPromptTemplate(List.of(), configuration, mapper) {
                                     @Override
                                     public String render(final Map<String, Object> data) {
                                         lastPromptData = data;
-                                        return "prompt> ";
+                                        return renderPromptTemplate ? super.render(data) : "prompt> ";
                                     }
                                 },
                                 prompt,

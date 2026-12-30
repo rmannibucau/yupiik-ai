@@ -231,7 +231,9 @@ class BestieJoinedChildExecutionTest {
                     parsed.hooks(),
                     parsed.notifications(),
                     parsed.secrets(),
-                    parsed.view());
+                    parsed.view(),
+                    parsed.vault(),
+                    parsed.acp());
             final var clock = Clock.systemUTC();
             final var providers = new ProviderManager(configuration, mapper);
             final var provider = configuration.provider().providers().getFirst();

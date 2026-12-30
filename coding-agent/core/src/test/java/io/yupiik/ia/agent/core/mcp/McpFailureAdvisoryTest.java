@@ -245,7 +245,9 @@ class McpFailureAdvisoryTest {
                     baseline.hooks(),
                     baseline.notifications(),
                     baseline.secrets(),
-                    null);
+                    null,
+                    baseline.vault(),
+                    baseline.acp());
             try (final var http =
                     new HttpClientProducer().httpClient(configuration, new NativeProviderConfiguration(null, null))) {
                 final var manager = new McpManager(configuration, mapper, List.of(), http, new ProcessService());

@@ -32,6 +32,7 @@ import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
+import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
@@ -54,6 +55,7 @@ import io.yupiik.ia.agent.core.shell.SubagentOutputMode;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
+import io.yupiik.ia.agent.core.shell.slash.AcpShell;
 import io.yupiik.ia.agent.core.shell.slash.OpendiffCommands;
 import io.yupiik.ia.agent.core.shell.slash.ShellInputRouting;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
@@ -619,6 +621,69 @@ public class CliCommand implements Runnable {
      * falls back to plain text otherwise.
      */
     private String promptLine() {
+        final var runtime = session.runtime();
+        final var delegate = runtime.acpDelegate();
+        final var color = colorizer.isEnabled();
+        final var colors = color ? new LinkedHashMap<>(configuration.prompt().colors()) : Map.<String, String>of();
+        final var data = new LinkedHashMap<String, Object>();
+        final var modelData = new LinkedHashMap<String, Object>();
+        data.put("acp", delegate != null);
+        data.put("color", color);
+        data.put("colors", colors);
+        data.put("model", modelData);
+        if (delegate != null) {
+            final var controls = delegate.controls();
+            final var provider = delegate.providerId();
+            final var mode = AcpShell.controlLabel(runtime, controls, "mode");
+            final var model = AcpShell.controlLabel(runtime, controls, "model");
+            final var reasoning = AcpShell.controlLabel(runtime, controls, "thought_level");
+            data.put("providerName", provider);
+            if (mode != null && !mode.isBlank()) {
+                data.put("mode", mode);
+            }
+            if (model != null && !model.isBlank()) {
+                data.put("modelName", model);
+                modelData.put("name", model);
+                if (color) {
+                    colors.put(
+                            "model",
+                            modelStyleService
+                                    .implicitModelStyle(provider, model, true)
+                                    .ansiPrefix());
+                }
+            }
+            if (reasoning != null && !reasoning.isBlank()) {
+                data.put("reasoning", reasoning);
+            }
+            if (color) {
+                final var hex = modelStyleService.implicitProviderColor(provider);
+                colors.put("provider", new ModelStyleService.ModelStyle(hex, false).ansiPrefix());
+            }
+            final var usage = delegate.usageSnapshot();
+            if (usage.contextWindow() > 0) {
+                modelData.put("contextPercentage", Math.round(usage.contextPercent()));
+                modelData.put("contextTokens", usage.contextTokens());
+                modelData.put("contextWindow", usage.contextWindow());
+            }
+            if (usage.totals() != null) {
+                data.put(
+                        "usage",
+                        Map.of(
+                                "inputTokens", usage.totals().contextInputTokens(),
+                                "outputTokens", usage.totals().completionTokens(),
+                                "totalTokens", usage.totals().totalTokens()));
+            }
+        } else {
+            nativePromptData(data, modelData, colors, color);
+        }
+        return promptTemplate.render(data);
+    }
+
+    private void nativePromptData(
+            final Map<String, Object> data,
+            final Map<String, Object> modelData,
+            final Map<String, String> colors,
+            final boolean color) {
         final var mode = session.runtime().permissions().mode().name().toLowerCase(Locale.ROOT);
         final var info = agentSessionService.permissionsInfo(session.runtime());
         final var usage = frontend.stats().lastUsage();
@@ -627,13 +692,11 @@ public class CliCommand implements Runnable {
         final var provider = chatClient.currentProvider(settings);
         final var providerName = provider == null ? null : provider.id();
         final var hasProviderName = providerName != null && !providerName.isBlank();
-        final var modelData = new LinkedHashMap<String, Object>();
         modelData.put("name", model);
         modelData.put("contextPercentage", usage == null ? 0 : (int) Math.round(usage.contextPercent()));
         modelData.put("contextTokens", usage == null ? 0 : usage.estimatedContextTokens());
         modelData.put("contextWindow", session.runtime().usage().usableWindow());
 
-        final var data = new LinkedHashMap<String, Object>();
         data.put("mode", mode);
         data.put("modelName", model);
         if (hasProviderName) {
@@ -641,23 +704,15 @@ public class CliCommand implements Runnable {
         }
         data.put("permission", permissionLabel(info.permissionMode()));
         data.put("agent", activeAgent);
-        data.put("model", modelData);
         data.put("prune", configuration.pruning().thresholdPercent());
         data.put("compact", configuration.compaction().thresholdPercent());
-        final var color = colorizer.isEnabled();
-        data.put("color", color);
         if (color) {
-            final var colors = new LinkedHashMap<>(configuration.prompt().colors());
             colors.put("model", modelStyleService.resolve(provider, model).ansiPrefix());
             if (hasProviderName) {
                 final var hex = modelStyleService.resolveProviderColor(provider);
                 colors.put("provider", new ModelStyleService.ModelStyle(hex, false).ansiPrefix());
             }
-            data.put("colors", colors);
-        } else {
-            data.put("colors", Map.of());
         }
-        return promptTemplate.render(data);
     }
 
     private String styledModel(final String model) {
@@ -755,7 +810,7 @@ public class CliCommand implements Runnable {
         }
         final ShellInputRouting.Decision decision;
         try {
-            decision = ShellInputRouting.resolve(text, slashRegistry, io)
+            decision = ShellInputRouting.resolve(text, slashRegistry, env())
                     .toCompletableFuture()
                     .join();
         } catch (final CompletionException e) {
@@ -833,7 +888,7 @@ public class CliCommand implements Runnable {
      * the persisted history, anything else is a regular (possibly queued) turn.
      */
     private void runInput(final String text) {
-        if (agentSessionService.isResumeAlias(text)) {
+        if (!AcpShell.selected(session.runtime()) && agentSessionService.isResumeAlias(text)) {
             runResume();
         } else {
             runTurn(text);
@@ -909,6 +964,10 @@ public class CliCommand implements Runnable {
     }
 
     private void startPromptTurn(final String text) {
+        if (AcpShell.selected(session.runtime())) {
+            startTurn(text.stripLeading().startsWith("//") ? text.stripLeading() : text, null, "");
+            return;
+        }
         final var override = agentSessionService.agentOverride(text);
         final var agentName =
                 override.agentName() != null ? override.agentName() : (activeAgent.isBlank() ? null : activeAgent);
@@ -983,7 +1042,7 @@ public class CliCommand implements Runnable {
                         .whenComplete((ran, error) -> {
                             turnLock.lock();
                             try {
-                                if (Boolean.FALSE.equals(ran)) {
+                                if (Boolean.FALSE.equals(ran) && !runtime.acpSelected()) {
                                     println(MarkdownColorizer.status(blockedMessage));
                                 }
                                 printTodosIfChanged(todosBefore);
@@ -1124,22 +1183,24 @@ public class CliCommand implements Runnable {
     }
 
     private void refreshLabels(final ShellSession target, final ConversationTranscript transcript) {
-        final var ctx = new SpeakerLabels.Ctx(
-                chatClient.model(target.chatSettings()),
-                chatClient.providerId(target.chatSettings()),
-                target.activeAgent(),
-                target.runtime() == null
-                        ? null
-                        : String.valueOf(target.runtime().permissions().mode()),
-                target.sessionId(),
-                null);
+        final var runtime = target.runtime();
+        final var delegate = runtime == null ? null : runtime.acpDelegate();
+        final var targetSessionId = target.sessionId();
+        final var ctx = delegate == null
+                ? new SpeakerLabels.Ctx(
+                        chatClient.model(target.chatSettings()),
+                        chatClient.providerId(target.chatSettings()),
+                        target.activeAgent(),
+                        runtime == null
+                                ? null
+                                : String.valueOf(runtime.permissions().mode()),
+                        targetSessionId,
+                        null)
+                : acpSpeakerContext(runtime, targetSessionId);
         transcript.setLabels(speakerLabels.userLabel(ctx), speakerLabels.assistantLabel(ctx));
         transcript.setFeedbackLabelResolver((identity, user, at) -> {
-            final var captured = identity == null
-                    ? ctx.at(at)
-                    : new SpeakerLabels.Ctx(identity.model(), identity.provider(), identity.agent(), null, null, null)
-                            .at(at);
-            return user ? speakerLabels.userLabel(captured) : speakerLabels.assistantLabel(captured);
+            final var captured = identity == null ? ctx : capturedSpeakerContext(identity, ctx);
+            return user ? speakerLabels.userLabel(captured.at(at)) : speakerLabels.assistantLabel(captured.at(at));
         });
         frontend.eventFeedbackLabel((event, at) -> {
             final var identity =
@@ -1161,17 +1222,49 @@ public class CliCommand implements Runnable {
                                 null)
                         .at(at));
             }
-            return speakerLabels.assistantLabel(ctx.at(at));
+            // A peer can advertise its controls after the turn starts, before the first feedback block.
+            final var current = delegate != null && runtime.acpDelegate() == delegate
+                    ? acpSpeakerContext(runtime, targetSessionId)
+                    : ctx;
+            return speakerLabels.assistantLabel(current.at(at));
         });
         transcript.setLabelResolver((identity, user) -> {
-            final var ictx =
-                    new SpeakerLabels.Ctx(identity.model(), identity.provider(), identity.agent(), null, null, null);
+            final var ictx = capturedSpeakerContext(identity, ctx);
             return user ? speakerLabels.userLabel(ictx) : speakerLabels.assistantLabel(ictx);
         });
     }
 
+    private SpeakerLabels.Ctx acpSpeakerContext(final SessionRuntime runtime, final String id) {
+        final var controls = runtime.acpControls();
+        return new SpeakerLabels.Ctx(
+                AcpShell.controlLabel(runtime, controls, "model"),
+                runtime.effectiveProviderId(),
+                null,
+                AcpShell.controlLabel(runtime, controls, "mode"),
+                id,
+                null,
+                true,
+                AcpShell.controlLabel(runtime, controls, "thought_level"));
+    }
+
+    private SpeakerLabels.Ctx capturedSpeakerContext(final Message.Identity identity, final SpeakerLabels.Ctx current) {
+        // Historical identities do not record the peer's controls; do not substitute today's values.
+        final var acp = identity.provider() != null
+                && ((current.acp() && identity.provider().equals(current.provider()))
+                        || (configuration.acp() != null
+                                && configuration.acp().clients() != null
+                                && configuration.acp().clients().stream()
+                                        .anyMatch(client -> identity.provider().equals(client.id()))));
+        return new SpeakerLabels.Ctx(
+                identity.model(), identity.provider(), identity.agent(), null, null, null, acp, null);
+    }
+
     private void slash(final String text) {
         final var command = WHITESPACE.split(text.substring(1), 2)[0].toLowerCase(Locale.ROOT);
+        if ("provider".equals(command) && (turnActive() || !pendingPrompts.isEmpty())) {
+            frontend.error("cannot switch providers while a turn or queued prompt is pending");
+            return;
+        }
         if ("new".equals(command) || "resume".equals(command)) {
             turnLock.lock();
             try {
@@ -1201,6 +1294,7 @@ public class CliCommand implements Runnable {
         }
         this.sessionId = session.sessionId();
         this.activeAgent = session.activeAgent() == null ? "" : session.activeAgent();
+        refreshLabels();
         outcome.applyTo(frontend);
         if (outcome instanceof ShellOutcome.Quit) {
             println(MarkdownColorizer.status("bye"));

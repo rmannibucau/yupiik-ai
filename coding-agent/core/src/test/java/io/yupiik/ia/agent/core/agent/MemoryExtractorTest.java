@@ -1355,7 +1355,9 @@ class MemoryExtractorTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private static CodingAgentConfiguration withStorageHomeWorkingDirProjectDir(
@@ -1400,6 +1402,8 @@ class MemoryExtractorTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 }

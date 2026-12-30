@@ -22,10 +22,24 @@ import io.yupiik.fusion.framework.api.main.Args;
 import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.core.acp.AcpControls;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.ContextManager;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
+import io.yupiik.ia.agent.core.llm.ChatClient;
+import io.yupiik.ia.agent.core.llm.Message;
+import io.yupiik.ia.agent.core.session.AgentSessionService;
+import io.yupiik.ia.agent.core.session.FileSessionStore;
+import io.yupiik.ia.agent.core.shell.ConversationTranscript;
+import io.yupiik.ia.agent.core.shell.RunShellFrontend;
+import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.shell.ShellEnv;
+import io.yupiik.ia.agent.core.shell.ShellSession;
+import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
+import io.yupiik.ia.agent.core.shell.TurnRunner;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +48,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiPredicate;
 import java.util.stream.Stream;
@@ -43,6 +59,86 @@ import org.junit.jupiter.api.io.TempDir;
 class BestieBootstrapTest {
     @TempDir
     Path directory;
+
+    @Test
+    void foregroundTurnUsesTheSharedAcpProviderWithoutApiSettings() throws Exception {
+        final var workdir = directory.toRealPath();
+        final var peer = workdir.resolve("scripted-acp-peer.sh");
+        final var trace = workdir.resolve("acp-trace");
+        try (final var script = getClass().getResourceAsStream("scripted-acp-peer.sh")) {
+            Files.copy(script, peer);
+        }
+        final var home = Files.createDirectory(directory.resolve("bestie"));
+        final var acpClient =
+                Map.of("id", "scripted-peer", "argv", List.of("/bin/sh", peer.toString(), trace.toString()));
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+            Files.writeString(
+                    home.resolve("configuration.json"),
+                    mapper.toString(Map.of("acp", Map.of("clients", List.of(acpClient)))));
+        }
+        try (final var container = container();
+                final var sessions = container.lookup(AgentSessionService.class);
+                final var store = container.lookup(FileSessionStore.class);
+                final var runtimes = container.lookup(SessionRuntimeFactory.class);
+                final var client = container.lookup(ChatClient.class);
+                final var turns = container.lookup(TurnRunner.class);
+                final var stdout = container.lookup(Stdout.class);
+                final var stderr = container.lookup(Stderr.class)) {
+            final var id = store.instance().createOwned();
+            final var runtime = runtimes.instance().createForegroundConversation(id, workdir, client.instance(), null);
+            try {
+                assertTrue(sessions.instance().interactiveProviderIds().contains("scripted-peer"));
+                assertTrue(sessions.instance().selectProvider(runtime, "scripted-peer", () -> false));
+                assertEquals("scripted-peer", runtime.effectiveProviderId());
+                assertTrue(runtime.acpControls().options().isEmpty());
+                assertFalse(Files.exists(trace), "Selecting a provider must not launch its peer");
+
+                final var frontend = new RunShellFrontend(
+                        false, ToolOutputVisibility.HIDDEN, null, stdout.instance(), stderr.instance());
+                final var env = new ShellEnv(
+                        frontend,
+                        null,
+                        new ShellSession().sessionId(id).runtime(runtime),
+                        new ConversationTranscript());
+                assertTrue(turns.instance()
+                        .submit(new TurnRunner.TurnRequest(
+                                runtime.loop(),
+                                env,
+                                id,
+                                null,
+                                "Bestie foreground probe",
+                                () -> fail("ACP must not enter the native turn path"),
+                                () -> false))
+                        .toCompletableFuture()
+                        .get(10, TimeUnit.SECONDS));
+                assertEquals(List.of("initialize", "session/new", "session/prompt"), Files.readAllLines(trace));
+                final var engine = new AcpControls.Option(
+                        "engine",
+                        "model",
+                        "Model",
+                        "standard",
+                        List.of(
+                                new AcpControls.Choice("standard", "Peer Standard"),
+                                new AcpControls.Choice("fast", "Peer Fast")));
+                final var mode = new AcpControls.Option(
+                        "mode", "mode", "Mode", "review", List.of(new AcpControls.Choice("review", "Review")));
+                assertEquals(List.of(engine, mode), runtime.acpControls().options());
+
+                runtime.setAcpOption("engine", "fast");
+                assertEquals(
+                        List.of(new AcpControls.Option("engine", "model", "Model", "fast", engine.choices()), mode),
+                        runtime.acpControls().options());
+                assertEquals(
+                        List.of("initialize", "session/new", "session/prompt", "session/set_config_option"),
+                        Files.readAllLines(trace));
+                assertEquals(
+                        List.of("Bestie foreground probe", "Scripted foreground reply"),
+                        store.instance().load(id).stream().map(Message::content).toList());
+            } finally {
+                runtime.close();
+            }
+        }
+    }
 
     @Test
     void configurationInspectionSeparatesImplementedComponentsFromReleaseQualification() {

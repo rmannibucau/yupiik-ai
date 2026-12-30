@@ -20,6 +20,7 @@ import io.yupiik.ia.agent.core.shell.AnsiShellFrontend;
 import io.yupiik.ia.agent.core.shell.DurationFormat;
 import io.yupiik.ia.agent.core.shell.MetricsFormat;
 import io.yupiik.ia.agent.core.shell.ShellSession;
+import io.yupiik.ia.agent.core.shell.slash.AcpShell;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import java.util.List;
 import java.util.Locale;
@@ -70,6 +71,21 @@ public final class CliUsagePrinter {
         final var stats = frontend.stats();
         final var usage = stats.lastUsage();
         if (usage == null) {
+            return;
+        }
+        if (AcpShell.selected(session.runtime())) {
+            if (conf.showUsage()
+                    && (usage.estimatedContextTokens() > 0 || usage.usage().totalTokens() > 0)) {
+                println.accept(String.format(
+                        Locale.ROOT,
+                        "%s%s usage: %,d input / %,d output tokens (session); " + "%,d context tokens (%.1f%%)",
+                        symbols.infoMarker(),
+                        AcpShell.providerLabel(session.runtime()),
+                        usage.usage().contextInputTokens(),
+                        usage.usage().completionTokens(),
+                        usage.estimatedContextTokens(),
+                        usage.contextPercent()));
+            }
             return;
         }
         final var lastTurnMetrics = stats.lastTurnMetrics();

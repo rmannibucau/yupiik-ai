@@ -19,6 +19,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.FeedbackTiming;
 import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.llm.Message;
+import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.SubagentDeliveryView;
 import io.yupiik.ia.agent.core.shell.SubagentLifecycle;
@@ -246,8 +247,16 @@ final class WebReplay {
             data.put("startedAt", at);
             data.put("feedbackStart", true);
         }
-        if (labels != null) {
-            final var identity = Message.identityOf(message);
+        final var identity = Message.identityOf(message);
+        if (labels == null
+                && !"user".equals(kind)
+                && identity != null
+                && identity.provider() != null
+                && message.others() != null
+                && message.others().get(SessionStore.ACP_TURN_KEY) instanceof Map<?, ?> turn
+                && "acp".equals(turn.get("origin"))) {
+            data.put("speakerLabel", identity.provider() + " [ACP]");
+        } else if (labels != null) {
             final var ctx = new SpeakerLabels.Ctx(
                             identity == null ? null : identity.model(),
                             identity == null ? null : identity.provider(),

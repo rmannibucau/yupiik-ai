@@ -208,6 +208,10 @@ public class WebSlashCommands {
     static Map<String, Object> displaySettings(
             final ShellSession session, final CodingAgentConfiguration configuration, final WebShellFrontend frontend) {
         final var values = new LinkedHashMap<String, Object>(displaySettings(session));
+        if (session.runtime() != null) {
+            values.put("provider", session.runtime().effectiveProviderId());
+            values.put("acp", session.runtime().acpSelected());
+        }
         values.put(
                 "subagentActivityVisibleAgents",
                 configuration == null

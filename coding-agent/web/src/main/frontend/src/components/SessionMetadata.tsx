@@ -1,4 +1,30 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useState, type CSSProperties } from 'react';
+export interface AcpOption {
+  id: string;
+  category: string;
+  name: string;
+  value: string;
+  choices: { id: string; name: string }[];
+}
+export interface RouteStyle {
+  providerDark?: string;
+  providerLight?: string;
+  modelDark?: string;
+  modelLight?: string;
+  modelBold?: boolean;
+}
+
+export function routeLabelStyle(style: RouteStyle | undefined, field: 'provider' | 'model'): CSSProperties | undefined {
+  if (!style) {
+    return undefined;
+  }
+  return {
+    '--yca-route-dark': style[`${field}Dark`],
+    '--yca-route-light': style[`${field}Light`],
+    fontWeight: field === 'model' && style.modelBold ? 'bold' : undefined,
+  } as CSSProperties;
+}
+
 
 export interface SessionMetadataProps {
   sessionId: string;
@@ -11,6 +37,12 @@ export interface SessionMetadataProps {
   sandboxEnabled?: boolean;
   modelCandidates?: string[];
   providerCandidates?: string[];
+  acp?: boolean;
+  acpProviderIds?: string[];
+  acpOptions?: AcpOption[];
+  routeStyle?: RouteStyle;
+  providerLocked?: boolean;
+  onSetAcpOption?: (option: string, value: string) => void;
   onSetProject: (dir: string) => void;
   onSetModel: (model: string) => void;
   onSetProvider: (provider: string) => void;
@@ -19,9 +51,12 @@ export interface SessionMetadataProps {
 
 export function SessionMetadata({
   sessionId, project, gitBranch, model, flavor, provider, permissionMode, sandboxEnabled,
-  modelCandidates, providerCandidates, onSetProject, onSetModel, onSetProvider, onSetPermissions,
+  modelCandidates, providerCandidates, acp, acpProviderIds, acpOptions, providerLocked, routeStyle,
+  onSetAcpOption, onSetProject, onSetModel, onSetProvider, onSetPermissions,
 }: SessionMetadataProps) {
   const id = useId();
+  const managed = `Managed by ${provider} (ACP)`;
+  const label = (name: string) => acpProviderIds?.includes(name) || (acp && name === provider) ? `${name} [ACP]` : name;
   const unattended = permissionMode === 'yolo' || permissionMode === 'full_yolo';
   const sandboxBypassed = permissionMode === 'full_yolo';
   const sandboxActive = sandboxEnabled === true && !sandboxBypassed;
@@ -75,8 +110,10 @@ export function SessionMetadata({
         <dd>
           <select
             id={`${id}-provider`}
-            className="yca-metadata-control"
+            className="yca-metadata-control yca-route-label"
+            style={routeLabelStyle(routeStyle, 'provider')}
             value={provider || ''}
+            disabled={providerLocked}
             title={provider}
             onChange={(e) => {
               if (e.target.value) {
@@ -84,19 +121,42 @@ export function SessionMetadata({
               }
             }}
           >
-            {provider && <option value={provider}>{provider}</option>}
+            {provider && <option value={provider}>{label(provider)}</option>}
             {(providerCandidates ?? []).filter((p) => p !== provider).map((p) => (
-              <option key={p} value={p}>{p}</option>
+              <option key={p} value={p}>{label(p)}</option>
             ))}
           </select>
         </dd>
       </div>
+      {acp ? <>
+        <div className="yca-metadata-row">
+          <dt>Controls</dt>
+          <dd className="yca-metadata-value" title={managed}>{managed}</dd>
+        </div>
+        {acpOptions?.map((option, index) => {
+          const selectId = `${id}-acp-${index}`;
+          return <div key={option.id} className="yca-metadata-row">
+            <dt><label htmlFor={selectId}>{option.name}</label></dt>
+            <dd>
+              <select id={selectId} className="yca-metadata-control yca-route-label" value={option.value}
+                style={option.category === 'model' ? routeLabelStyle(routeStyle, 'model') : undefined}
+                disabled={providerLocked || !onSetAcpOption || option.choices.length === 0}
+                onChange={(e) => onSetAcpOption?.(option.id, e.target.value)}>
+                {!option.choices.some((choice) => choice.id === option.value) &&
+                  <option value={option.value} disabled>{option.value || 'Not set'}</option>}
+                {option.choices.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
+              </select>
+            </dd>
+          </div>;
+        })}
+      </> : <>
       <div className="yca-metadata-row">
         <dt><label htmlFor={`${id}-model`}>Model</label></dt>
         <dd>
           <select
             id={`${id}-model`}
-            className="yca-metadata-control"
+            className="yca-metadata-control yca-route-label"
+            style={routeLabelStyle(routeStyle, 'model')}
             value={model || ''}
             title={model}
             onChange={(e) => {
@@ -155,6 +215,7 @@ export function SessionMetadata({
           style={{ color: sandboxActive ? 'var(--yca-success)' : sandboxEnabled === undefined && !sandboxBypassed ? 'var(--yca-muted)' : 'var(--yca-yolo)' }}
         >{sandboxStatus}</dd>
       </div>
+      </>}
     </dl>
   );
 }

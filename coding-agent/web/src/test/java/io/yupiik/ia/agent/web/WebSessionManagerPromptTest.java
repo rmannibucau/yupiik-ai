@@ -29,6 +29,8 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.jsonrpc.impl.JsonRpcMethod;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.acp.AcpClients;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
@@ -43,19 +45,20 @@ import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ModelsResponse;
+import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.SessionLifecycle;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
-import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
+import io.yupiik.ia.agent.core.shell.slash.AcpStatusCommands;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
@@ -79,6 +82,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -108,7 +112,11 @@ class WebSessionManagerPromptTest {
                     "yca.home", storageHome.resolve("home").toString(),
                     "yca.view.diffViewMode", "SIMPLE",
                     "yca.workingDir", storageHome.resolve("launch").toString(),
-                    "yca.projectDir", storageHome.resolve("server-project").toString()));
+                    "yca.projectDir", storageHome.resolve("server-project").toString(),
+                    "yca.acp.clients.length", "1",
+                    "yca.acp.clients.0.id", "test-peer",
+                    "yca.acp.clients.0.argv",
+                            ProcessHandle.current().info().command().orElseThrow()));
         }
     }
 
@@ -116,9 +124,13 @@ class WebSessionManagerPromptTest {
     private WebSessionManager manager;
     private FakeSseBroker broker;
     private FakeTurnRunner turnRunner;
+    private WebSlashCommands slashCommands;
 
     @Fusion
     CodingAgentConfiguration configuration;
+
+    @Fusion
+    AcpStatusCommands acpStatusCommands;
 
     private SessionRuntimeFactory runtimeFactory;
     private SessionStore sessionStore;
@@ -142,6 +154,7 @@ class WebSessionManagerPromptTest {
         Files.createDirectories(storageHome.resolve("launch"));
         Files.createDirectories(storageHome.resolve("server-project"));
         sessionStore = new FileSessionStore(configuration, mapper, Clock.systemUTC());
+        final var eventBus = new TestEventBus();
         runtimeFactory =
                 new SessionRuntimeFactory(
                         new SkillLocator(List.of(new DefaultSkillLoader(new FrontmatterParser()))),
@@ -160,17 +173,7 @@ class WebSessionManagerPromptTest {
                         null,
                         null,
                         this.mapper,
-                        new EventSender(new Emitter() {
-                            @Override
-                            public <T> void emit(final T event) {
-                                if (event instanceof final SessionStartedEvent start) {
-                                    started.add(start);
-                                } else if (rejectModelSwitch
-                                        && event instanceof final ModelSwitchingEvent switchEvent) {
-                                    switchEvent.result().forbid("test hook veto");
-                                }
-                            }
-                        }),
+                        eventBus.sender,
                         Clock.systemUTC(),
                         new PrecisionDurationMarkerProvider(),
                         new BackoffSleeper(),
@@ -188,11 +191,23 @@ class WebSessionManagerPromptTest {
                         return super.resolveWorkdir(explicitWorkdir, resumedSessionId);
                     }
                 };
+        slashCommands = new WebSlashCommands(
+                new SlashRegistry(List.of(
+                        acpStatusCommands,
+                        () -> List.of(
+                                completionCommand(
+                                        "variant", ArgCompletion.from("variant", ArgCompletion.Env::variants)),
+                                completionCommand(
+                                        "mode", ArgCompletion.from("mode", env -> List.of("plan", "build")))))),
+                null,
+                sessionStore,
+                null,
+                mapper);
         this.manager = new WebSessionManager(
                 configuration,
                 runtimeFactory,
-                new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore, null, mapper),
+                eventBus.registry,
+                slashCommands,
                 turnRunner,
                 sessionStore,
                 new SessionLifecycle(sessionStore),
@@ -221,6 +236,222 @@ class WebSessionManagerPromptTest {
         } finally {
             broker.close();
         }
+    }
+
+    @Test
+    void acpStatusIsLocalOnlyForBothComposerAndDirectSlashRoutes() {
+        final var id = sessionStore.create();
+        manager.attach(id);
+        broker.frames.clear();
+        assertFalse(manager.slash(id, "/ACP\ttest-peer").join());
+        assertEquals("accepted", manager.input(id, "/acp").join());
+        assertTrue(broker.frames.stream().anyMatch(frame -> frame.contains("only on a loopback web bind")));
+        assertTrue(broker.frames.stream().noneMatch(frame -> frame.contains("test-peer")));
+
+        manager.loopbackBind(true);
+        broker.frames.clear();
+        assertEquals("accepted", manager.input(id, "/acp").join());
+        assertTrue(broker.frames.stream().anyMatch(frame -> frame.contains("`test-peer`: not started")));
+        assertTrue(manager.slash(id, "/acp test-peer").join());
+        assertTrue(broker.frames.stream().anyMatch(frame -> frame.contains("Command:")));
+        assertNull(turnRunner.lastPrompt, "status inspection must not submit a prompt");
+    }
+
+    private WebJsonRpc providerRpc() {
+        final var service = new AgentSessionService(
+                null,
+                null,
+                null,
+                sessionStore,
+                null,
+                null,
+                null,
+                null,
+                configuration,
+                null,
+                null,
+                new AcpClients(configuration),
+                null);
+        return new WebJsonRpc(
+                sessionStore,
+                service,
+                manager,
+                null,
+                null,
+                null,
+                configuration,
+                slashCommands,
+                null,
+                null,
+                null,
+                null,
+                runtimeFactory);
+    }
+
+    @Test
+    void providerRpcAllowsOnlyConfiguredLoopbackSelectionsAndKeepsThemPerSession() throws Exception {
+        final var rpc = providerRpc();
+        final var first = sessionStore.create();
+        final var second = sessionStore.create();
+
+        assertFalse(WebCommand.bindHost("0.0.0.0").loopback());
+        assertFalse(WebCommand.bindHost("::").loopback());
+        manager.loopbackBind(WebCommand.bindHost("0.0.0.0").loopback());
+        assertFalse(rpc.providerList(first).contains("test-peer"));
+        assertTrue(rpc.slashComplete(first, "/acp test", 9).getFirst().items().isEmpty());
+        assertTrue(rpc.slashList(first).stream().noneMatch(entry -> "/acp".equals(entry.name())));
+        assertThrows(IllegalArgumentException.class, () -> rpc.setProvider(first, "test-peer"));
+        final var guarded =
+                assertThrows(IllegalStateException.class, () -> rpc.setAcpOption(first, "test-peer", "mode", "review"));
+        assertTrue(guarded.getMessage().contains("only on a loopback web bind"));
+
+        assertTrue(WebCommand.bindHost("127.0.0.1").loopback());
+        assertTrue(WebCommand.bindHost("[::1]").loopback());
+        manager.loopbackBind(true);
+        assertTrue(rpc.providerList(first).contains("test-peer"));
+        assertEquals(
+                List.of("test-peer"),
+                rpc.slashComplete(first, "/acp test", 9).getFirst().items());
+        assertThrows(IllegalArgumentException.class, () -> rpc.setProvider(first, "unknown"));
+        assertEquals(Map.of("provider", "test-peer"), rpc.setProvider(first, "test-peer"));
+        assertTrue(manager.attach(first).runtime().acpSelected());
+        assertFalse(manager.attach(second).runtime().acpSelected());
+        assertTrue(rpc.slashList(first).stream().anyMatch(entry -> "/acp".equals(entry.name())));
+        final var parked = manager.attachedRuntime(first).chatSettings();
+        assertThrows(IllegalStateException.class, () -> rpc.setAcpOption(first, "other", "mode", "review"));
+        assertThrows(RuntimeException.class, () -> rpc.setAcpOption(first, "test-peer", "mode", "review"));
+        assertEquals(parked, manager.attachedRuntime(first).chatSettings());
+        assertThrows(IllegalStateException.class, () -> rpc.setModel(first, "native-model"));
+        assertThrows(IllegalStateException.class, () -> rpc.setMode(first, "build"));
+        assertEquals(Map.of(), rpc.mode(first), "do not report the parked native mode before the peer advertises one");
+        for (final var command : List.of("/variant high", "/mode build")) {
+            broker.frames.clear();
+            assertTrue(manager.slash(first, command).join(), command);
+            assertEquals(
+                    List.of("Managed by test-peer (ACP)"),
+                    broker.frames.stream()
+                            .map(this::readEvent)
+                            .filter(frame -> "status".equals(frame.type()))
+                            .map(WebEventDto::message)
+                            .toList(),
+                    command);
+            assertEquals(parked, manager.attachedRuntime(first).chatSettings(), command);
+        }
+        assertTrue(rpc.modelList(first).isEmpty());
+
+        final var previous = manager.attach(first);
+        final var dir = completionSession("new-project");
+        previous.env().session().busy(true);
+        assertEquals(false, rpc.setProject(first, dir.toString()).get("ok"));
+        assertEquals(previous.runtime(), manager.attachedRuntime(first));
+        previous.env().session().busy(false);
+        assertEquals(true, rpc.setProject(first, dir.toString()).get("ok"));
+        final var moved = manager.attachedRuntime(first);
+        assertEquals(dir, moved.workdir());
+        assertEquals("test-peer", moved.effectiveProviderId());
+        assertTrue(moved.acpSelected());
+        assertTrue(moved.acpControls().options().isEmpty());
+        assertTrue(previous.runtime().isClosed());
+        assertNull(turnRunner.lastPrompt, "selection (including reattach) must not send anything");
+    }
+
+    @Test
+    void composerReportsExceptionalTurnCompletionAfterAcknowledgingSubmission() {
+        final var id = sessionStore.create();
+        manager.attach(id);
+        turnRunner.result = new CompletableFuture<>();
+        assertEquals("accepted", manager.input(id, "ordinary prompt").join());
+        turnRunner.result.completeExceptionally(new IllegalStateException("ACP startup failed"));
+        assertTrue(broker.frames.stream()
+                .map(this::readEvent)
+                .anyMatch(frame -> "error".equals(frame.type()) && "ACP startup failed".equals(frame.message())));
+    }
+
+    @Test
+    void replaysSelectedPeerQuotaAndIgnoresParkedNativeUpdates() {
+        manager.loopbackBind(true);
+        final var id = sessionStore.create();
+        final var attached = manager.attach(id);
+        final var runtime = attached.runtime();
+        final var frontend = (WebShellFrontend) attached.env().frontend();
+        final var rpc = providerRpc();
+        rpc.setProvider(id, "test-peer");
+        final var quota =
+                new AgentEvent.UsageUpdated.Quota(true, true, "peer plan", 37, 604800, 1, "weekly", null, false);
+        frontend.onEvent(
+                new AgentEvent.UsageUpdated(Usage.EMPTY, 0, 0, 0, -1, null, id, null, null, quota, runtime.workdir()));
+        frontend.onEvent(new AgentEvent.UsageUpdated(
+                Usage.EMPTY,
+                0,
+                0,
+                0,
+                -1,
+                "native",
+                id,
+                null,
+                null,
+                AgentEvent.UsageUpdated.Quota.NONE,
+                runtime.workdir()));
+
+        final var restored = manager.snapshotFor(id).stream()
+                .filter(event -> "usage-updated".equals(event.type()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("test-peer", restored.data().get("acpProvider"));
+        assertEquals(37.0, ((Map<?, ?>) restored.data().get("quota")).get("usedPercent"));
+
+        rpc.setProvider(id, "default");
+        assertNull(frontend.acpUsage("test-peer"));
+        assertFalse(manager.snapshotFor(id).stream()
+                .anyMatch(event ->
+                        "usage-updated".equals(event.type()) && event.data().containsKey("acpProvider")));
+    }
+
+    @Test
+    void streamsCurrentAcpControlsAndIdleStateAgainOnReconnect() {
+        final var id = sessionStore.create();
+        final var attached = manager.attach(id);
+        final var frontend = (WebShellFrontend) attached.env().frontend();
+        final var latest = new AtomicReference<>("low");
+        frontend.acpControlState(() -> Map.of(
+                "acp",
+                true,
+                "provider",
+                "test-peer",
+                "options",
+                List.of(Map.of(
+                        "id",
+                        "thinking",
+                        "category",
+                        "thought_level",
+                        "name",
+                        "Effort",
+                        "value",
+                        latest.get(),
+                        "choices",
+                        List.of(Map.of("id", "low", "name", "Low"), Map.of("id", "high", "name", "High"))))));
+
+        final var live = new ArrayList<WebEventDto>();
+        final SseBroker.SseSubscription tab = bytes -> live.add(readEvent(new String(bytes, StandardCharsets.UTF_8)));
+        manager.subscribe(id, tab);
+        frontend.beginTurn();
+        latest.set("high");
+        frontend.onEvent(
+                new AgentEvent.AcpControlsChanged(id, attached.runtime().workdir()));
+        assertEquals(
+                List.of("acp-controls", "status", "status", "acp-controls"),
+                live.stream().map(WebEventDto::type).toList());
+        assertTrue(live.getLast().data().get("options").toString().contains("value=high"));
+        broker.unsubscribe(id, tab);
+        frontend.endTurn();
+
+        final var replay = new ArrayList<WebEventDto>();
+        final SseBroker.SseSubscription reconnected =
+                bytes -> replay.add(readEvent(new String(bytes, StandardCharsets.UTF_8)));
+        manager.subscribe(id, reconnected);
+        broker.unsubscribe(id, reconnected);
+        assertEquals(live.getLast().data(), replay.getFirst().data());
+        assertEquals(Map.of("busy", false), replay.getLast().data());
     }
 
     @ParameterizedTest
@@ -947,23 +1178,23 @@ class WebSessionManagerPromptTest {
         assertEquals("compact", settings.get("metricsMode"));
     }
 
-    private static final class NoopShellRegistry extends ShellRegistry {
-        private NoopShellRegistry() {
-            super(null);
-        }
+    private final class TestEventBus implements Emitter {
+        private final EventSender sender = new EventSender(this);
+        private final ShellRegistry registry = new ShellRegistry(sender);
 
         @Override
-        public void register(final String sessionId, final ShellEnv env) {
-            // no-op
-        }
-
-        @Override
-        public void unregister(final String sessionId, final ShellEnv env) {
-            // no-op
+        public <T> void emit(final T event) {
+            if (event instanceof final SessionStartedEvent start) {
+                started.add(start);
+            } else if (rejectModelSwitch && event instanceof final ModelSwitchingEvent switchEvent) {
+                switchEvent.result().forbid("test hook veto");
+            } else if (event instanceof final AgentEvent agentEvent) {
+                registry.onEvent(agentEvent);
+            }
         }
     }
 
-    /** Captures every {@link #broadcast} frame for assertions. */
+    /** Captures regular and droppable SSE broadcasts for assertions. */
     private static final class FakeSseBroker extends SseBroker {
         private final Queue<String> frames = new ConcurrentLinkedQueue<>();
         private final Queue<Object> requests = new ConcurrentLinkedQueue<>();
@@ -974,6 +1205,11 @@ class WebSessionManagerPromptTest {
 
         @Override
         public void broadcast(final String sessionId, final String frame) {
+            frames.add(frame);
+        }
+
+        @Override
+        public void broadcastDroppable(final String sessionId, final String frame) {
             frames.add(frame);
         }
 

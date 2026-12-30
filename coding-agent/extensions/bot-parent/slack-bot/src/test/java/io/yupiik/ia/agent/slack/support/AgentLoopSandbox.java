@@ -309,7 +309,9 @@ public abstract class AgentLoopSandbox implements Sandbox {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     @Override

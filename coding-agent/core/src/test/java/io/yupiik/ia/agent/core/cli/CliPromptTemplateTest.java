@@ -148,6 +148,50 @@ class CliPromptTemplateTest {
             assertTrue(cli.render(data("plan", null, "", 55, COLORS)).contains("[warning]55%[reset]> "));
             assertTrue(cli.render(data("plan", null, "", 80, COLORS)).contains("[error]80%[reset]> "));
         }
+
+        @Test
+        void defaultTemplateShowsAcpContextOnlyWhenReported() {
+            final var cli = template(configuration);
+            assertEquals("[peer] [ACP] > ", cli.render(Map.of("acp", true, "providerName", "peer", "model", Map.of())));
+            assertEquals(
+                    "[Small] [ACP] > ",
+                    cli.render(Map.of("acp", true, "providerName", "peer", "modelName", "Small", "model", Map.of())));
+            assertEquals(
+                    "[Guided@Small] [ACP] 0%> ",
+                    cli.render(Map.of(
+                            "acp",
+                            true,
+                            "providerName",
+                            "peer",
+                            "mode",
+                            "Guided",
+                            "modelName",
+                            "Small",
+                            "reasoning",
+                            "High",
+                            "model",
+                            Map.of("contextPercentage", 0, "contextWindow", 1000))));
+        }
+
+        @Test
+        void defaultTemplateUsesSamePaletteForAcpAndNativeSegments() {
+            final var cli = template(configuration);
+            final var data = data("build", null, "", 25, COLORS);
+            final var nativePrompt = cli.render(data);
+            data.put("acp", true);
+            assertEquals(nativePrompt.replace("] [dim]", "] [ACP] [dim]"), cli.render(data));
+            assertEquals(
+                    "[[provider]peer[reset]] [ACP] > ",
+                    cli.render(Map.of(
+                            "acp",
+                            true,
+                            "providerName",
+                            "peer",
+                            "model",
+                            Map.of(),
+                            "colors",
+                            Map.of("provider", "[provider]", "reset", "[reset]"))));
+        }
     }
 
     @Nested

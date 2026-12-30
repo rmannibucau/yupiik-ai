@@ -37,6 +37,7 @@ import io.yupiik.ia.agent.core.session.BeforeTurnEvent;
 import io.yupiik.ia.agent.core.session.ProviderRouteEvent;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionEvidence;
+import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.session.SessionTitleGenerator;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
 import io.yupiik.ia.agent.core.session.TurnEvidenceEvent;
@@ -592,12 +593,17 @@ public class AgentTurnExecutor implements AutoCloseable {
             if (turn.evidence() != null) {
                 SessionEvidence.requirePairedHistory(history);
             }
+            // Interactive callers may have preloaded history before a delegated commit. Evidence-owned
+            // callers, on the other hand, supply their own already-admitted transcript deliberately.
+            final var effectiveHistory = turn.evidence() != null || host.sessionStore == null
+                    ? history
+                    : host.sessionStore.refreshAcpHistory(sessionId, history);
             return doRunOwned(
                     promptForBuilding,
                     userMessage,
                     agentName,
                     sessionId,
-                    history,
+                    effectiveHistory,
                     cancelled,
                     queuedPrompt,
                     explicitModel,
@@ -1814,6 +1820,9 @@ public class AgentTurnExecutor implements AutoCloseable {
                 // Keep the live tool-round history aligned with the persisted/resumed transcript.
                 final var retained =
                         new LinkedHashMap<String, Object>(assistant.others() == null ? Map.of() : assistant.others());
+                if (AgentLoop.isTruncation(finishReason[0]) || cancelled.getAsBoolean()) {
+                    retained.put(SessionStore.INCOMPLETE_REPLY_KEY, true);
+                }
                 final var identityAndThinking = identityAndThinking(host.currentAgentName);
                 if (identityAndThinking != null) {
                     retained.putAll(identityAndThinking);

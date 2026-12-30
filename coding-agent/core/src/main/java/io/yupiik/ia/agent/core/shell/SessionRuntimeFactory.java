@@ -737,7 +737,9 @@ public class SessionRuntimeFactory {
                     sessionId,
                     workdir,
                     sandbox,
-                    secretRedactor);
+                    secretRedactor,
+                    chatClient,
+                    emitter);
         } catch (final RuntimeException | Error failure) {
             try {
                 sandbox.close();

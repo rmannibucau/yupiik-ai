@@ -186,7 +186,7 @@ class WebSessionManagerCloseTest {
 
         manager.attach("s1");
         manager.attach("s1"); // idempotent attachment must not allocate another runtime
-        manager.replace("s1");
+        assertTrue(manager.changeProject("s1", storageHome.resolve("other"), null));
         manager.attach("s2");
 
         assertEquals(Arrays.asList(sandbox, sandbox, sandbox), sandboxOverrides);

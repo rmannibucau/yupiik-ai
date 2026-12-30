@@ -167,7 +167,11 @@ Full metrics label the reasoning-token rate `reasoning/request`, using the same 
 
 == Account usage quota
 
-The TUI and web sidebars show *Usage* below the context gauge when the provider advertises `capabilities.codex.enableUsage`.
+For an ACP agent that advertises `quota`, check `/usage` or the *Usage* section in the TUI and web sidebars for reported limits and reset times.
+YCA reads `quota/status` and replaces the account snapshot on `quota/status_update` without contacting the native provider.
+Missing quota information does not mean the account has no remaining allowance.
+
+For native providers, the TUI and web sidebars show *Usage* below the context gauge when the provider advertises `capabilities.codex.enableUsage`.
 The section shows the plan type and primary rate-limit window as a used percentage and progress bar.
 It refreshes at most every five minutes and is hidden for providers without usage support.
 
@@ -195,7 +199,9 @@ Configure transcript headers (the `▌` line opening each user or assistant turn
 NOTE: shown as a fragment of `yca.labels` - the surrounding `yca` object is omitted.
 
 Both labels use Handlebars templates.
-Available keys are `userName`, `modelName`, `model` (`name`, `provider`), `provider`, `agent`, `mode` (`plan`/`build`), `sessionId`, and `configuration` (the full yca configuration map).
+Available keys include `userName`, `modelName`, `model` (`name`, `provider`), `provider`, `agent`, `mode`, `sessionId`, and `configuration` (the full yca configuration map).
+For assistant labels, use `{{#if acp}} [ACP]{{/if}}` to mark a remote provider.
+The mode and model then come from the agent rather than the native session.
 `userName` comes from `System.getProperty("user.name")`; missing values are skipped.
 `agent` is empty when no custom agent is active.
 

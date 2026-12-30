@@ -45,7 +45,7 @@ public final class KeymapCatalog {
                 new Binding("Alt+Backspace", "delete word back", "Input", false),
                 new Binding("Alt+Y", "yank (cycle kills)", "Input", false),
                 new Binding("Alt+B/F", "word back/forward", "Input", false),
-                new Binding("Shift+Tab", "flip permission mode", "Input", false),
+                new Binding("Shift+Tab", "flip local mode / pick ACP mode", "Input", false),
                 // view
                 new Binding("Ctrl+F", "find in transcript", "View", true),
                 new Binding("Ctrl+O", "full tool output", "View", true),

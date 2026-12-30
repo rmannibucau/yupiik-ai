@@ -186,6 +186,22 @@ class AnsiShellIOTest {
     }
 
     @Test
+    void acpPickerDisplaysChoicesAndDoesNotGrantOnEnter() {
+        final var io = new AnsiShellIO(scripted("", "2"), new Symbols(true), () -> {}, stdout, stderr);
+        final var choices = List.of("Permit checks (allow_once)", "Do not permit checks (reject_once)", "Cancel");
+        assertEquals(
+                Optional.empty(),
+                io.pickForAcp("peer [ACP] permission - Run checks", choices)
+                        .toCompletableFuture()
+                        .join());
+        assertEquals(
+                Optional.of(choices.get(1)),
+                io.pickForAcp("peer [ACP] permission - Run checks", choices)
+                        .toCompletableFuture()
+                        .join());
+    }
+
+    @Test
     void approvalGateAcceptsOnceAlwaysAndDenies() {
         final var io = new AnsiShellIO(
                 scripted("y", "a", "", new PromptInterruptException()), new Symbols(true), () -> {}, stdout, stderr);

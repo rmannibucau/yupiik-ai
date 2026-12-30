@@ -34,17 +34,21 @@ public record LabelsConfiguration(
                 documentation =
                         "Handlebars template for the user's terminal transcript label. By default, it shows the shared timestamp prefix "
                                 + "and the JVM user name, or `You` if absent. Templates can use `userName`, `modelName`, `model.name`, "
-                                + "`model.provider`, `provider`, `agent`, `mode`, `sessionId`, and `configuration`. Use `{{systemProperty "
+                                + "`model.provider`, `provider` (also `providerName`), `agent`, `mode`, `variant`, the boolean `acp`, "
+                                + "`sessionId`, and `configuration`. Use `{{systemProperty "
                                 + "\"user.name\" \"You\"}}` to look up a JVM property with a fallback. See `logsTemplate` for time formatting. "
                                 + "Labels do not change message roles sent to the model.")
         String userTemplate,
 
         @Property(
                 defaultValue =
-                        "\"{{> logsTemplate}} {{#if model.name}}{{model.provider}}::{{model.name}}{{else}}Assistant{{/if}}\"",
+                        "\"{{> logsTemplate}} {{#if provider}}{{provider}}{{#if model.name}}::{{/if}}{{/if}}"
+                                + "{{#if model.name}}{{model.name}}{{else}}{{#unless provider}}Assistant{{/unless}}{{/if}}{{#if acp}} [ACP]{{/if}}\"",
                 documentation =
                         "Handlebars template for the assistant's terminal transcript label. Defaults to the shared timestamp and "
-                                + "`provider::model`, or `Assistant` when no model is selected. It uses the same fields and helpers as "
+                                + "`provider::model` (or whichever is available), with `Assistant` when neither is known. "
+                                + "An ACP route adds an `[ACP]` suffix. ACP mode, model, and variant come only "
+                                + "from the peer and may be absent. It uses the same fields and helpers as "
                                 + "`userTemplate`. Text and reasoning blocks retain their first visible time on replay. Remove `{{> "
                                 + "logsTemplate}}` to omit the shared prefix for this label only.")
         String assistantTemplate,

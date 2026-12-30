@@ -1865,7 +1865,9 @@ class SubagentRoutePrivacyTest {
                 baseline.hooks(),
                 baseline.notifications(),
                 baseline.secrets(),
-                null);
+                null,
+                baseline.vault(),
+                baseline.acp());
     }
 
     private ProviderConfiguration withProviderPolicy(

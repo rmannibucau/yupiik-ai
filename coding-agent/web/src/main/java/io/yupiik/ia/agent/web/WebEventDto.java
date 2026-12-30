@@ -124,6 +124,7 @@ public record WebEventDto(
     private static String typeOf(final AgentEvent event) {
         return switch (event) {
             case AgentEvent.TitleChanged _ -> "title-changed";
+            case AgentEvent.AcpControlsChanged _ -> "acp-controls";
             case AgentEvent.FeedbackStarted _ -> "feedback-started";
             case AgentEvent.TextDelta _ -> "text-delta";
             case AgentEvent.TextReset _ -> "text-reset";
@@ -157,6 +158,7 @@ public record WebEventDto(
 
     private static String messageOf(final AgentEvent event) {
         return switch (event) {
+            case AgentEvent.AcpControlsChanged _ -> null;
             case AgentEvent.TitleChanged t -> t.title();
             case AgentEvent.FeedbackStarted t -> t.kind();
             case AgentEvent.TextDelta t -> t.delta();

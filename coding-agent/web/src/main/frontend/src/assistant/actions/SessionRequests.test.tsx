@@ -47,6 +47,17 @@ function ask(multiple = false) {
 }
 
 describe('SessionRequests mounted interactions', () => {
+  it('selects an ACP permission by its opaque ID, even when two labels match', async () => {
+    render(request({ prompt: 'peer [ACP] permission - Read a file', options: [
+      { id: 'a', label: 'Read (allow_once)' },
+      { id: 'b', label: 'Read (allow_once)' },
+    ] }, 'session.question'));
+    const choices = Array.from(host.querySelectorAll('button')).filter((option) => option.textContent?.trim() === 'Read (allow_once)');
+    await act(async () => { choices[1].click(); });
+    expect(onAnswer).not.toHaveBeenCalled();
+    await click('Select');
+    expect(onAnswer).toHaveBeenCalledExactlyOnceWith(1, 'b');
+  });
   it('renders nothing without a request', () => {
     render(null);
     expect(host.innerHTML).toBe('');

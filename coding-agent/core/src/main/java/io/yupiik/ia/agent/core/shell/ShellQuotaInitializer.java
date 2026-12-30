@@ -22,8 +22,7 @@ import io.yupiik.fusion.framework.build.api.event.OnEvent;
  * Pushes each running shell's quota right when it registers (TUI tab creation, web session attach,
  * {@code /resume} rebind), so the sidebar gauge is populated before the first turn ran - the regular
  * pushes only happen on a provider change ({@code AgentLoop.updateChatSettings}) or during a turn.
- * The push is a no-op when unaware the shell has no runtime or the provider does not enable Codex
- * usage (the quota store short-circuits the fetch and the event carries an empty quota the UIs hide).
+ * ACP routes only re-emit the selected delegate's cached telemetry; they never query a native quota endpoint.
  */
 @ApplicationScoped
 public class ShellQuotaInitializer {
@@ -31,9 +30,8 @@ public class ShellQuotaInitializer {
         final var env = event.env();
         final var session = env == null ? null : env.session();
         final var runtime = session == null ? null : session.runtime();
-        final var loop = runtime == null ? null : runtime.loop();
-        if (loop != null) {
-            loop.refreshUsage();
+        if (runtime != null) {
+            runtime.refreshUsage();
         }
     }
 }

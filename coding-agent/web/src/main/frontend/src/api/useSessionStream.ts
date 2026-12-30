@@ -17,9 +17,10 @@ export type WebEvent = {
 
 export type SessionStatus = {
   model?: string;
+  acpUsage?: { provider: string; input: number; output: number; context: number; percent: number; quota?: SessionStatus['quota'] };
   contextPercent?: number;
   estimatedContext?: number;
-  // account quota (codex-usage providers): present only when the current provider exposes usage
+  // Native account quota. ACP quota is scoped to the peer that reported it.
   quota?: {
     enabled: boolean;
     supported: boolean;
@@ -76,8 +77,23 @@ export type SessionStatus = {
   btw?: { id?: number; running?: boolean; question: string; answer?: string; error?: string; retryable?: boolean };
 };
 
+/** ACP ordinals identify calls across turns; native replay ordinals are a separate namespace. */
+export function acpToolKey(ev: WebEvent): string | undefined {
+  const provider = ev.data?.acpProvider;
+  const ordinal = ev.data?.ordinal;
+  if (ev.type.startsWith('tool-') && !ev.subagentId && typeof provider === 'string'
+    && typeof ordinal === 'number' && ordinal > 0) {
+    return JSON.stringify([ev.sessionId, provider, ordinal]);
+  }
+  return undefined;
+}
+
 /** Stable identity of an event, used to merge (not replace) live events with the snapshot. */
 export function eventKey(ev: WebEvent): string {
+  const acpTool = acpToolKey(ev);
+  if (acpTool !== undefined) {
+    return JSON.stringify([ev.type, acpTool]);
+  }
   if (ev.type === 'user' && typeof ev.data?.startedAt === 'number') {
     return JSON.stringify([ev.type, ev.sessionId, ev.subagentId, ev.message, ev.data.startedAt]);
   }
@@ -109,7 +125,7 @@ export function eventKey(ev: WebEvent): string {
  * events with stable IDs keep their natural identity. User submissions/integration have no prompt
  * ID yet, so repeated identical prompts must also be occurrence-scoped rather than lost by text.
  */
-export const STATE_CARRYING = new Set(['title-changed', 'usage-updated', 'turn-metrics', 'status', 'notice', 'pause', 'btw', 'settings', 'web-command', 'feedback-started', 'user-integrated']);
+export const STATE_CARRYING = new Set(['title-changed', 'acp-controls', 'usage-updated', 'turn-metrics', 'status', 'notice', 'error', 'pause', 'btw', 'settings', 'web-command', 'feedback-started', 'user-integrated']);
 
 function occurrenceScoped(ev: WebEvent): boolean {
   // Child deltas can repeat verbatim (and tool ordinals restart). Raw child feedback is live-only,
@@ -391,6 +407,7 @@ export function useSessionStream(sessionId: string | undefined) {
         try {
           const snap = JSON.parse((ev as MessageEvent).data) as {
             events?: WebEvent[];
+            acpToolEvents?: WebEvent[];
             total?: number;
             snapshotError?: string;
           };
@@ -415,6 +432,10 @@ export function useSessionStream(sessionId: string | undefined) {
           // merge history into the live log: NEVER replace, otherwise a reconnect during a
           // turn drops everything streamed in memory and the pane "refreshes" and loses content.
           mergeSnapshot(snap.events ?? []);
+          // ACP tool calls are display-only and do not consume the persisted pagination cursor.
+          if (Array.isArray(snap.acpToolEvents)) {
+            mergeSnapshot(snap.acpToolEvents);
+          }
           // the snapshot is tail-first (bounded by the configured window): record the full replayed
           // event count so the client knows how much older history session.loadEarlier can still fetch.
           // loadedEventsRef is cumulative and NOT reset here on a reconnect (the log is append-only
@@ -425,7 +446,9 @@ export function useSessionStream(sessionId: string | undefined) {
             loadedEventsRef.current = snap.events.length;
           }
           lastEventAt = Date.now();
-          if (snap.events && snap.events.length > 0) deliveredContent = true;
+          if (snap.events?.length || snap.acpToolEvents?.length) {
+            deliveredContent = true;
+          }
           // the persisted history has been delivered and seeded - the loader can clear and chat
           // unlocks. Flips true even for an empty session (the server still sends {events:[]}),
           // so an empty/fresh session never shows an infinite loader.
@@ -517,6 +540,32 @@ export function useSessionStream(sessionId: string | undefined) {
   };
 }
 
+function readQuota(value: unknown): SessionStatus['quota'] {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const q = value as Record<string, unknown>;
+  return q.enabled && q.supported ? {
+    enabled: true,
+    supported: true,
+    planType: String(q.planType ?? ''),
+    usedPercent: q.usedPercent == null ? null : num(q.usedPercent, 0) ?? 0,
+    windowSeconds: q.windowSeconds == null ? null : num(q.windowSeconds, 0) ?? 0,
+    resetAtEpochSeconds: q.resetAtEpochSeconds == null ? null : num(q.resetAtEpochSeconds, 0) ?? 0,
+    windowLabel: String(q.windowLabel ?? ''),
+    creditsBalance: String(q.creditsBalance ?? ''),
+    creditsUnlimited: !!q.creditsUnlimited,
+    windows: Array.isArray(q.windows) ? q.windows.flatMap((raw) => {
+      if (!raw || typeof raw !== 'object') return [];
+      const w = raw as Record<string, unknown>;
+      return [{ kind: String(w.kind ?? ''), label: String(w.label ?? ''),
+        usedPercent: typeof w.usedPercent === 'number' ? w.usedPercent : null,
+        windowSeconds: typeof w.windowSeconds === 'number' ? w.windowSeconds : null,
+        resetAtEpochSeconds: typeof w.resetAtEpochSeconds === 'number' ? w.resetAtEpochSeconds : null }];
+    }) : [],
+  } : undefined;
+}
+
 export function foldStatus(events: WebEvent[]): SessionStatus {
   const s: SessionStatus = {};
   // cumulative provider completion/reasoning tokens (monotonic across the session) and the baseline
@@ -535,6 +584,7 @@ export function foldStatus(events: WebEvent[]): SessionStatus {
   // replays text-delta/thinking-delta that the live-only liveOutCharsRef never saw - without it a
   // reloaded session with a no-usage provider would have no token source and render empty metrics.
   let liveOutChars = 0;
+  let acpRoute: string | null | undefined;
   for (const ev of events) {
     if (ev.subagentId) {
       continue; // Child feedback cannot end the parent turn or replace its usage/status.
@@ -548,8 +598,36 @@ export function foldStatus(events: WebEvent[]): SessionStatus {
       // or usage was replayed alongside it.
       liveOutChars = 0;
     }
-    if (ev.type === 'usage-updated') {
+    if (ev.type === 'acp-controls' && typeof ev.data?.acp === 'boolean') {
+      const next = ev.data.acp ? String(ev.data.provider ?? '') : null;
+      if (acpRoute !== next) {
+        if (next !== null || acpRoute !== undefined) {
+          s.quota = undefined;
+        }
+        if (s.acpUsage?.provider !== next) {
+          s.acpUsage = undefined;
+        }
+        acpRoute = next;
+      }
+    } else if (ev.type === 'usage-updated') {
       const d = ev.data ?? {};
+      if (typeof d.acpProvider === 'string') {
+        if (acpRoute !== undefined && acpRoute !== d.acpProvider) {
+          continue;
+        }
+        s.acpUsage = {
+          provider: d.acpProvider,
+          input: num(d.contextInputTokens, num(d.promptTokens, 0)) ?? 0,
+          output: num(d.completionTokens, 0) ?? 0,
+          context: num(d.estimatedContextTokens, 0) ?? 0,
+          percent: num(d.contextPercent, 0) ?? 0,
+          quota: readQuota(d.quota),
+        };
+        continue;
+      }
+      if (typeof acpRoute === 'string') {
+        continue;
+      }
       s.model = (ev.message as string) || s.model;
       s.contextPercent = num(d.contextPercent, s.contextPercent);
       s.estimatedContext = num(d.estimatedContextTokens, s.estimatedContext);
@@ -560,33 +638,7 @@ export function foldStatus(events: WebEvent[]): SessionStatus {
       s.cacheReadTokens = num(d.cacheReadTokens, s.cacheReadTokens);
       completionTotal = num(d.completionTokens, completionTotal) ?? completionTotal;
       reasoningTotal = num(d.reasoningTokens, reasoningTotal) ?? reasoningTotal;
-      // Every usage frame replaces quota state, including unsupported/empty values, so a provider
-      // switch or a window disappearing cannot leave stale gauges visible.
-      if (!d.quota || typeof d.quota !== 'object') {
-        s.quota = undefined;
-      } else {
-        const q = d.quota as Record<string, unknown>;
-        const quota = q.enabled && q.supported ? {
-          enabled: true,
-          supported: true,
-          planType: String(q.planType ?? ''),
-          usedPercent: q.usedPercent == null ? null : num(q.usedPercent, 0) ?? 0,
-          windowSeconds: q.windowSeconds == null ? null : num(q.windowSeconds, 0) ?? 0,
-          resetAtEpochSeconds: q.resetAtEpochSeconds == null ? null : num(q.resetAtEpochSeconds, 0) ?? 0,
-          windowLabel: String(q.windowLabel ?? ''),
-          creditsBalance: String(q.creditsBalance ?? ''),
-          creditsUnlimited: !!q.creditsUnlimited,
-          windows: Array.isArray(q.windows) ? q.windows.flatMap((raw) => {
-            if (!raw || typeof raw !== 'object') return [];
-            const w = raw as Record<string, unknown>;
-            return [{ kind: String(w.kind ?? ''), label: String(w.label ?? ''),
-              usedPercent: typeof w.usedPercent === 'number' ? w.usedPercent : null,
-              windowSeconds: typeof w.windowSeconds === 'number' ? w.windowSeconds : null,
-              resetAtEpochSeconds: typeof w.resetAtEpochSeconds === 'number' ? w.resetAtEpochSeconds : null }];
-          }) : [],
-        } : undefined;
-        s.quota = quota;
-      }
+      s.quota = readQuota(d.quota);
       // session totals persist in the log tail; count LLM calls via turn-metrics below.
     } else if (ev.type === 'turn-metrics') {
       const d = ev.data ?? {};
