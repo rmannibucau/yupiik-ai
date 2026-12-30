@@ -225,6 +225,9 @@ Run `/acp config` to see the peer's advertised options or `/acp config <option>`
 If the agent supports a session options preview, you can choose a model and variant before your first prompt.
 The preview is optional: if it is unavailable or still loading, you can send your prompt and use the options reported by the running session.
 Use `/acp config <option> <value>` with the advertised IDs to change a setting, or `/mode`, `/model` and `/variant` for the peer's mode, model and thought level when available.
+Run `/model` to pick a model and then, if offered, a variant, or `/variant` to change only the thought level.
+You can also enter `/model <model> <variant>` using advertised IDs.
+If the peer changes the available variants after switching models, cancelling the variant picker or entering an unavailable variant leaves the new model selected.
 When Codex advertises separate collaboration and approval modes, `/mode` selects the collaboration mode and `/acp config mode` inspects the approval preset.
 Listing options never changes them; a peer mode may change which tools it uses or approves, so review the advertised choices before setting one.
 These settings affect only the peer session, not the parked native model or permissions.

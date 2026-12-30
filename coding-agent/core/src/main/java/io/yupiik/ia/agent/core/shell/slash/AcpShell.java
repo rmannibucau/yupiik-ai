@@ -22,6 +22,7 @@ import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -96,7 +97,19 @@ public final class AcpShell {
     static ArgCompletion.Result completeControl(
             final String command, final String arg, final String token, final ArgCompletion.Env env) {
         final var category = category(command);
-        final var options = options(env.acpControls(), category);
+        final var controls = env.acpControls();
+        final var options = options(controls, category);
+        if ("model".equals(command)
+                && options.size() == 1
+                && arg != null
+                && !arg.isBlank()
+                && options.getFirst().choices().stream()
+                        .anyMatch(choice -> choice.id().equals(arg.strip()))) {
+            final var variants = options(controls, "thought_level");
+            if (variants.size() == 1) {
+                return completeChoices(variants.getFirst(), token);
+            }
+        }
         return options.size() == 1 && (arg == null || arg.isBlank())
                 ? completeChoices(options.getFirst(), token)
                 : ArgCompletion.Result.of(category, List.of());
@@ -116,20 +129,108 @@ public final class AcpShell {
         return id != null && !id.isBlank() && !INLINE_CONTROL.matcher(id).find();
     }
 
-    static ShellOutcome categoryControl(
+    static CompletionStage<ShellOutcome> categoryControl(
             final ShellEnv env, final SessionRuntime runtime, final String category, final String value) {
         final var delegate = runtime.acpDelegate();
         final var options = delegate == null ? List.<AcpControls.Option>of() : options(delegate.controls(), category);
         if (options.isEmpty()) {
-            return ShellOutcome.status(managed(runtime));
+            return done(ShellOutcome.status(managed(runtime)));
         }
         if (value.isBlank()) {
-            return describe(runtime, options);
+            if (env.io() == null
+                    || "mode".equals(category)
+                    || options.size() != 1
+                    || options.getFirst().choices().isEmpty()) {
+                return done(describe(runtime, options));
+            }
+            return pick(env, runtime, delegate, options.getFirst());
         }
         if (options.size() != 1) {
-            return ShellOutcome.error("Multiple ACP options have this category. Use /acp config <option> <value>.");
+            return done(
+                    ShellOutcome.error("Multiple ACP options have this category. Use /acp config <option> <value>."));
         }
-        return setOption(env, runtime, delegate, options.getFirst().id(), value);
+        final var option = options.getFirst();
+        if (!"model".equals(category) || option.choices().stream().anyMatch(choice -> value.equals(choice.id()))) {
+            return done(setOption(env, runtime, delegate, option.id(), value));
+        }
+        // IDs may themselves contain spaces. Prefer an exact ID, then the longest matching prefix.
+        final var model = option.choices().stream()
+                .map(AcpControls.Choice::id)
+                .filter(id -> hasValue(value, id))
+                .max(Comparator.comparingInt(String::length));
+        if (model.isEmpty()) {
+            return done(ShellOutcome.error("Unknown ACP model. Use /acp config to list advertised options."));
+        }
+        final var variant = value.substring(model.get().length()).stripLeading();
+        final var variants = options(delegate.controls(), "thought_level");
+        if (variants.size() != 1 || variants.getFirst().choices().stream().noneMatch(c -> variant.equals(c.id()))) {
+            return done(ShellOutcome.error("No such advertised ACP variant. Use /acp config to inspect options."));
+        }
+        final var result = setOption(env, runtime, delegate, option.id(), model.get());
+        if (result instanceof ShellOutcome.Error) {
+            return done(result);
+        }
+        final var refreshed = options(delegate.controls(), "thought_level");
+        if (refreshed.size() != 1 || refreshed.getFirst().choices().stream().noneMatch(c -> variant.equals(c.id()))) {
+            return done(ShellOutcome.error("Model changed, but the variant is no longer available. Use /variant."));
+        }
+        final var update =
+                setOption(env, runtime, delegate, refreshed.getFirst().id(), variant);
+        return done(
+                update instanceof ShellOutcome.Error error
+                        ? ShellOutcome.error("Model changed, but the variant update failed: " + error.message())
+                        : update);
+    }
+
+    private static CompletionStage<ShellOutcome> pick(
+            final ShellEnv env,
+            final SessionRuntime runtime,
+            final AcpDelegate delegate,
+            final AcpControls.Option option) {
+        if (env.session().busy()) {
+            return done(ShellOutcome.error("Cannot change ACP options while a turn is pending"));
+        }
+        final var model = "model".equals(option.category());
+        final var label = model ? "model" : "variant";
+        final var choices = new LinkedHashMap<String, String>();
+        choices.put("Keep current " + label, null);
+        for (final var choice : option.choices()) {
+            if (!choice.id().equals(option.value())) {
+                choices.put(
+                        choices.size() + ". " + display(runtime, choice.name() + " (" + choice.id() + ")"),
+                        choice.id());
+            }
+        }
+        return env.io()
+                .pick(
+                        "ACP " + label + ": " + controlLabel(runtime, delegate.controls(), option.category()),
+                        List.copyOf(choices.keySet()))
+                .thenComposeAsync(selection -> {
+                    final var id = selection.map(choices::get);
+                    if (id.isEmpty()) {
+                        return done(ShellOutcome.status("Keeping current ACP " + label));
+                    }
+                    if (runtime.acpDelegate() != delegate
+                            || !options(delegate.controls(), option.category()).equals(List.of(option))) {
+                        return done(ShellOutcome.error("ACP options changed; reopen the picker"));
+                    }
+                    final var result = setOption(env, runtime, delegate, option.id(), id.get());
+                    if (result instanceof ShellOutcome.Error) {
+                        return done(result);
+                    }
+                    final var status = new ShellOutcome.Status(
+                            "ACP " + label + ": " + controlLabel(runtime, delegate.controls(), option.category()));
+                    final var variants = options(delegate.controls(), "thought_level");
+                    if (model
+                            && variants.size() == 1
+                            && !variants.getFirst().choices().isEmpty()) {
+                        return pick(env, runtime, delegate, variants.getFirst())
+                                .thenApply(next -> next instanceof ShellOutcome.Status selected
+                                        ? ShellOutcome.status(status.message() + "; " + selected.message())
+                                        : next);
+                    }
+                    return done(status);
+                });
     }
 
     static ShellOutcome config(final ShellEnv env, final String args) {

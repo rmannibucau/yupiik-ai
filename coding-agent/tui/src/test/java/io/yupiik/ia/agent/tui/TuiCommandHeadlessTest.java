@@ -1643,6 +1643,8 @@ class TuiCommandHeadlessTest {
                 awaitText("Peer Nova (nova)");
                 tui.dispatch(KeyEvent.ofKey(KeyCode.DOWN));
                 tui.dispatch(enter);
+                awaitText("Keep current variant");
+                tui.dispatch(enter);
                 awaitText("ACP model: Peer Nova");
                 awaitText("model Peer Nova");
                 assertEquals(List.of("session/options"), Files.readAllLines(requests));
@@ -1710,6 +1712,8 @@ class TuiCommandHeadlessTest {
                 awaitText("Keep current model");
                 awaitText("Peer Nova (nova)");
                 tui.dispatch(KeyEvent.ofKey(KeyCode.DOWN));
+                tui.dispatch(enter);
+                awaitText("Keep current variant");
                 tui.dispatch(enter);
                 awaitText("model Peer Nova");
                 assertEquals(List.of("apply", "review", "nova"), Files.readAllLines(trace));

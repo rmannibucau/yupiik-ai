@@ -3193,12 +3193,6 @@ public class TuiCommand implements Runnable {
                 items.add(row);
             }
         }
-        final Runnable cancel = () -> {
-            // A bare /model may be a scripted startup command.
-            if ("model".equals(category)) {
-                submitNextInitialPrompt(state);
-            }
-        };
         clearError(state);
         openPicker(
                 state,
@@ -3208,7 +3202,6 @@ public class TuiCommand implements Runnable {
                 selected -> {
                     final var choice = choices.get(selected);
                     if (choice == null) {
-                        cancel.run();
                         return;
                     }
                     executor.execute(() -> {
@@ -3239,7 +3232,7 @@ public class TuiCommand implements Runnable {
                         }
                     });
                 },
-                cancel);
+                () -> {});
         return true;
     }
 
@@ -3280,9 +3273,9 @@ public class TuiCommand implements Runnable {
         // the You bar) stays visually distinct from code tokens
         state.model.appendTranscript("\n\n---\n\n" + state.model.userMarker() + "\n\n" + text + "\n");
         if (isAcp(state)
-                && "model".equals(command)
-                && (parts.length == 1 || parts[1].isBlank())
-                && pickAcpControl(state, runner, "model")) {
+                && ("model".equals(command) || "variant".equals(command))
+                && (state.model.busy() || !state.pendingPrompts.isEmpty())) {
+            modelError(state, "Cannot change ACP " + command + " while a turn or queued prompt is pending");
             return;
         }
         if (isAcp(state) && "metrics".equals(command) && (parts.length == 1 || parts[1].isBlank())) {
