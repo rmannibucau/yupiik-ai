@@ -17,6 +17,7 @@ import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -317,21 +318,30 @@ class BestieManagementHttpServerTest {
                 unstarted.close();
                 assertThrows(IllegalStateException.class, unstarted::start);
             }
-            final int port;
             final var token = capabilities.pair(capabilities.createPairing());
-            try (final var running = server(0, capabilities, mapper)) {
-                running.start();
-                port = running.port();
-                running.start();
-                assertEquals(port, running.port());
-                running.close();
-                running.close();
-                assertThrows(IllegalStateException.class, running::start);
-                assertThrows(IllegalStateException.class, running::port);
-            }
-            try (final var rebound = new ServerSocket()) {
-                rebound.setReuseAddress(true);
-                rebound.bind(new InetSocketAddress("127.0.0.1", port));
+            for (int attempt = 1; ; attempt++) {
+                try (final var running = server(0, capabilities, mapper);
+                        final var rebound = new ServerSocket()) {
+                    rebound.setReuseAddress(true);
+                    running.start();
+                    final var address = new InetSocketAddress("127.0.0.1", running.port());
+                    running.start();
+                    assertEquals(address.getPort(), running.port());
+                    running.close();
+                    try {
+                        rebound.bind(address);
+                    } catch (final BindException collision) {
+                        // Another listener can claim the released port. Repeat with a fresh ephemeral port.
+                        if (attempt >= 3) {
+                            throw collision;
+                        }
+                        continue;
+                    }
+                    running.close();
+                    assertThrows(IllegalStateException.class, running::start);
+                    assertThrows(IllegalStateException.class, running::port);
+                    break;
+                }
             }
             assertTrue(capabilities.permits("Bearer " + token, "manage"));
             assertNotNull(capabilities.createPairing());
