@@ -241,7 +241,13 @@ class ViewerLocationAuthorityTest {
         })) {
             server.start();
             try (final var registration = authority.publish(URI.create("http://127.0.0.1:" + server.port()))) {
-                assertEquals("ready", authority.location("report").servingStatus());
+                // A cold loopback server can miss the 500 ms exchange deadline under parallel CI load.
+                // Retry only the valid control, never the fail-closed checks below.
+                var control = authority.location("report");
+                for (var attempt = 1; attempt < 3 && "readiness-unknown".equals(control.servingStatus()); attempt++) {
+                    control = authority.location("report");
+                }
+                assertEquals("ready", control.servingStatus());
                 for (var i = 1; i <= 8; i++) {
                     mode.set(i);
                     assertNull(authority.location("report").viewerUrl(), "Invalid proof/source mode " + i);

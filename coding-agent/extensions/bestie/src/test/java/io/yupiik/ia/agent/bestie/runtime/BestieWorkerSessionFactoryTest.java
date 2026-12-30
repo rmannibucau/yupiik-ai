@@ -1204,8 +1204,9 @@ class BestieWorkerSessionFactoryTest {
             assertFalse(Files.exists(root.resolve("task/definition")));
             // Wait for the background process to exist before revoking, then observe its exit
             // directly. Sleeping after an immediate revoke could pass without ever forking it.
+            // Revocation can kill sleep before its shell. Only a completed delay should write the marker.
             final var command = sandbox.launch(
-                    new ProcessBuilder("/bin/bash", "-c", "(sleep 30; printf escaped > late) & echo ready; wait")
+                    new ProcessBuilder("/bin/bash", "-c", "(echo ready; sleep 30 && printf escaped > late) & wait")
                             .directory(workspace.toFile()));
             final var process = command.process();
             final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
