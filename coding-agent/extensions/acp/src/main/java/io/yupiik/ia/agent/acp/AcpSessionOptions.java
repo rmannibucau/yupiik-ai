@@ -160,6 +160,10 @@ public class AcpSessionOptions {
 
     /** Offline validation: provider/agent/variant references must still exist. Concrete model IDs need not be public. */
     public ChatSettings restore(final SessionMetadata preset) {
+        return restore(preset, null);
+    }
+
+    public ChatSettings restore(final SessionMetadata preset, final Path root) {
         if (preset.version() != 1
                 || preset.provider() == null
                 || providers.providers().stream()
@@ -169,7 +173,7 @@ public class AcpSessionOptions {
                 || (!"plan".equals(preset.mode()) && !"build".equals(preset.mode()))
                 || (preset.model() != null
                         && (preset.model().length() > 1024 || preset.model().indexOf('\0') >= 0))
-                || (preset.agent() != null && sessions.setAgent(preset.agent()) == null)) {
+                || (preset.agent() != null && sessions.setAgent(preset.agent(), root) == null)) {
             throw new IllegalArgumentException("Stored session selection is unavailable");
         }
         final var sampling = new EnumMap<ChatClient.SamplingField, Optional<Double>>(ChatClient.SamplingField.class);

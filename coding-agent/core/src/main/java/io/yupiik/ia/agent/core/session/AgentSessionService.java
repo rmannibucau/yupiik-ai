@@ -375,8 +375,12 @@ public class AgentSessionService {
      * agent is unknown (the caller should report it).
      */
     public String setAgent(final String arg) {
+        return setAgent(arg, null);
+    }
+
+    public String setAgent(final String arg, final Path root) {
         final var name = arg.strip();
-        return agentProvider.byName(name) == null ? null : name;
+        return (root == null ? agentProvider.byName(name) : agentProvider.byName(name, root)) == null ? null : name;
     }
 
     public record ContextMessage(String role, String firstLine, String content, String toolName) {}
@@ -660,15 +664,17 @@ public class AgentSessionService {
      * prompt and no agent is selected.
      */
     public AgentOverride agentOverride(final String text) {
+        return agentOverride(text, null);
+    }
+
+    public AgentOverride agentOverride(final String text, final Path root) {
         final var stripped = text == null ? "" : text.strip();
         if (stripped.startsWith("@")) {
             final var space = stripped.indexOf(' ');
             if (space > 1) {
                 final var name = stripped.substring(1, space).strip();
                 final var prompt = stripped.substring(space + 1).strip();
-                return agentProvider.byName(name) != null
-                        ? new AgentOverride(name, prompt)
-                        : new AgentOverride(null, text);
+                return setAgent(name, root) != null ? new AgentOverride(name, prompt) : new AgentOverride(null, text);
             }
         }
         return new AgentOverride(null, text);

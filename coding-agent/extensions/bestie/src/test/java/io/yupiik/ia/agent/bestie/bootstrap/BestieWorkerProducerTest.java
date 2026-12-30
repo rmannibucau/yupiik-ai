@@ -104,6 +104,7 @@ class BestieWorkerProducerTest {
     @ValueSource(strings = {"completed", "failed", "cancelled"})
     void workerRunsRealBootstrapCanonicalSessionAndExactReadonlyTools(final String mode) throws Exception {
         configured("");
+        writeMarkdownAgentShadows();
         final var file = root.resolve("configuration.json");
         Files.writeString(
                 file,
@@ -773,6 +774,12 @@ class BestieWorkerProducerTest {
                                                                                                 "{\"case\":\"error\"}"),
                                                                                         null)));
                                                             }
+                                                            final var messages = json.instance()
+                                                                    .toString(request.messages());
+                                                            assertTrue(
+                                                                    messages.contains("Expanded owner instructions."));
+                                                            assertFalse(messages.contains(
+                                                                    "Ambient Markdown instructions."));
                                                             return io.yupiik.ia.agent.core.llm.Message.assistant(
                                                                     "",
                                                                     List.of(
@@ -869,6 +876,14 @@ class BestieWorkerProducerTest {
     @Test
     void productionAdmissionUsesExpandedOwnerBindingsAndPinsSharedKnowledge() throws Exception {
         configured("");
+        writeMarkdownAgentShadows();
+        final var config = root.resolve("configuration.json");
+        Files.writeString(
+                config,
+                Files.readString(config)
+                        .replace(
+                                "{\"mode\":\"BUILD\",",
+                                "{\"mode\":\"BUILD\",\"projectDir\":\"%s\",".formatted(root.resolve("project"))));
         final var constructed = new AtomicInteger();
         try (final var container = container(constructed, false);
                 final var authority = container.lookup(AdmissionAuthority.class);
@@ -1735,6 +1750,18 @@ class BestieWorkerProducerTest {
     private static void tuneFixtureJvm(final List<String> command) {
         command.removeIf(option -> option.startsWith("-XX:ActiveProcessorCount="));
         command.addAll(1, List.of("-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC"));
+    }
+
+    private void writeMarkdownAgentShadows() throws Exception {
+        for (final var directory : List.of(root.resolve("agents"), root.resolve("project/.yca/agents"))) {
+            Files.writeString(Files.createDirectories(directory).resolve("reviewer.md"), """
+                ---
+                name: reviewer
+                tools: []
+                ---
+                Ambient Markdown instructions.
+                """);
+        }
     }
 
     private void configured(final String extraPolicy) throws Exception {

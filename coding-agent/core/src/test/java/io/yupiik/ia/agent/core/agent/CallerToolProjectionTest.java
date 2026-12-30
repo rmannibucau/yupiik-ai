@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
@@ -33,6 +34,7 @@ import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -43,6 +45,8 @@ import io.yupiik.ia.agent.core.tools.builtin.CheckSubagentsTool;
 import io.yupiik.ia.agent.core.tools.builtin.SpawnSubagentTool;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.HashMap;
@@ -178,6 +182,37 @@ class CallerToolProjectionTest {
         }
 
         @Test
+        void profileChangesCannotLiftTheToolCeilingDuringATurnOrAnAdmittedChildRun(
+                @Fusion final CodingAgentConfiguration configuration, final JsonMapper mapper) throws IOException {
+            final var path =
+                    Files.createDirectories(root.resolve(".yca/agents")).resolve("review.md");
+            Files.writeString(path, "---\nname: review\ntools: []\n---\nInspect only");
+            final var emitter = noopEmitter();
+            final var loop = loop(
+                    configuration,
+                    mapper,
+                    new ProviderManager(configuration, mapper),
+                    ToolRegistry.isolated(List.of(sessionTool())),
+                    new ToolExecutionService(configuration, emitter, List.of()),
+                    emitter);
+            try {
+                final var profile = loop.selectAgent("review");
+                Files.writeString(path, "---\nname: review\n---\nReplacement");
+                assertTrue(loop.availableToolNames().isEmpty());
+                loop.selectAgent("review");
+                assertTrue(loop.availableToolNames().contains("session_tool"));
+                Files.delete(path);
+                assertThrows(IllegalArgumentException.class, () -> loop.selectAgent("review"));
+
+                loop.admittedProfile = profile;
+                assertEquals("Inspect only", loop.agentProvider.resolvePrompt(loop.selectAgent("review")));
+                assertTrue(loop.availableToolNames().isEmpty());
+            } finally {
+                loop.close();
+            }
+        }
+
+        @Test
         void resumeStillPassesPreToolPermissionGate(
                 @Fusion final CodingAgentConfiguration configuration, final JsonMapper mapper) {
             final var providers = new ProviderManager(configuration, mapper);
@@ -248,7 +283,7 @@ class CallerToolProjectionTest {
                 mapper,
                 null,
                 providers,
-                null,
+                new AgentProvider(configuration, new FrontmatterParser(), registry, mapper),
                 Clock.systemUTC(),
                 null,
                 null,

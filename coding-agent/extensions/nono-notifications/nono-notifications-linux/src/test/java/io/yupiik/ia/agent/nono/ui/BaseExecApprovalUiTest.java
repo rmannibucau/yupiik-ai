@@ -281,31 +281,8 @@ class BaseExecApprovalUiTest {
     }
 
     private Path script(final String body) throws IOException, InterruptedException {
-        final var path = directory.resolve("approval-test");
         // Put the PID in the filename so concurrent launches cannot overwrite each other's identity.
-        final var content = "#!/bin/sh\n: > \"$0.$$.pid\"\n" + body + "\n";
-        // Files.writeString opens without O_CLOEXEC on Linux. Concurrent process launches can
-        // inherit its writable descriptor and make exec fail with ETXTBSY even after Java closes it.
-        // Only the writer child opens this file; reaping it establishes that the writer is gone.
-        final var writer = new ProcessBuilder(
-                        "/bin/sh",
-                        "-c",
-                        "umask 077; printf '%s' \"$2\" > \"$1\"",
-                        "approval-fixture",
-                        path.toString(),
-                        content)
-                .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start();
-        try {
-            assertEquals(0, writer.waitFor(), "Could not write approval fixture: " + path);
-        } finally {
-            writer.destroyForcibly();
-            writer.onExit().join();
-        }
-        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"));
-        return path;
+        return ApprovalUiTestScripts.write(directory.resolve("approval-test"), ": > \"$0.$$.pid\"\n" + body);
     }
 
     private List<Long> pids(final Path executable) throws IOException {

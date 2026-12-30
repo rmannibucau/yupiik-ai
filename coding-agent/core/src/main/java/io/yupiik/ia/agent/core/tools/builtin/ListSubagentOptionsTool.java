@@ -180,7 +180,7 @@ public class ListSubagentOptionsTool implements EmbeddedTool {
         final var includeAgents =
                 ("all".equals(kind) && (providerFilter == null || providerFilter.isBlank())) || "agents".equals(kind);
         if (includeAgents) {
-            for (final var agent : agentProvider.agents()) {
+            for (final var agent : agentProvider.agents(context.projectDir())) {
                 if (!policy.allowsAgent(agent.name())) {
                     continue;
                 }

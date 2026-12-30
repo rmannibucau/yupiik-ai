@@ -23,7 +23,6 @@ import io.yupiik.ia.agent.nono.TestTempDirs;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -89,10 +88,8 @@ class ZenityApprovalUiTest {
         }
     }
 
-    private Path script(final String body) throws IOException {
-        final var path = directory.resolve("zenity-test");
-        Files.writeString(path, "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\n" + body + "\n");
-        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"));
-        return path;
+    private Path script(final String body) throws IOException, InterruptedException {
+        return ApprovalUiTestScripts.write(
+                directory.resolve("zenity-test"), "printf '%s' \"$$\" > \"$0.pid\"\n" + body);
     }
 }

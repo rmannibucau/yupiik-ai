@@ -5,10 +5,44 @@
 :minisite-nav-next-link: todo-guidance.html
 :minisite-nav-next-label: Todo and plan guidance
 
-Define named agents under `yca.agents` to reuse instructions, restrict tools or select a specialist model.
+Define named agents in Markdown files or under `yca.agents` to reuse instructions, restrict tools or select a specialist model.
 Agent instructions are added to the base system prompt; rules, tools, environment, project context, skills and memory remain in place.
 
 == Defining agents
+
+=== Markdown profiles
+
+Put a `.md` file directly in the project's `.yca/agents/` directory or in `<storageHome>/agents/` for a profile available across projects.
+The default storage directory is `~/.yupiik/coding-agent`.
+Files in subdirectories are not scanned.
+The file must start with YAML front matter delimited by `---` and declare a nonblank `name`; the filename is not used as a fallback.
+The Markdown after the closing delimiter is the literal prompt, even if it looks like a path.
+
+.Example `.yca/agents/reviewer.md`
+[source,markdown]
+----
+---
+name: reviewer
+description: Reviews changes for bugs and regressions without editing files.
+tools: [read, glob, grep]
+model:
+  name: $local/qwen3-coder
+  reasoningEffort: high
+---
+Review the changes for correctness and missing tests. Report findings without editing files.
+----
+
+Use a flow list (`[read, glob]`) or an indented list for `tools`, and an indented mapping for `model`.
+Omitting `tools` leaves normal session and permission restrictions in force; `tools: []` allows no tools.
+YCA drops invalid or unknown entries and reports them in the logs and on `/agent`.
+A malformed `tools` value or a list with no valid entries does not grant tool access.
+
+For the same name, a project Markdown profile wins over the effective JSON configuration, which wins over the global Markdown profile.
+The winning profile replaces the entire lower-priority profile, not just individual fields.
+Review project profiles before selecting them, especially when they override a global profile.
+Edits to Markdown profiles take effect on the next turn or subagent spawn, not during an active turn or an already admitted subagent run.
+
+=== JSON profiles
 
 Each profile has a name and prompt.
 The prompt can be inline text or a path that expands to an existing regular file, such as `~/.yupiik/coding-agent/agents/reviewer.md`.

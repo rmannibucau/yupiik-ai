@@ -33,6 +33,7 @@ import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
 import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -123,8 +124,16 @@ public class SlashCommandCompleter implements Completer {
             }
 
             @Override
+            public Path workdir() {
+                final var current = session;
+                final var runtime = current == null ? null : current.runtime();
+                return runtime == null ? null : runtime.workdir();
+            }
+
+            @Override
             public List<String> agents() {
-                return CompletionSources.agentsOf(agentProvider);
+                final var root = workdir();
+                return root == null ? List.of() : CompletionSources.agentsOf(agentProvider, root);
             }
 
             @Override

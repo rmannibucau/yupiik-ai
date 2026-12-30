@@ -1099,7 +1099,8 @@ public class SubagentRegistry implements AutoCloseable {
                             providerId,
                             budget == null ? spec.subagentBudget() : budget,
                             spec.admittedModel(),
-                            spec.subagentScope());
+                            spec.subagentScope(),
+                            spec.admittedProfile());
             this.startedAt = startedAt;
             this.rootProviderId = rootProviderId;
         }

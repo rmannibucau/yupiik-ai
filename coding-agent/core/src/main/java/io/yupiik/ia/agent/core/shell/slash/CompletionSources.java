@@ -23,6 +23,7 @@ import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import java.nio.file.Path;
 import java.util.List;
 
 /** Shared, best-effort lookups for slash completion candidates. */
@@ -48,11 +49,15 @@ public final class CompletionSources {
     }
 
     public static List<String> agentsOf(final AgentProvider agentProvider) {
+        return agentsOf(agentProvider, null);
+    }
+
+    public static List<String> agentsOf(final AgentProvider agentProvider, final Path root) {
         if (agentProvider == null) {
             return List.of();
         }
         try {
-            final var agents = agentProvider.agents();
+            final var agents = root == null ? agentProvider.agents() : agentProvider.agents(root);
             return agents == null
                     ? List.of()
                     : agents.stream().map(AgentConfiguration::name).toList();

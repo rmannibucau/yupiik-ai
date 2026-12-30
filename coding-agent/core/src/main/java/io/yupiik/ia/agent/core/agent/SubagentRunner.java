@@ -559,12 +559,13 @@ public class SubagentRunner {
         final var effectiveToolRegistry = parentContext.subagentExecution() == null
                 ? parentRegistry
                 : parentContext.subagentExecution().delegableRegistry(parentRegistry);
-        final var profile =
-                state.profile() == null || state.profile().isBlank() ? null : agentProvider.byName(state.profile());
+        final var profile = state.spec().admittedProfile() != null || state.profile() == null
+                ? state.spec().admittedProfile()
+                : agentProvider.byName(state.profile(), parentWorkdir);
         if (state.profile() != null && profile == null) {
             return SubagentRegistry.SubagentResult.error("Unknown agent profile: " + state.profile(), "");
         }
-        final Set<String> profileTools = profile == null ? null : agentProvider.allowedTools(profile.name());
+        final var profileTools = AgentProvider.toolCeiling(profile);
         Set<String> requestedTools = state.allowedTools();
         if (state.parentAllowedTools() != null || profileTools != null || state.allowedTools() != null) {
             // Validate requests against the parent's vocabulary; the descendant registry/ceilings below
@@ -765,6 +766,7 @@ public class SubagentRunner {
                                 ? effectiveModel.resolved().provider().id()
                                 : subagentSettings.providerId(),
                         effectiveModel.reference());
+                agentLoop.admittedProfile = profile;
                 agentLoop.agentModelTuning(profile == null ? null : profile.model());
                 agentLoop.skipConfiguredAgentModel(true);
                 agentLoop.allowedTools(effectiveAllowedTools);

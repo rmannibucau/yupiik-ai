@@ -52,6 +52,8 @@ import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
+import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
+import io.yupiik.ia.agent.core.skills.FrontmatterParser;
 import io.yupiik.ia.agent.core.todo.PlanFileService;
 import io.yupiik.ia.agent.core.todo.PlanTodoSeeder;
 import io.yupiik.ia.agent.core.todo.TodoItem;
@@ -496,6 +498,29 @@ class AgentSessionServiceTest {
     @Nested
     @FusionSupport(modules = SessionModule.class)
     class AgentOverrideResolvesKnownAndKeepsUnknownAndPlainText {
+        @Test
+        void routesSelectionOverridesAndCompletionThroughTheSameSessionCatalog(@TempDir final Path directory)
+                throws Exception {
+            final var rootA = Files.createDirectory(directory.resolve("a"));
+            final var rootB = Files.createDirectory(directory.resolve("b"));
+            final var profiles = Files.createDirectories(rootA.resolve(".yca/agents"));
+            Files.writeString(profiles.resolve("local.md"), "---\nname: local\n---\nLocal instructions");
+            final var config = agentsConfig("shared");
+            final var agents = new AgentProvider(config, new FrontmatterParser(), null, null);
+            final var service = service(agents, config);
+
+            assertEquals("local", service.setAgent("local", rootA));
+            assertNull(service.setAgent("local", rootB));
+            assertEquals(
+                    new AgentSessionService.AgentOverride("local", "inspect"),
+                    service.agentOverride("@local inspect", rootA));
+            assertEquals(
+                    new AgentSessionService.AgentOverride(null, "@local inspect"),
+                    service.agentOverride("@local inspect", rootB));
+            assertTrue(CompletionSources.agentsOf(agents, rootA).contains("local"));
+            assertFalse(CompletionSources.agentsOf(agents, rootB).contains("local"));
+        }
+
         @Test
         void agentOverrideResolvesKnownAndKeepsUnknownAndPlainText() {
             final var service = service(agentProvider("coder"), agentsConfig("coder"));

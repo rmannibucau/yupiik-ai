@@ -23,7 +23,6 @@ import io.yupiik.ia.agent.nono.TestTempDirs;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -63,7 +62,10 @@ class NotifySendApprovalUiTest {
         final var text = "<b>&request</b> $(touch " + marker + ") `id` --wait\u202e\u001b[31m";
         try (final var ui = new NotifySendApprovalUi(executable);
                 final var handle = ui.present(text, Duration.ofSeconds(5))) {
-            assertTrue(handle.decision().toCompletableFuture().get(7, TimeUnit.SECONDS));
+            final var approved = handle.decision().toCompletableFuture().get(7, TimeUnit.SECONDS);
+            final var args = Path.of(executable + ".args");
+            assertTrue(Files.exists(args), "notify-send fixture did not capture its arguments");
+            assertTrue(approved, "notify-send fixture ran but did not approve");
             assertEquals(
                     List.of(
                             "--wait",
@@ -76,7 +78,7 @@ class NotifySendApprovalUiTest {
                                     .replace("&", "&amp;")
                                     .replace("<", "&lt;")
                                     .replace(">", "&gt;")),
-                    Files.readAllLines(Path.of(executable + ".args")));
+                    Files.readAllLines(args));
             assertFalse(Files.exists(marker));
         }
     }
@@ -157,12 +159,10 @@ class NotifySendApprovalUiTest {
         }
     }
 
-    private Path script(final String body) throws IOException {
+    private Path script(final String body) throws IOException, InterruptedException {
         final var path = directory.resolve("notify-send-test");
         Files.deleteIfExists(Path.of(path + ".pid"));
-        Files.writeString(path, "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\n" + body + "\n");
-        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"));
-        return path;
+        return ApprovalUiTestScripts.write(path, "printf '%s' \"$$\" > \"$0.pid\"\n" + body);
     }
 
     private long awaitPid(final Path executable) throws Exception {

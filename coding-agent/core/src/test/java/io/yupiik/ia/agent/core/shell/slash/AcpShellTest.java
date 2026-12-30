@@ -42,6 +42,7 @@ import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -113,6 +114,12 @@ class AcpShellTest {
         final var shell = new Transcript();
         final var agents = new AgentProvider() {
             @Override
+            public Map<String, List<String>> warnings(final Path root) {
+                assertEquals(cwd, root);
+                return Map.of("restricted", List.of("ignored unknown tool: typo"));
+            }
+
+            @Override
             public List<AgentConfiguration> agents() {
                 return List.of(
                         new AgentConfiguration("reviewer", "Review plain text."),
@@ -157,6 +164,7 @@ class AcpShellTest {
                 registry.dispatch("/agent restricted", env)
                         .toCompletableFuture()
                         .join());
+        assertTrue(shell.messages.contains("Agent restricted: ignored unknown tool: typo"));
         assertFalse(shell.messages.stream().anyMatch(text -> text.contains("Do not share this")));
     }
 

@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
+import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import java.util.Set;
 
 /** Immutable request captured when an agent or subagent run is admitted. */
@@ -35,10 +36,44 @@ public record AgentRunSpec(
         SubagentBudget subagentBudget,
         // approved concrete settings; the runner must not resolve the route again after admission
         EffectiveAgentModel admittedModel,
-        SubagentScope subagentScope) {
+        SubagentScope subagentScope,
+        // Keep the approved prompt, tuning and tools together even if the Markdown changes while queued.
+        AgentConfiguration admittedProfile) {
     public AgentRunSpec {
         allowedTools = allowedTools == null ? null : Set.copyOf(allowedTools);
         parentAllowedTools = parentAllowedTools == null ? null : Set.copyOf(parentAllowedTools);
+        if (admittedProfile != null && !admittedProfile.name().equals(profile)) {
+            throw new IllegalArgumentException("Admitted profile does not match the requested agent");
+        }
+    }
+
+    public AgentRunSpec(
+            final String parentSessionId,
+            final String task,
+            final String name,
+            final String profile,
+            final String model,
+            final Integer maxTurns,
+            final Set<String> allowedTools,
+            final Set<String> parentAllowedTools,
+            final String providerId,
+            final SubagentBudget subagentBudget,
+            final EffectiveAgentModel admittedModel,
+            final SubagentScope subagentScope) {
+        this(
+                parentSessionId,
+                task,
+                name,
+                profile,
+                model,
+                maxTurns,
+                allowedTools,
+                parentAllowedTools,
+                providerId,
+                subagentBudget,
+                admittedModel,
+                subagentScope,
+                null);
     }
 
     public AgentRunSpec(

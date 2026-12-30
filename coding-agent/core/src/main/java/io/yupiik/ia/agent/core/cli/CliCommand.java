@@ -508,9 +508,9 @@ public class CliCommand implements Runnable {
         frontend.bindCompression(runtime.compression());
         printBanner();
         if (conf.agent() != null && !conf.agent().isBlank()) {
-            if (agentProvider.byName(conf.agent()) == null) {
+            if (agentProvider.byName(conf.agent(), runtime.workdir()) == null) {
                 throw new IllegalArgumentException(
-                        "unknown agent: " + conf.agent() + " (configure one under yca.agents)");
+                        "unknown agent: " + conf.agent() + " (define it in .yca/agents/*.md or yca.agents)");
             }
             activeAgent = conf.agent();
         }
@@ -968,7 +968,8 @@ public class CliCommand implements Runnable {
             startTurn(text.stripLeading().startsWith("//") ? text.stripLeading() : text, null, "");
             return;
         }
-        final var override = agentSessionService.agentOverride(text);
+        final var override =
+                agentSessionService.agentOverride(text, session.runtime().workdir());
         final var agentName =
                 override.agentName() != null ? override.agentName() : (activeAgent.isBlank() ? null : activeAgent);
         startTurn(override.prompt(), agentName, "prompt not sent (maven knowledge index still running)");

@@ -47,6 +47,11 @@
     </dependency>
     <dependency>
       <groupId>io.yupiik.ai</groupId>
+      <artifactId>yaml-parser</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
       <artifactId>maven-repository-knowledge</artifactId>
     </dependency>
     <dependency>

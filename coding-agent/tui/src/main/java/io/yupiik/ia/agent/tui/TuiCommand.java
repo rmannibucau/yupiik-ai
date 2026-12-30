@@ -68,7 +68,6 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
-import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.MetricsDisplayMode;
@@ -574,12 +573,16 @@ public class TuiCommand implements Runnable {
             }
 
             @Override
+            public Path workdir() {
+                final var current = active();
+                final var runtime = current == null ? null : current.runtime();
+                return runtime == null ? null : runtime.workdir();
+            }
+
+            @Override
             public List<String> agents() {
-                return agentProvider == null || agentProvider.agents() == null
-                        ? List.of()
-                        : agentProvider.agents().stream()
-                                .map(AgentConfiguration::name)
-                                .toList();
+                final var root = workdir();
+                return root == null ? List.of() : CompletionSources.agentsOf(agentProvider, root);
             }
 
             @Override
@@ -3087,7 +3090,8 @@ public class TuiCommand implements Runnable {
         if (isAcp(state)) {
             startTurn(state, null, text.stripLeading().startsWith("//") ? text.stripLeading() : text);
         } else {
-            final var override = agentSessionService.agentOverride(text);
+            final var override =
+                    agentSessionService.agentOverride(text, state.runtime().workdir());
             startTurn(
                     state, override.agentName() != null ? override.agentName() : state.activeAgent, override.prompt());
         }

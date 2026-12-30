@@ -649,10 +649,7 @@ public class AgentTurnExecutor implements AutoCloseable {
         // mid-turn as an "unexpected failure" NPE.
         Objects.requireNonNull(cancelled, "cancelled: a turn must provide a cancellation probe");
         host.currentSessionId = sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId;
-        host.currentAgentName = agentName;
-        final var agent = (agentName == null || agentName.isBlank() || host.agentProvider == null)
-                ? null
-                : host.agentProvider.byName(agentName);
+        final var agent = host.selectAgent(agentName);
         final var contextualSettings = host.chatSettings;
         final var contextualAgentTuning = host.agentModelTuning;
         final var configuredAgentModel = agent == null || agent.model() == null

@@ -17,6 +17,7 @@ package io.yupiik.ia.agent.core.shell.slash;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.acp.AcpDelegate;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
@@ -40,6 +41,7 @@ import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -169,7 +171,8 @@ public class ConfigCommands implements SlashCommandSet {
                                 "[name]",
                                 "select a custom agent or review its instructions for ACP",
                                 SlashGroup.CONFIG),
-                        ArgCompletion.wholeArgument("agent", env -> env.acpSelected() ? acpAgentNames() : env.agents()),
+                        ArgCompletion.wholeArgument(
+                                "agent", env -> env.acpSelected() ? acpAgentNames(env.workdir()) : env.agents()),
                         this::agent),
                 SlashCommand.of(
                         new SlashCommandSpec(
@@ -632,6 +635,10 @@ public class ConfigCommands implements SlashCommandSet {
 
     private CompletionStage<ShellOutcome> agent(final String arg, final ShellEnv env) {
         final var runtime = env.session().runtime();
+        agentProvider
+                .warnings(runtime.workdir())
+                .forEach((name, warnings) -> warnings.forEach(warning ->
+                        env.frontend().notice(AgentEvent.Notice.Level.WARN, "Agent " + name + ": " + warning)));
         if (AcpShell.selected(runtime)) {
             if (env.session().busy()) {
                 return AcpShell.done(ShellOutcome.error("Cannot stage instructions while a turn is pending"));
@@ -641,7 +648,7 @@ public class ConfigCommands implements SlashCommandSet {
             if (!arg.isBlank()) {
                 return previewAgent(arg, env, delegate);
             }
-            final var names = acpAgentNames();
+            final var names = acpAgentNames(runtime.workdir());
             if (names.isEmpty()) {
                 return AcpShell.done(ShellOutcome.status("No unrestricted local agents available for ACP"));
             }
@@ -654,7 +661,7 @@ public class ConfigCommands implements SlashCommandSet {
         if (!arg.isBlank()) {
             return CompletableFuture.completedStage(setAgent(arg, env));
         }
-        final var names = agentProvider.agents().stream()
+        final var names = agentProvider.agents(runtime.workdir()).stream()
                 .map(AgentConfiguration::name)
                 .sorted()
                 .toList();
@@ -665,8 +672,8 @@ public class ConfigCommands implements SlashCommandSet {
                         : setAgent(selected.get(), env));
     }
 
-    private List<String> acpAgentNames() {
-        return agentProvider.agents().stream()
+    private List<String> acpAgentNames(final Path root) {
+        return agentProvider.agents(root).stream()
                 .filter(agent -> agent.tools() == null)
                 .map(AgentConfiguration::name)
                 .filter(AcpShell::safeId)
@@ -676,7 +683,7 @@ public class ConfigCommands implements SlashCommandSet {
 
     private CompletionStage<ShellOutcome> previewAgent(
             final String name, final ShellEnv env, final AcpDelegate delegate) {
-        final var agent = agentProvider.byName(name);
+        final var agent = agentProvider.byName(name, env.session().runtime().workdir());
         if (agent == null || agent.tools() != null) {
             return AcpShell.done(ShellOutcome.error("Unknown or restricted agent: " + name));
         }
@@ -684,7 +691,8 @@ public class ConfigCommands implements SlashCommandSet {
     }
 
     private ShellOutcome setAgent(final String arg, final ShellEnv env) {
-        final var name = agentSessionService.setAgent(arg);
+        final var name =
+                agentSessionService.setAgent(arg, env.session().runtime().workdir());
         if (name == null) {
             return ShellOutcome.error("unknown agent: " + arg);
         }

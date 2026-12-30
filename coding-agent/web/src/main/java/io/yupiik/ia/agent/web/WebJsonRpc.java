@@ -159,8 +159,13 @@ public class WebJsonRpc {
                     }
 
                     @Override
+                    public Path workdir() {
+                        return runtime.workdir();
+                    }
+
+                    @Override
                     public List<String> agents() {
-                        return CompletionSources.agentsOf(agentProvider);
+                        return CompletionSources.agentsOf(agentProvider, runtime.workdir());
                     }
 
                     @Override
