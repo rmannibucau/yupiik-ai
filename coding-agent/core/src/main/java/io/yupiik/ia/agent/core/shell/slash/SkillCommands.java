@@ -55,12 +55,12 @@ public class SkillCommands implements SlashCommandSet {
     }
 
     private List<String> skillNames(final ArgCompletion.Env env) {
-        final var scope = env.skillScope();
-        if (!enabled() || scope == null) {
+        final var workdir = env.workdir();
+        if (!enabled() || workdir == null) {
             return List.of();
         }
         try {
-            return skills.skillNames(configuration, scope.workdir(), scope.sessionId());
+            return skills.skillNames(configuration, workdir, env.sessionId());
         } catch (final UncheckedIOException | IllegalArgumentException e) {
             LOGGER.finest(() -> "Error when listing skills: " + e.getMessage());
             return List.of();

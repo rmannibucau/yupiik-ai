@@ -55,7 +55,7 @@ public interface ArgCompletion {
      * sources default to empty so minimal shells and tests stay cheap.
      */
     interface Env {
-        default SkillScope skillScope() {
+        default String sessionId() {
             return null;
         }
 
@@ -122,8 +122,6 @@ public interface ArgCompletion {
             return List.of();
         }
     }
-
-    record SkillScope(Path workdir, String sessionId) {}
 
     /** No argument completion: the common case of commands without argument. */
     ArgCompletion NONE = (arg, token, env) -> Result.of(null, List.of());

@@ -69,8 +69,13 @@ class InspectCommandsTest {
             }
             final var completion = new CompletionEngine(registry, new ArgCompletion.Env() {
                 @Override
-                public ArgCompletion.SkillScope skillScope() {
-                    return new ArgCompletion.SkillScope(testWorkdir, "s1");
+                public Path workdir() {
+                    return testWorkdir;
+                }
+
+                @Override
+                public String sessionId() {
+                    return "s1";
                 }
             });
             assertTrue(completion.suggest("/skill ", 7).items().isEmpty());

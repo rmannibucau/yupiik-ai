@@ -124,10 +124,9 @@ public class SlashCommandCompleter implements Completer {
             }
 
             @Override
-            public ArgCompletion.SkillScope skillScope() {
+            public String sessionId() {
                 final var current = session;
-                final var runtime = current == null ? null : current.runtime();
-                return runtime == null ? null : new ArgCompletion.SkillScope(runtime.workdir(), current.sessionId());
+                return current == null ? null : current.sessionId();
             }
 
             @Override

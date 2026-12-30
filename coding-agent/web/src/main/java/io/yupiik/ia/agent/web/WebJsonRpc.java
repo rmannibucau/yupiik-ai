@@ -134,8 +134,8 @@ public class WebJsonRpc {
                 command -> discoverable("/" + command) ? slashRegistry.completionFor(command) : ArgCompletion.NONE,
                 new ArgCompletion.Env() {
                     @Override
-                    public ArgCompletion.SkillScope skillScope() {
-                        return new ArgCompletion.SkillScope(runtime.workdir(), sessionId);
+                    public String sessionId() {
+                        return sessionId;
                     }
 
                     @Override
