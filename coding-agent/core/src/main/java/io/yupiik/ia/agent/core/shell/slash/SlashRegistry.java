@@ -123,7 +123,7 @@ public class SlashRegistry {
         try {
             final var category = AcpShell.category(name);
             if (category != null && AcpShell.selected(runtime)) {
-                return AcpShell.done(AcpShell.categoryControl(env, runtime, category, arg));
+                return AcpShell.categoryControl(env, runtime, category, arg);
             }
             return command.action().apply(arg, env);
         } catch (final RuntimeException e) {

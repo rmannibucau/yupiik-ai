@@ -381,6 +381,9 @@ class AcpDelegateTest {
             assertEquals(
                     List.of("default", "plan"), completion.suggest("/mode ", 6).items());
             assertEquals(List.of("large"), completion.suggest("/model lar", 10).items());
+            assertEquals(
+                    List.of("high"), completion.suggest("/model large hi", 15).items());
+            assertTrue(completion.suggest("/model unknown ", 15).empty());
             assertTrue(completion.suggest("/reasoning ", 11).empty());
             assertEquals(List.of("/variant"), completion.suggest("/var", 4).items());
             assertEquals(
@@ -397,8 +400,8 @@ class AcpDelegateTest {
 
             assertInstanceOf(ShellOutcome.Error.class, dispatch.apply("/mode build"));
             assertInstanceOf(ShellOutcome.Error.class, dispatch.apply("/mode agent"));
-            assertInstanceOf(ShellOutcome.Status.class, dispatch.apply("/model large"));
-            assertInstanceOf(ShellOutcome.Status.class, dispatch.apply("/variant high"));
+            assertInstanceOf(ShellOutcome.Error.class, dispatch.apply("/model large unknown"));
+            assertInstanceOf(ShellOutcome.Status.class, dispatch.apply("/model large high"));
             assertInstanceOf(ShellOutcome.Status.class, dispatch.apply("/acp config peer-color blue"));
             assertInstanceOf(ShellOutcome.Status.class, dispatch.apply("/mode plan"));
             assertInstanceOf(ShellOutcome.Status.class, dispatch.apply("/acp config mode agent"));
